@@ -2055,6 +2055,10 @@ impl ShareBackend for LocalFsBackend {
     }
 
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
+        self.unlink_open(path, 0).await
+    }
+
+    async fn unlink_open(&self, path: &SmbPath, expected_index: u64) -> SmbResult<()> {
         if self.read_only {
             return Err(SmbError::AccessDenied);
         }
@@ -2077,6 +2081,7 @@ impl ShareBackend for LocalFsBackend {
         let Located {
             base: root, rel, ..
         } = located;
+        let root_dev = self.root_dev;
         #[cfg(windows)]
         let trash = Arc::clone(&self.trash);
 
@@ -2084,7 +2089,12 @@ impl ShareBackend for LocalFsBackend {
             // Pick the call from the entry itself: the error `remove_file`
             // returns for a directory differs between hosts. Neither call
             // follows a final symlink, so a link is removed as a link.
-            let is_dir = is_dir_entry(&root.symlink_metadata(&rel)?);
+            let metadata = root.symlink_metadata(&rel)?;
+            // Native unlink remains a separate pathname operation.
+            if expected_index != 0 && file_index(root_dev, file_key(&metadata)) != expected_index {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            let is_dir = is_dir_entry(&metadata);
             #[cfg(windows)]
             {
                 trash.remove(&root, &rel, is_dir)

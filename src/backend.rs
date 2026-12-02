@@ -316,7 +316,17 @@ pub trait ShareBackend: Send + Sync + 'static {
     /// Delete a file or an empty directory.
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()>;
 
-    /// Rename `from` to `to`.
+    /// Delete the entry associated with an open after its last close.
+    ///
+    /// `file_index` is the stable [`FileInfo::file_index`] of the original
+    /// open, or zero if the backend did not report an ID. Backends that
+    /// support conditional removal should check a nonzero ID atomically
+    /// with removal and return [`SmbError::NotFound`] on a mismatch. The
+    /// default delegates to the path-based [`ShareBackend::unlink`].
+    async fn unlink_open(&self, path: &SmbPath, _file_index: u64) -> SmbResult<()> {
+        self.unlink(path).await
+    }
+
     ///
     /// If `to` names an existing file or directory other than `from`,
     /// including another hard link to the same file, fail with

@@ -1893,12 +1893,16 @@ impl PendingDelete {
         }
         let _names = self.share.files.names_lock().await;
         // A rename that ran while this waited moved the name.
-        let path = self
-            .node
-            .state()
-            .delete_pending
-            .clone()
-            .unwrap_or_else(|| self.path.clone());
+        let (path, file_index) = {
+            let state = self.node.state();
+            (
+                state
+                    .delete_pending
+                    .clone()
+                    .unwrap_or_else(|| self.path.clone()),
+                state.key.file_index(),
+            )
+        };
         let filter = if self.is_directory {
             FILE_NOTIFY_CHANGE_DIR_NAME
         } else {
@@ -1912,7 +1916,7 @@ impl PendingDelete {
             seen: true,
         }];
         let expected = self.share.watches.expect(&removed, None);
-        match self.share.backend.unlink(&path).await {
+        match self.share.backend.unlink_open(&path, file_index).await {
             Ok(()) => expected.report(&self.share.watches, &removed),
             Err(SmbError::NotEmpty) => {
                 debug!(path = %path, "delete-on-close skipped a non-empty directory");
@@ -1956,7 +1960,7 @@ mod tests {
         share_on(MemFsBackend::new())
     }
 
-    fn share_on(backend: MemFsBackend) -> Arc<ShareBindings> {
+    fn share_on(backend: impl crate::ShareBackend) -> Arc<ShareBindings> {
         ShareBindings::new(
             "s".to_string(),
             Arc::new(backend),
@@ -2023,6 +2027,46 @@ mod tests {
             assert!(f.release(false).is_none());
         }
         assert!(s.files.files().is_empty());
+    }
+
+    #[cfg(feature = "localfs")]
+    #[tokio::test]
+    async fn pending_delete_checks_the_original_file_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = p("original.txt");
+        let other = p("other.txt");
+        std::fs::write(dir.path().join("original.txt"), b"original").unwrap();
+        std::fs::write(dir.path().join("other.txt"), b"other").unwrap();
+
+        let share = share_on(crate::LocalFsBackend::new(dir.path()).unwrap());
+        let (handle, _) = share
+            .backend
+            .open(&original, OpenOptions::default())
+            .await
+            .unwrap();
+        let original_info = handle.stat().await.unwrap();
+        assert_ne!(original_info.file_index, 0);
+        handle.close().await.unwrap();
+
+        let (file, _) = FileRef::register(
+            &share,
+            &original_info,
+            &other,
+            Sharing {
+                access: DELETE,
+                share: ALL,
+            }
+            .into(),
+        )
+        .ok()
+        .unwrap();
+        file.release(true).unwrap().run().await;
+
+        assert_eq!(
+            std::fs::read(dir.path().join("other.txt")).unwrap(),
+            b"other"
+        );
+        assert!(share.files.files().is_empty());
     }
 
     #[test]
