@@ -15,7 +15,6 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use rustls::crypto::ring::default_provider;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::time::Instant;
 use tower_service::Service;
@@ -43,7 +42,11 @@ pub(crate) fn client() -> io::Result<HttpClient> {
 }
 
 fn client_with(connect_timeout: Duration) -> io::Result<HttpClient> {
-    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    // rustls 0.23.48 deprecated ring::default_provider for lacking PQ support;
+    // keep ring to avoid pulling aws-lc-rs into cross and Windows builds.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_root_certificates(platform_roots()?)
