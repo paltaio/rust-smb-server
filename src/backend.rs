@@ -327,6 +327,7 @@ pub trait ShareBackend: Send + Sync + 'static {
         self.unlink(path).await
     }
 
+    /// Rename `from` to `to`.
     ///
     /// If `to` names an existing file or directory other than `from`,
     /// including another hard link to the same file, fail with
