@@ -63,6 +63,10 @@ served?;
 cargo run -p minimal-smb-example
 ```
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 MIT.
