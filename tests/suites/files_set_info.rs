@@ -325,9 +325,229 @@ async fn rename_to_a_stream_name_is_refused_on_a_share_without_streams() {
     assert!(!td.path().join("g.txt").exists());
 }
 
+#[cfg(unix)]
+async fn alias_open_nested_link_and_hardlink_rename_checks() {
+    use crate::common::lease::*;
+    use std::os::unix::fs::symlink;
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+    symlink("dir", root.join("link")).unwrap();
+    symlink("dir/sub", root.join("nested")).unwrap();
+    std::fs::write(root.join("dir/f.txt"), b"old").unwrap();
+    std::fs::write(root.join("other.txt"), b"new").unwrap();
+    std::fs::write(root.join("dir/sub/f.txt"), b"child").unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    let alias = c.open("link\\f.txt", RW | DELETE, SHARE_ALL).await.unwrap();
+    let other = c.open("other.txt", RW | DELETE, SHARE_ALL).await.unwrap();
+    assert_eq!(
+        c.rename(other, "dir\\f.txt", true).await,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    assert_eq!(c.set_delete(alias, true).await, 0);
+    assert_eq!(
+        c.rename(other, "dir\\f.txt", true).await,
+        ntstatus::STATUS_DELETE_PENDING
+    );
+    assert_eq!(std::fs::read(root.join("dir/f.txt")).unwrap(), b"old");
+    assert_eq!(std::fs::read(root.join("other.txt")).unwrap(), b"new");
+    assert_eq!(c.set_delete(alias, false).await, 0);
+    c.close(other).await;
+
+    let direct = c.open("dir\\f.txt", RW | DELETE, SHARE_ALL).await.unwrap();
+    assert_eq!(c.set_delete(alias, true).await, 0);
+    assert_eq!(
+        c.rename(direct, "dir\\g.txt", false).await,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    assert_eq!(c.set_delete(direct, false).await, 0);
+    assert_eq!(c.rename(direct, "dir\\g.txt", false).await, 0);
+    assert_eq!(std::fs::read(root.join("dir/g.txt")).unwrap(), b"old");
+    assert_eq!(c.set_delete(alias, true).await, 0);
+    c.close(alias).await;
+    assert!(root.join("dir/g.txt").exists());
+    c.close(direct).await;
+    assert!(!root.join("dir/g.txt").exists());
+
+    let child = c.open("nested\\f.txt", RW, SHARE_ALL).await.unwrap();
+    for name in ["dir", "dir\\sub"] {
+        let dir = c
+            .open_with_options(name, DELETE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+            .await
+            .unwrap();
+        assert_eq!(
+            c.rename(dir, "moved", false).await,
+            ntstatus::STATUS_ACCESS_DENIED
+        );
+        c.close(dir).await;
+    }
+    c.close(child).await;
+
+    let mut holder = server.client().await;
+    let rh = LEASE_READ_CACHING | LEASE_HANDLE_CACHING;
+    for (key, source, options, to, replace) in [
+        ([0xa1; 16], "other.txt", 0, "dir\\sub\\f.txt", true),
+        ([0xa2; 16], "dir", FILE_DIRECTORY_FILE, "moved", false),
+    ] {
+        let leased = holder
+            .create(leased("nested\\f.txt", rqls_v1(key, rh)))
+            .await
+            .unwrap();
+        assert_eq!(lease_reply(&leased).unwrap().state, rh);
+        let source = c
+            .open_with_options(source, DELETE | FILE_READ_ATTRIBUTES, options)
+            .await
+            .unwrap();
+        let (status, ()) = tokio::join!(c.rename(source, to, replace), async {
+            let notice = holder
+                .next_break(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(notice.lease_key, key);
+            assert_eq!(notice.new_lease_state, LEASE_READ_CACHING);
+            holder.close(leased.file_id).await;
+        });
+        assert_eq!(status, 0);
+        c.close(source).await;
+    }
+    assert_eq!(std::fs::read(root.join("moved/sub/f.txt")).unwrap(), b"new");
+
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("a.txt"), b"shared").unwrap();
+    std::fs::hard_link(root.join("a.txt"), root.join("sub/b.txt")).unwrap();
+    let a = c.open("a.txt", RW | DELETE, SHARE_ALL).await.unwrap();
+    let b = c.open("sub\\b.txt", RW | DELETE, SHARE_ALL).await.unwrap();
+    assert_eq!(c.rename(a, "c.txt", false).await, 0);
+    assert_eq!(c.set_delete(b, true).await, 0);
+    assert_eq!(c.rename(a, "sub\\b.txt", true).await, 0);
+    assert!(!root.join("c.txt").exists());
+    assert_eq!(std::fs::read(root.join("sub/b.txt")).unwrap(), b"shared");
+    c.close(a).await;
+    c.close(b).await;
+    assert!(!root.join("sub/b.txt").exists());
+}
+
+#[cfg(unix)]
+async fn replacement_needs_no_data_access_to_the_destination() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("other"), b"open").unwrap();
+    rustix::fs::mkfifoat(rustix::fs::CWD, root.join("fifo"), rustix::fs::Mode::RUSR).unwrap();
+    symlink("../outside", root.join("link")).unwrap();
+    std::fs::write(root.join("unreadable"), b"old").unwrap();
+    std::fs::set_permissions(
+        root.join("unreadable"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let (backend, counters) = Probe::new(root, Counters::default());
+    let server = Server::public(backend).await;
+    let mut c = server.client().await;
+    let other = c.open("other", RW, SHARE_ALL).await.unwrap();
+    for name in ["fifo", "link", "unreadable"] {
+        std::fs::write(root.join("source"), b"new").unwrap();
+        let source = c.open("source", RW | DELETE, SHARE_ALL).await.unwrap();
+        let attempts = Counters::get(&counters.open_attempts);
+        assert_eq!(c.rename(source, name, true).await, 0, "{name}");
+        assert_eq!(Counters::get(&counters.open_attempts), attempts);
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), b"new");
+        c.close(source).await;
+    }
+    c.close(other).await;
+}
+
+#[cfg(unix)]
+async fn moving_a_directory_leaves_its_pending_symlink_at_the_old_name() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", root.join("link")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    let dir = c
+        .open_with_options("dir", RW | DELETE, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    let link = c
+        .open_with_options("link", RW | DELETE, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    assert_eq!(c.set_delete(link, true).await, 0);
+    assert_eq!(c.rename(dir, "moved", false).await, 0);
+    c.close(link).await;
+    c.close(dir).await;
+    assert!(root.join("moved").is_dir());
+    assert!(!root.join("link").is_symlink());
+}
+
+#[cfg(unix)]
+async fn moving_a_symlink_keeps_the_directory_handle_on_its_target() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", root.join("link")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    let dir = c
+        .open_with_options("dir", RW | DELETE, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    let link = c
+        .open_with_options("link", RW | DELETE, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    assert_eq!(c.rename(link, "moved_link", false).await, 0);
+    assert_eq!(c.rename(dir, "moved_dir", false).await, 0);
+    assert!(root.join("moved_link").is_symlink());
+    assert!(root.join("moved_dir").is_dir());
+    c.close(link).await;
+    c.close(dir).await;
+}
+
+async fn failed_target_resolution_leaves_both_files_and_opens_intact() {
+    use std::sync::atomic::Ordering;
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("source"), b"new").unwrap();
+    std::fs::write(root.join("target"), b"old").unwrap();
+    let (backend, counters) = Probe::new(root, Counters::default());
+    let server = Server::public(backend).await;
+    let mut c = server.client().await;
+    let source = c.open("source", RW | DELETE, SHARE_ALL).await.unwrap();
+    let target = c.open("target", RW | DELETE, SHARE_ALL).await.unwrap();
+    counters.fail_resolution.store(true, Ordering::SeqCst);
+    assert_eq!(
+        c.rename(source, "target", true).await,
+        ntstatus::STATUS_NOT_SUPPORTED
+    );
+    assert_eq!(
+        Counters::get(&counters.opens) - Counters::get(&counters.closes),
+        2
+    );
+    assert_eq!(std::fs::read(root.join("source")).unwrap(), b"new");
+    assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
+    assert_eq!(
+        c.rename(source, "target", true).await,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    c.close(target).await;
+    assert_eq!(c.rename(source, "target", true).await, 0);
+    c.close(source).await;
+}
+
 instances! {
     both: [],
     plain_only: [
+        #[cfg(unix)] replacement_needs_no_data_access_to_the_destination,
+        #[cfg(unix)] moving_a_directory_leaves_its_pending_symlink_at_the_old_name,
+        #[cfg(unix)] moving_a_symlink_keeps_the_directory_handle_on_its_target,
+        failed_target_resolution_leaves_both_files_and_opens_intact,
+        #[cfg(unix)] alias_open_nested_link_and_hardlink_rename_checks,
         rename_checks_the_replacement_of_a_stale_hard_link,
         rename_onto_an_open_sibling_of_a_marked_link,
         rename_cannot_replace_a_pending_directory,

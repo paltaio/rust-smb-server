@@ -1194,9 +1194,20 @@ impl<'a> Walk<'a> {
     /// Goes to the directory that holds the last name, and returns that
     /// name; `None` when the path ends at a directory itself.
     fn reach_last(&mut self) -> io::Result<Option<OsString>> {
+        self.reach_traced(None)
+    }
+
+    fn reach_traced(
+        &mut self,
+        mut trace: Option<&mut super::local::LinkWalk>,
+    ) -> io::Result<Option<OsString>> {
         while let Some(name) = self.pending.pop_front() {
             if name == ".." {
                 self.opened.pop().ok_or_else(escape)?;
+                if let Some(walk) = &mut trace {
+                    walk.result.ancestors.pop();
+                    walk.path.pop();
+                }
                 continue;
             }
             if self.at_start() && self.start.reserves(&name) {
@@ -1215,10 +1226,24 @@ impl<'a> Walk<'a> {
             )?;
             let (attributes, tag) = attribute_tag(&next)?;
             if links(attributes, tag) {
+                if let Some(walk) = &mut trace {
+                    let key = super::local::file_key(&Metadata::from_file(&next)?);
+                    let id = super::local::file_index(walk.root_dev, key);
+                    walk.result
+                        .traversed_symlinks
+                        .push((id, self.pending.len()));
+                }
                 self.follow(&next)?;
             } else if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
                 return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
             } else {
+                if let Some(walk) = &mut trace {
+                    let key = super::local::file_key(&Metadata::from_file(&next)?);
+                    walk.result
+                        .ancestors
+                        .push(super::local::file_index(walk.root_dev, key));
+                    walk.path.push(&name);
+                }
                 self.opened.push(next);
                 #[cfg(test)]
                 if let Some(f) = lock_hook().as_ref() {
@@ -1392,6 +1417,36 @@ impl Dir {
             reserved: self.reserved,
             volume: Arc::clone(&self.volume),
         })
+    }
+
+    pub(super) fn walk_link(
+        &self,
+        path: &Path,
+        trace: &mut super::local::LinkWalk,
+    ) -> io::Result<()> {
+        let mut walk = Walk::new(self, path)?;
+        let name = walk.reach_traced(Some(trace))?.ok_or_else(no_name)?;
+        match nt_open(
+            walk.dir(),
+            name.encode_wide().collect(),
+            FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            FILE_OPEN,
+            WALK_OPTIONS,
+        ) {
+            Ok((file, _)) => trace.record(&Metadata::from_file(&file)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                trace.path.push(name);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+        // A literal directory query also matches a short name and returns the long one.
+        let listed = reopen(walk.dir_file(), FILE_LIST_DIRECTORY)
+            .ok()
+            .and_then(|dir| Entries::new(dir, name.encode_wide().collect()).next()?.ok());
+        trace.path.push(listed.map_or(name, |entry| entry.name));
+        Ok(())
     }
 
     /// Metadata of this directory.

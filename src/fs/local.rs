@@ -32,7 +32,7 @@ use tracing::debug;
 
 use crate::backend::{
     BackendCapabilities, DirEntry as SmbDirEntry, FileInfo, FileTimes, Handle, OpenAction,
-    OpenIntent, OpenOptions, ShareBackend,
+    OpenIntent, OpenOptions, PathResolution, ShareBackend,
 };
 use crate::error::{SmbError, SmbResult};
 use crate::path::{SmbPath, same_path};
@@ -494,7 +494,7 @@ impl LocalFsBackend {
             let root = Arc::clone(&self.root);
             let rel = to_rel_path(path);
             return spawn_blocking(move || match store.key() {
-                Some(key) => resolve(&root, &rel, key, follow_last),
+                Some(key) => resolve(&root, &rel, Some(key), follow_last, None),
                 None => Ok(Located {
                     base: root,
                     rel,
@@ -623,6 +623,84 @@ fn is_changed(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::Interrupted
 }
 
+pub(super) struct LinkWalk {
+    pub(super) path: PathBuf,
+    pub(super) result: PathResolution,
+    pub(super) root_dev: Option<u64>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl LinkWalk {
+    pub(super) fn record(&mut self, md: &Metadata) {
+        self.result.entry_index = file_index(self.root_dev, file_key(md));
+        self.result.is_symlink = md.file_type().is_symlink();
+        self.result.is_directory = md.is_dir();
+        self.result.read_only = (cfg!(windows) || !md.is_dir()) && md.permissions().readonly();
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn walk_parent(root: &Dir, rel: &Path, walk: &mut LinkWalk) -> io::Result<()> {
+    let parent = rel
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let resolved = root.canonicalize(parent)?;
+    if resolved != parent {
+        let mut prefix = PathBuf::new();
+        let count = rel.iter().count();
+        for (at, name) in parent.iter().enumerate() {
+            prefix.push(name);
+            let md = root.symlink_metadata(&prefix)?;
+            if md.file_type().is_symlink() {
+                let id = file_index(walk.root_dev, file_key(&md));
+                walk.result.traversed_symlinks.push((id, count - at - 1));
+            }
+        }
+    }
+    let mut dir = root.try_clone()?;
+    for name in resolved.iter().filter(|name| *name != ".") {
+        dir = dir.open_dir(name)?;
+        let key = file_key(&dir.dir_metadata()?);
+        walk.result.ancestors.push(file_index(walk.root_dev, key));
+        walk.path.push(name);
+    }
+    let name = rel.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    match dir.symlink_metadata(name) {
+        Ok(metadata) => walk.record(&metadata),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::fs::{Mode, OFlags, fstat, getpath, openat};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        // F_GETPATH can return another name for a multiply linked vnode.
+        let mut flags =
+            OFlags::from_bits_retain(libc::O_EVTONLY as _) | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if walk.result.is_symlink {
+            flags |= OFlags::from_bits_retain(libc::O_SYMLINK as _);
+        }
+        if let Ok(fd) = openat(&dir, name, flags, Mode::empty())
+            && (walk.result.is_directory || fstat(&fd)?.st_nlink == 1)
+            && let Ok(parent) = getpath(&dir)
+            && let Ok(path) = getpath(&fd)
+        {
+            let parent = Path::new(std::ffi::OsStr::from_bytes(parent.as_bytes()));
+            let path = Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()));
+            if path.parent() == Some(parent)
+                && let Some(leaf) = path.file_name()
+            {
+                walk.path.push(leaf);
+                return Ok(());
+            }
+        }
+    }
+    walk.path.push(name);
+    Ok(())
+}
+
 /// Resolves `rel` below `root` one name at a time, as
 /// [`LocalFsBackend::locate`] says. Symlinks are followed as the share
 /// follows them: relative ones within the share, absolute ones not at all;
@@ -633,8 +711,9 @@ fn is_changed(e: &io::Error) -> bool {
 fn resolve(
     root: &Arc<Dir>,
     rel: &Path,
-    store: (u64, u64),
+    store: Option<(u64, u64)>,
     follow_last: bool,
+    mut trace: Option<&mut LinkWalk>,
 ) -> io::Result<Located> {
     use std::collections::VecDeque;
     use std::ffi::{OsStr, OsString};
@@ -676,6 +755,10 @@ fn resolve(
             }
             let parent = rustix::fs::openat(&*top, "..", dir_flags, Mode::empty())?;
             keys.pop();
+            if let Some(walk) = &mut trace {
+                walk.path.pop();
+                walk.result.ancestors.pop();
+            }
             if Some(&key(&parent)?) != keys.last() {
                 return Err(changed());
             }
@@ -694,7 +777,11 @@ fn resolve(
             .as_ref()
             .is_some_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Symlink);
         match st {
-            Some(_) if is_link && (follow_last || !pending.is_empty()) => {
+            Some(st) if is_link && (follow_last || !pending.is_empty()) => {
+                if let Some(walk) = &mut trace {
+                    let id = file_index(walk.root_dev, Some((st.st_dev, st.st_ino)));
+                    walk.result.traversed_symlinks.push((id, pending.len()));
+                }
                 links += 1;
                 if links > 40 {
                     return Err(rustix::io::Errno::LOOP.into());
@@ -710,8 +797,16 @@ fn resolve(
                     }
                 }
             }
-            Some(st) if (st.st_dev, st.st_ino) == store => return Err(in_store()),
+            Some(st) if Some((st.st_dev, st.st_ino)) == store => return Err(in_store()),
             _ if pending.is_empty() => {
+                if let (Some(walk), Some(st)) = (trace, st) {
+                    let directory = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+                    walk.result.entry_index =
+                        file_index(walk.root_dev, Some((st.st_dev, st.st_ino)));
+                    walk.result.is_symlink = is_link;
+                    walk.result.is_directory = directory;
+                    walk.result.read_only = !directory && st.st_mode & 0o222 == 0;
+                }
                 return Ok(Located {
                     base: top,
                     rel: PathBuf::from(name),
@@ -722,8 +817,14 @@ fn resolve(
             Some(_) => {
                 let fd = rustix::fs::openat(&*top, &name, dir_flags, Mode::empty())?;
                 let at = key(&fd)?;
-                if at == store {
+                if Some(at) == store {
                     return Err(in_store());
+                }
+                if let Some(walk) = &mut trace {
+                    walk.path.push(&name);
+                    walk.result
+                        .ancestors
+                        .push(file_index(walk.root_dev, Some(at)));
                 }
                 keys.push(at);
                 top = Arc::new(Dir::from_std_file(std::fs::File::from(fd)));
@@ -2024,6 +2125,65 @@ fn existing_file_options(opts: &OpenOptions) -> DirOpenOptions {
 
 #[async_trait]
 impl ShareBackend for LocalFsBackend {
+    async fn resolve_path(&self, path: &SmbPath) -> SmbResult<PathResolution> {
+        let result = PathResolution {
+            supported: true,
+            ..PathResolution::default()
+        };
+        if path.is_root() || self.reserves(path) {
+            return Ok(result);
+        }
+        self.prepare_store().await;
+        let root = Arc::clone(&self.root);
+        let root_dev = self.root_dev;
+        let rel = to_rel_path(path);
+        #[cfg(target_os = "linux")]
+        let store = self.store.clone();
+        let mut walk = spawn_blocking(move || -> io::Result<LinkWalk> {
+            let mut walk = LinkWalk {
+                path: PathBuf::new(),
+                result,
+                root_dev,
+            };
+            #[cfg(target_os = "linux")]
+            {
+                let key = store.as_ref().and_then(|store| store.key());
+                let at = match resolve(&root, &rel, key, false, Some(&mut walk)) {
+                    Err(e) if is_changed(&e) => {
+                        walk.path.clear();
+                        walk.result.ancestors.clear();
+                        walk.result.traversed_symlinks.clear();
+                        resolve(&root, &rel, key, false, Some(&mut walk))?
+                    }
+                    result => result?,
+                };
+                walk.path.push(at.rel);
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            walk_parent(&root, &rel, &mut walk)?;
+            #[cfg(windows)]
+            root.walk_link(&rel, &mut walk)?;
+            Ok(walk)
+        })
+        .await
+        .map_err(join_to_io)
+        .map_err(io_to_smb)?
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::Interrupted => {
+                SmbError::PathNotFound
+            }
+            _ => io_to_smb(e),
+        })?;
+        walk.result.canonical = walk
+            .path
+            .to_str()
+            .and_then(|name| name.parse::<SmbPath>().ok())
+            .filter(|resolved| {
+                resolved != path && resolved.components().len() == walk.result.ancestors.len() + 1
+            });
+        Ok(walk.result)
+    }
+
     async fn open(
         &self,
         path: &SmbPath,
@@ -3240,6 +3400,142 @@ pub(super) mod tests {
             .unwrap();
         assert!(!root.join("a.txt").exists());
         assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"data");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn resolution_retries_one_changed_parent_and_discards_the_old_walk() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        if !crate::tests::util::alone_in_child(
+            module_path!(),
+            "resolution_retries_one_changed_parent_and_discards_the_old_walk",
+        ) {
+            return;
+        }
+        for changes in [1, 2] {
+            let td = tempdir().unwrap();
+            let root = td.path();
+            std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+            std::fs::create_dir(root.join("other")).unwrap();
+            symlink("..", root.join("dir/sub/up")).unwrap();
+            let backend = LocalFsBackend::new(root).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&calls);
+            let sub = root.join("dir/sub");
+            let other = root.join("other");
+            *lock_hook() = Some(Box::new(move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                if n < changes {
+                    std::fs::rename(&sub, other.join(n.to_string())).unwrap();
+                    std::fs::create_dir(&sub).unwrap();
+                    symlink("..", sub.join("up")).unwrap();
+                }
+            }));
+            let result = backend.resolve_path(&p("dir/sub/up/new")).await;
+            *lock_hook() = None;
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            if changes == 1 {
+                let entry = result.unwrap();
+                assert_eq!(
+                    entry.ancestors,
+                    [std::fs::metadata(root.join("dir")).unwrap().ino()]
+                );
+                assert_eq!(entry.canonical, Some(p("dir/new")));
+            } else {
+                assert!(matches!(result, Err(SmbError::PathNotFound)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolution_preserves_each_hard_link_name() {
+        let td = tempdir().unwrap();
+        std::fs::write(td.path().join("first"), b"x").unwrap();
+        std::fs::hard_link(td.path().join("first"), td.path().join("second")).unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let first = backend.resolve_path(&p("first")).await.unwrap();
+        let second = backend.resolve_path(&p("second")).await.unwrap();
+        assert_ne!(first.entry_index, 0);
+        assert_eq!(first.entry_index, second.entry_index);
+        assert_eq!(first.canonical, None);
+        assert_eq!(second.canonical, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn directory_and_symlink_aliases_resolve_to_the_stored_spelling() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        std::fs::create_dir(root.join("caf\u{e9}")).unwrap();
+        std::os::unix::fs::symlink("caf\u{e9}", root.join("li\u{e9}")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let stored = entry.file_name().into_string().unwrap();
+            let (composed, decomposed) = if entry.file_type().unwrap().is_symlink() {
+                ("li\u{e9}", "lie\u{301}")
+            } else {
+                ("caf\u{e9}", "cafe\u{301}")
+            };
+            let alias = if stored == composed {
+                decomposed
+            } else {
+                composed
+            };
+            let result = backend.resolve_path(&p(alias)).await.unwrap();
+            assert_eq!(result.canonical, Some(p(&stored)));
+        }
+    }
+
+    #[tokio::test]
+    async fn ancestor_indexes_match_the_directories_opened_along_the_resolved_path() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        let mut ids = Vec::new();
+        for dir in ["dir", "dir/sub"] {
+            let (handle, _) = backend.open(&p(dir), opts_open_dir()).await.unwrap();
+            ids.push(handle.stat().await.unwrap().file_index);
+            handle.close().await.unwrap();
+        }
+        for name in ["", "dir"] {
+            assert!(
+                backend
+                    .resolve_path(&p(name))
+                    .await
+                    .unwrap()
+                    .ancestors
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            backend
+                .resolve_path(&p("dir/sub/new"))
+                .await
+                .unwrap()
+                .ancestors,
+            ids
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            std::fs::create_dir(root.join("via")).unwrap();
+            symlink("../dir/sub", root.join("via/link")).unwrap();
+            symlink("via/link", root.join("alias")).unwrap();
+            assert_eq!(
+                backend
+                    .resolve_path(&p("alias/new"))
+                    .await
+                    .unwrap()
+                    .ancestors,
+                ids
+            );
+            symlink("..", root.join("outside")).unwrap();
+            assert!(backend.resolve_path(&p("outside/new")).await.is_err());
+        }
     }
 
     #[tokio::test]

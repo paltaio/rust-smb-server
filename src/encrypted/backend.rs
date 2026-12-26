@@ -10,9 +10,10 @@ use super::cache::{LongNames, MAX_CACHED_NAMES, MAX_LONG_NAMES, NameCache};
 use super::format::BlockShift;
 use super::keys::KeySchedule;
 use super::locks::Locks;
-use super::node::{NameMatch, NodeTable};
+use super::node::{NameMatch, NodeTable, path_key};
+use super::scan::Hold;
 use crate::backend::{
-    BackendCapabilities, Handle, OpenAction, OpenOptions, ShareBackend, VolumeInfo,
+    BackendCapabilities, Handle, OpenAction, OpenOptions, PathResolution, ShareBackend, VolumeInfo,
 };
 use crate::error::SmbResult;
 use crate::path::SmbPath;
@@ -166,6 +167,57 @@ impl<B: ShareBackend> ShareBackend for EncryptedBackend<B> {
         Ok((Box::new(handle), action))
     }
 
+    async fn resolve_path(&self, path: &SmbPath) -> SmbResult<PathResolution> {
+        let _tree = self.shared.locks.tree.read().await;
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return self.shared.inner.resolve_path(path).await;
+        };
+        if !self.shared.settings.encrypt_names {
+            let names = self.shared.name_match();
+            if parent.is_root() && super::clear::is_marker_name(name, names) {
+                return Ok(PathResolution::default());
+            }
+            return self.shared.inner.resolve_path(path).await;
+        }
+        let stored = self.stored_name(name)?;
+        self.in_parent(&parent, &|dir| {
+            let stored = &stored;
+            Box::pin(async move {
+                // Exact metadata probes can race an unlink holding the directory lock.
+                let mut result = self
+                    .shared
+                    .inner
+                    .resolve_path(&dir.stored.join(stored)?)
+                    .await?;
+                if !result.supported {
+                    return Ok(result);
+                }
+                if result.entry_index == 0 && self.shared.settings.case_insensitive {
+                    let lock = self
+                        .shared
+                        .locks
+                        .directory(path_key(&dir.stored, NameMatch::Exact));
+                    let _held = lock.acquire(false).await;
+                    let Some(names) = self.names_of(&dir.stored, Hold::Lock).await? else {
+                        return Err(crate::SmbError::PathNotFound);
+                    };
+                    if let Some(entry) = names.entry(name, stored)
+                        && entry.stored != *stored
+                    {
+                        result = self
+                            .shared
+                            .inner
+                            .resolve_path(&dir.stored.join(&entry.stored)?)
+                            .await?;
+                    }
+                }
+                result.canonical = None;
+                Ok(result)
+            })
+        })
+        .await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.unlink_path(path).await
     }
@@ -212,6 +264,64 @@ mod tests {
 
     async fn built(files: &MemFsBackend) -> EncryptedBackend<MemFsBackend> {
         build(files, |builder| builder).await.unwrap()
+    }
+
+    #[cfg(feature = "localfs")]
+    #[tokio::test]
+    async fn resolving_new_names_reuses_the_directory_listing() {
+        let root = tempfile::tempdir().unwrap();
+        let inner =
+            crate::tests::faulty::Faulty::new(crate::LocalFsBackend::new(root.path()).unwrap());
+        let layer = EncryptedBackend::builder(inner, key())
+            .build()
+            .await
+            .unwrap();
+        let inner = &layer.shared.inner;
+        let before = inner.list_calls().len();
+        for name in ["one", "two", "three"] {
+            let at = path(name);
+            assert_eq!(layer.resolve_path(&at).await.unwrap().entry_index, 0);
+            let (handle, _) = layer.open(&at, opts(OpenIntent::Create)).await.unwrap();
+            handle.close().await.unwrap();
+            assert_eq!(inner.list_calls().len(), before + 1);
+        }
+        assert_ne!(
+            layer.resolve_path(&path("ONE")).await.unwrap().entry_index,
+            0
+        );
+        assert_eq!(inner.list_calls().len(), before + 1);
+    }
+
+    #[cfg(feature = "localfs")]
+    #[tokio::test]
+    async fn ancestor_indexes_follow_the_stored_directories_in_both_name_modes() {
+        for encrypted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let inner = crate::LocalFsBackend::new(root.path()).unwrap();
+            let backend = EncryptedBackend::builder(inner, key())
+                .encrypt_names(encrypted)
+                .build()
+                .await
+                .unwrap();
+            let mut expected = Vec::new();
+            for dir in ["dir", "dir\\sub"] {
+                let (handle, _) = backend
+                    .open(&path(dir), dir_opts(OpenIntent::Create))
+                    .await
+                    .unwrap();
+                expected.push(handle.stat().await.unwrap().file_index);
+                handle.close().await.unwrap();
+            }
+            let missing = backend.resolve_path(&path("dir\\sub\\file")).await.unwrap();
+            assert_eq!(missing.ancestors, expected);
+            assert_eq!(missing.entry_index, 0);
+            let name = if encrypted { "DIR\\SUB" } else { "dir\\sub" };
+            let dir = backend.resolve_path(&path(name)).await.unwrap();
+            assert_eq!(dir.ancestors, expected[..1]);
+            assert_eq!(dir.entry_index, expected[1]);
+            assert!(dir.is_directory);
+            assert_eq!(dir.canonical, None);
+        }
     }
 
     #[test]

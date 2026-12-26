@@ -41,6 +41,18 @@ async fn single_share_rename_vs_closing_delete() {
                 a.open("target", ACCESS, SHARE_ALL).await,
                 Err(ntstatus::STATUS_DELETE_PENDING)
             );
+            counters
+                .fail_resolution
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                a.rename(source, "target", true).await,
+                ntstatus::STATUS_DELETE_PENDING
+            );
+            assert!(
+                !counters
+                    .fail_resolution
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            );
             assert_eq!(
                 a.rename(source, "target", true).await,
                 ntstatus::STATUS_DELETE_PENDING
@@ -54,6 +66,14 @@ async fn single_share_rename_vs_closing_delete() {
                 a.rename(source, "target", true).await,
                 ntstatus::STATUS_ACCESS_DENIED
             );
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(".", root.join("alias")).unwrap();
+                assert_eq!(
+                    a.rename(source, "alias\\target", true).await,
+                    ntstatus::STATUS_ACCESS_DENIED
+                );
+            }
             std::fs::set_permissions(&path, original).unwrap();
             std::fs::rename(&path, root.join("away")).unwrap();
             assert_eq!(

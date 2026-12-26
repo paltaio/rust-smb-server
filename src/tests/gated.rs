@@ -27,6 +27,7 @@ const GATE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
     Open,
+    Resolve,
     Unlink,
     RemoveStream,
     /// Matched on the source path.
@@ -177,6 +178,12 @@ impl Gates {
 
 #[async_trait]
 impl<B: ShareBackend> ShareBackend for Gated<B> {
+    async fn resolve_path(&self, path: &SmbPath) -> SmbResult<crate::PathResolution> {
+        self.gates
+            .around(Op::Resolve, path, self.inner.resolve_path(path))
+            .await
+    }
+
     async fn open(
         &self,
         path: &SmbPath,
@@ -573,6 +580,7 @@ mod tests {
                 .open(&path(&name), opts(OpenIntent::OpenOrCreate))
                 .await
                 .map(drop),
+            Op::Resolve => gated.resolve_path(&path(&name)).await.map(drop),
             Op::Unlink => gated.unlink(&path(&name)).await,
             Op::RemoveStream => {
                 gated
@@ -600,6 +608,7 @@ mod tests {
         let dir = open_shared(&gated, "", dir_opts(OpenIntent::Open)).await;
         let ops = [
             Op::Open,
+            Op::Resolve,
             Op::Unlink,
             Op::RemoveStream,
             Op::Rename,

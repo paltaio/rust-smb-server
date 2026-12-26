@@ -27,8 +27,8 @@ pub(crate) use lease::{Granted, LeaseId, LeaseRequest, LeaseState, LeaseVersion,
 pub(crate) use leases::LEASE_BREAK_TIMEOUT;
 pub(crate) use leases::{AfterSend, BreakWait, LeaseRef, LeaseTable, MAX_BREAK_WAIT};
 pub(crate) use table::{
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRef, FileTable, OpenRequest, Refused,
-    Sharing,
+    CreateClaim, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRef, FileTable,
+    LinkPath, OpenRequest, Refused, Sharing,
 };
 #[cfg(test)]
 pub(crate) use watch::MAX_WATCHES_PER_CONNECTION;
@@ -412,7 +412,10 @@ mod tests {
             moved_data: false,
         });
         let in_table = || {
-            share.files.path_is_open(&path, false) || share.files.delete_pending_at(&path, false)
+            share.files.path_is_open(&path, false)
+                || share
+                    .files
+                    .delete_pending_at(&crate::files::LinkPath::from(&path))
         };
         for _ in 0..100 {
             if !in_table() {

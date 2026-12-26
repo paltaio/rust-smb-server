@@ -481,6 +481,30 @@ async fn a_file_marked_for_deletion_through_the_share_is_deleted_when_it_closes(
 }
 
 #[tokio::test]
+async fn a_pending_target_made_read_only_refuses_replacement() {
+    let mut rig = Rig::writable_with(held).await;
+    put(rig.store(), "source", b"new").await;
+    put(rig.store(), "target", b"old").await;
+    let spec = Spec::FILE.access(READ | DELETE | WRITE_ATTRIBUTES);
+    let source = rig.smb.create("source", spec).await.unwrap();
+    let target = rig.smb.create("target", spec).await.unwrap();
+    assert_eq!(rig.smb.set_delete(target.id).await, 0);
+    assert_eq!(
+        rig.smb
+            .set_basic(target.id, [0; 4], crate::backend::FILE_ATTRIBUTE_READONLY)
+            .await,
+        0
+    );
+    assert_eq!(
+        rig.smb.rename_with(source.id, "target", true).await,
+        STATUS_ACCESS_DENIED
+    );
+    rig.smb.close(target.id).await;
+    rig.smb.close(source.id).await;
+    assert_eq!(rig.smb.contents("source", 10).await, b"new");
+}
+
+#[tokio::test]
 async fn s3_single_share_rename_vs_closing_delete() {
     let mut rig = Rig::writable_with(held).await;
     put(rig.store(), "source", b"new").await;
@@ -551,7 +575,12 @@ async fn s3_single_share_rename_vs_closing_delete_queued_behind_create() {
             }
             let ((), status) = tokio::join!(other.close(target.id), async {
                 let to = path("target");
-                wait_until("last close", || share.files.delete_pending_at(&to, true)).await;
+                wait_until("last close", || {
+                    share
+                        .files
+                        .delete_pending_at(&crate::files::LinkPath::from(&to))
+                })
+                .await;
                 assert!(!share.files.path_is_open(&to, true));
                 resume.notify_one();
                 rename.await

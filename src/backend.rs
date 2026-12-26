@@ -286,6 +286,25 @@ pub struct BackendCapabilities {
 // Traits
 // ---------------------------------------------------------------------------
 
+/// Directory entry identity without following a final symlink.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PathResolution {
+    /// The backend resolved the parent, even if the last entry is missing.
+    pub supported: bool,
+    /// Directory IDs from just below the share root through the parent.
+    pub ancestors: Vec<u64>,
+    /// Symlink entry IDs followed in the parent, with the number of trailing components.
+    pub traversed_symlinks: Vec<(u64, usize)>,
+    /// Share-relative spelling with parent links expanded, when available.
+    pub canonical: Option<SmbPath>,
+    /// ID of the entry itself, or zero for a missing entry or unknown ID.
+    pub entry_index: u64,
+    pub is_symlink: bool,
+    pub is_directory: bool,
+    pub read_only: bool,
+}
+
 /// Pluggable storage backend mounted as a share.
 ///
 /// Implementors must be `Send + Sync + 'static` so the server can spawn
@@ -312,6 +331,12 @@ pub trait ShareBackend: Send + Sync + 'static {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)>;
+
+    /// Resolve the parent and inspect the last entry without opening its data.
+    /// A missing last entry leaves the entry fields at their defaults.
+    async fn resolve_path(&self, _path: &SmbPath) -> SmbResult<PathResolution> {
+        Ok(PathResolution::default())
+    }
 
     /// Delete a file or an empty directory.
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()>;

@@ -1793,6 +1793,234 @@ async fn queued_stream_removal(backend: impl ShareBackend, old_streams: &[&str])
     a.close(source).await;
 }
 
+#[cfg(feature = "localfs")]
+#[tokio::test]
+async fn failed_parent_resolution_leaves_create_retryable() {
+    let td = tempfile::tempdir().unwrap();
+    let files = crate::tests::faulty::Faulty::new(crate::LocalFsBackend::new(td.path()).unwrap());
+    files.fail_resolution(crate::SmbError::AccessDenied);
+    let state = server_on(Share::new("home", files).public());
+    let mut c = Client::new(&state).await;
+    let create = Create::new("new").disposition(FILE_CREATE);
+    assert_eq!(
+        c.create(create).await.err(),
+        Some(ntstatus::STATUS_ACCESS_DENIED)
+    );
+    assert!(!td.path().join("new").exists());
+    assert_eq!(
+        c.peer
+            .conn
+            .open_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let id = c.open(create).await;
+    c.close(id).await;
+}
+
+#[tokio::test]
+async fn rollback_reserves_the_name_until_unlink_finishes() {
+    use crate::tests::gated::{Gated, Op};
+
+    let gated = Gated::new(Picky {
+        inner: MemFsBackend::new(),
+        mode: Arc::new(std::sync::atomic::AtomicU8::new(FAILING_NEXT_STREAM_OPEN)),
+    });
+    let unlink = gated.arm_at(Op::Unlink, "new");
+    let state = server_on(Share::new("home", gated).public());
+    let mut a = Client::new(&state).await;
+    let mut b = Client::new(&state).await;
+    let create = Create::new("new:s").disposition(FILE_CREATE);
+    let (failed, ()) = tokio::join!(a.create(create), async {
+        unlink.reached().await;
+        assert_eq!(
+            b.create(Create::new("new")).await.err(),
+            Some(ntstatus::STATUS_DELETE_PENDING)
+        );
+        unlink.release();
+    });
+    assert_eq!(failed.err(), Some(ntstatus::STATUS_DISK_FULL));
+    let retry = b.open(create).await;
+    b.close(retry).await;
+}
+
+#[tokio::test]
+async fn failed_stat_on_a_new_stream_base_allows_retry() {
+    let files = crate::tests::faulty::Faulty::new(MemFsBackend::new());
+    files.deny_stat_on_next_handle();
+    let state = server_on(Share::new("home", files).public());
+    let mut c = Client::new(&state).await;
+    let create = Create::new("new:s").disposition(FILE_CREATE);
+    assert_eq!(
+        c.create(create).await.err(),
+        Some(ntstatus::STATUS_ACCESS_DENIED)
+    );
+    let base = c.open(Create::new("new")).await;
+    c.close(base).await;
+    let id = c.open(create).await;
+    c.close(id).await;
+}
+
+#[cfg(feature = "encryption")]
+#[tokio::test]
+async fn exact_encrypted_open_needs_no_listing_without_entry_ids() {
+    let inner = crate::tests::faulty::Faulty::new(MemFsBackend::new());
+    let build = || crate::EncryptedBackend::builder(inner.clone(), [7; 32]).build();
+    let layer = build().await.unwrap();
+    let state = server_on(Share::new("home", layer).public());
+    let mut c = Client::new(&state).await;
+    let id = c.open(Create::new("Exact").disposition(FILE_CREATE)).await;
+    c.close(id).await;
+
+    let cold = build().await.unwrap();
+    let state = server_on(Share::new("home", cold).public());
+    let mut c = Client::new(&state).await;
+    let before = inner.list_calls();
+    inner.fail_listing(1, crate::SmbError::AccessDenied);
+    let id = c.open(Create::new("Exact")).await;
+    c.close(id).await;
+    assert_eq!(inner.list_calls(), before);
+}
+
+#[cfg(all(unix, feature = "localfs"))]
+#[tokio::test]
+async fn failed_creator_stat_preserves_a_host_replacement() {
+    use crate::tests::gated::{Gated, Op};
+
+    let td = tempfile::tempdir().unwrap();
+    let files = crate::tests::faulty::Faulty::new(crate::LocalFsBackend::new(td.path()).unwrap());
+    files.deny_stat_on_next_handle();
+    let gated = Gated::new(files);
+    let stat = gated.arm_at(Op::Stat, "new");
+    let state = server_on(Share::new("home", gated).public());
+    let mut c = Client::new(&state).await;
+    let create = Create::new("new").disposition(FILE_CREATE);
+    let path = td.path().join("new");
+    let replacement = td.path().join("replacement");
+    std::fs::write(&replacement, b"host data").unwrap();
+    let (failed, ()) = tokio::join!(c.create(create), async {
+        stat.reached().await;
+        std::fs::rename(replacement, &path).unwrap();
+        stat.release();
+    });
+    assert_eq!(failed.err(), Some(ntstatus::STATUS_ACCESS_DENIED));
+    assert_eq!(std::fs::read(path).unwrap(), b"host data");
+}
+
+#[cfg(all(unix, feature = "localfs"))]
+#[tokio::test]
+async fn pending_alias_takes_precedence_over_a_create_collision() {
+    let td = tempfile::tempdir().unwrap();
+    std::fs::create_dir(td.path().join("dir")).unwrap();
+    std::fs::write(td.path().join("dir/f"), b"old").unwrap();
+    std::os::unix::fs::symlink("dir", td.path().join("link")).unwrap();
+    let files = crate::LocalFsBackend::new(td.path()).unwrap();
+    let state = server_on(Share::new("home", files).public());
+    let mut c = Client::new(&state).await;
+    let f = c
+        .open(Create::new("link\\f").access(RW | DELETE, SHARE_ALL))
+        .await;
+    assert_eq!(c.set_info(f, DISPOSITION, vec![1]).await, 0);
+    assert_eq!(
+        c.create(Create::new("dir\\f").disposition(FILE_CREATE))
+            .await
+            .err(),
+        Some(ntstatus::STATUS_DELETE_PENDING)
+    );
+    c.close(f).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+#[tokio::test]
+async fn a_pending_link_refuses_stream_creation_through_a_parent_alias() {
+    let td = tempfile::tempdir().unwrap();
+    std::fs::create_dir(td.path().join("dir")).unwrap();
+    std::fs::write(td.path().join("dir/f"), b"old").unwrap();
+    std::os::unix::fs::symlink("dir", td.path().join("link")).unwrap();
+    let files = crate::LocalFsBackend::new(td.path()).unwrap();
+    if !files.capabilities().named_streams {
+        return;
+    }
+    let state = server_on(Share::new("home", files).public());
+    let mut c = Client::new(&state).await;
+    let f = c
+        .open(Create::new("dir\\f").access(RW | DELETE, SHARE_ALL))
+        .await;
+    assert_eq!(c.set_info(f, DISPOSITION, vec![1]).await, 0);
+    assert_eq!(
+        c.create(Create::new("link\\f:new").disposition(FILE_CREATE))
+            .await
+            .err(),
+        Some(ntstatus::STATUS_DELETE_PENDING)
+    );
+    assert_eq!(c.set_info(f, DISPOSITION, vec![0]).await, 0);
+    assert_eq!(
+        c.create(Create::new("dir\\f:new")).await.err(),
+        Some(ntstatus::STATUS_OBJECT_NAME_NOT_FOUND)
+    );
+    c.close(f).await;
+}
+
+#[cfg(all(unix, feature = "localfs", feature = "encryption"))]
+#[tokio::test]
+async fn a_closing_encrypted_alias_survives_the_target_lookup() {
+    use crate::tests::faulty::Faulty;
+    use crate::tests::gated::{Gated, Op};
+
+    let td = tempfile::tempdir().unwrap();
+    let inner = Gated::new(crate::LocalFsBackend::new(td.path()).unwrap());
+    let unlink = inner.arm_at(Op::Unlink, "dir\\target");
+    let encrypted = crate::EncryptedBackend::builder(inner, [7; 32])
+        .encrypt_names(false)
+        .build()
+        .await
+        .unwrap();
+    std::fs::create_dir(td.path().join("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", td.path().join("link")).unwrap();
+    let layer = Gated::new(encrypted);
+    let files = Faulty::new(layer.clone());
+    let state = server_on(Share::new("home", files.clone()).public());
+    let mut a = Client::new(&state).await;
+    let mut b = Client::new(&state).await;
+    let create = |name| {
+        Create::new(name)
+            .access(RW | DELETE, SHARE_ALL)
+            .disposition(FILE_CREATE)
+    };
+    let source = a.open(create("source")).await;
+    let target = b.open(create("dir\\target")).await;
+    assert_eq!(b.set_info(target, DISPOSITION, vec![1]).await, 0);
+    let probe = layer.arm_at(Op::Resolve, "link\\target");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            async {
+                b.close(target).await;
+                probe.release();
+            },
+            async {
+                unlink.reached().await;
+                assert_eq!(
+                    a.rename(source, "dir\\target", true).await,
+                    ntstatus::STATUS_DELETE_PENDING
+                );
+                assert_eq!(
+                    a.rename(source, "link\\target", true).await,
+                    ntstatus::STATUS_DELETE_PENDING
+                );
+            },
+            async {
+                probe.reached().await;
+                unlink.release();
+            }
+        );
+    })
+    .await
+    .expect("rename must remember the completed unlink");
+    assert_eq!(files.renames(), 0);
+    assert_eq!(a.rename(source, "link\\target", true).await, 0);
+    a.close(source).await;
+}
+
 #[tokio::test]
 async fn replacement_is_denied_while_stream_removal_holds_the_rename_lock() {
     use crate::tests::gated::{Gated, Op};

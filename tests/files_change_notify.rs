@@ -884,6 +884,51 @@ async fn a_rename_reaches_watches_by_the_kind_of_entry() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_watch_follows_a_directory_symlink_rename() {
+    let td = tempfile::tempdir().unwrap();
+    std::fs::create_dir(td.path().join("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", td.path().join("link")).unwrap();
+    let srv = Server::public(local(td.path()).watch_host_changes(false)).await;
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let link = watcher.open_dir("link").await;
+    let mid = arm(&mut watcher, link, 4096, NAMES, false).await;
+    rename(&mut maker, "link", "moved", false, FILE_DIRECTORY_FILE).await;
+    create_file(&mut maker, "moved\\new").await;
+    assert_eq!(
+        wait_notify(&mut watcher, mid, 4096).await,
+        (STATUS_SUCCESS, vec![added("new")])
+    );
+    watcher.close(link).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_alias_watch_follows_the_renamed_directory_to_its_delete_mark() {
+    let td = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(td.path().join("dir/sub")).unwrap();
+    std::os::unix::fs::symlink("dir", td.path().join("link")).unwrap();
+    let srv = Server::public(local(td.path()).watch_host_changes(false)).await;
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let sub = watcher.open_dir("link\\sub").await;
+    let mid = arm(&mut watcher, sub, 4096, NAMES, false).await;
+    rename(&mut maker, "dir\\sub", "moved", false, FILE_DIRECTORY_FILE).await;
+    let moved = maker
+        .open_with_options("moved", DELETE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    assert_eq!(maker.set_delete(moved, true).await, STATUS_SUCCESS);
+    assert_eq!(
+        wait_notify(&mut watcher, mid, 4096).await,
+        (STATUS_DELETE_PENDING, vec![])
+    );
+    watcher.close(sub).await;
+    maker.close(moved).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_mark_ends_watches_armed_through_a_symlink_to_the_directory() {
     let (srv, td) = server().await;
     std::fs::create_dir(td.path().join("d").join("w")).unwrap();

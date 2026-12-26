@@ -851,10 +851,14 @@ pub struct Counters {
     pub stats: AtomicUsize,
     /// Stats after this many fail; 0 for never.
     pub fail_stats_after: AtomicUsize,
+    pub fail_next_stat: std::sync::atomic::AtomicBool,
+    pub fail_resolution: std::sync::atomic::AtomicBool,
     /// When set, every open waits for a permit.
     pub open_gate: Option<Semaphore>,
     /// Holds a newly created file before the server registers its handle.
     pub created_gate: Option<Semaphore>,
+    pub ea_started: tokio::sync::Notify,
+    pub fail_eas_gate: Option<Semaphore>,
     pub close_gate: Option<Semaphore>,
     /// When set, every read waits for a permit.
     pub read_gate: Option<Semaphore>,
@@ -892,6 +896,13 @@ impl Probe {
 
 #[async_trait::async_trait]
 impl ShareBackend for Probe {
+    async fn resolve_path(&self, path: &SmbPath) -> SmbResult<smb_server::PathResolution> {
+        if self.counters.fail_resolution.swap(false, Ordering::SeqCst) {
+            return Err(smb_server::SmbError::NotSupported);
+        }
+        self.inner.resolve_path(path).await
+    }
+
     async fn open(
         &self,
         path: &SmbPath,
@@ -939,7 +950,9 @@ impl ShareBackend for Probe {
         self.counters
             .capability_checks
             .fetch_add(1, Ordering::SeqCst);
-        self.inner.capabilities()
+        let mut caps = self.inner.capabilities();
+        caps.extended_attributes |= self.counters.fail_eas_gate.is_some();
+        caps
     }
 }
 
@@ -973,10 +986,19 @@ impl Handle for ProbeHandle {
     async fn stat(&self) -> SmbResult<FileInfo> {
         let n = self.counters.stats.fetch_add(1, Ordering::SeqCst) + 1;
         let limit = self.counters.fail_stats_after.load(Ordering::SeqCst);
-        if limit != 0 && n > limit {
+        if self.counters.fail_next_stat.swap(false, Ordering::SeqCst) || (limit != 0 && n > limit) {
             return Err(smb_server::SmbError::NotSupported);
         }
         self.inner.stat().await
+    }
+
+    async fn set_eas(&self, eas: &[smb_server::Ea]) -> SmbResult<()> {
+        if let Some(gate) = &self.counters.fail_eas_gate {
+            self.counters.ea_started.notify_one();
+            gate.acquire().await.expect("gate").forget();
+            return Err(smb_server::SmbError::AccessDenied);
+        }
+        self.inner.set_eas(eas).await
     }
 
     async fn set_times(&self, times: FileTimes) -> SmbResult<()> {

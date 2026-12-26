@@ -478,7 +478,7 @@ mod wildcard;
 
 pub use backend::{
     BackendCapabilities, DirChange, DirChangeKind, DirEntry, DirWatch, FileInfo, FileTimes, Handle,
-    OpenAction, OpenIntent, OpenOptions, ShareBackend, VolumeInfo,
+    OpenAction, OpenIntent, OpenOptions, PathResolution, ShareBackend, VolumeInfo,
 };
 pub use builder::{Access, BuildError, Share, SmbServerBuilder};
 pub use bytes::Bytes;

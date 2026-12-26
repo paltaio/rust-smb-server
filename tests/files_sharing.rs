@@ -626,6 +626,223 @@ async fn delete_access_needs_share_delete() {
     b.close(fb).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_open_through_a_parent_alias_follows_its_rename() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::create_dir_all(root.join("dir/target")).unwrap();
+    std::os::unix::fs::symlink("dir", root.join("alias")).unwrap();
+    std::os::unix::fs::symlink("target", root.join("dir/link")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let link = a
+        .open_with_options("dir\\link", RW | DELETE, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    let alias = b
+        .open_with_options("alias\\link", RW | DELETE, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    assert_eq!(a.rename(link, "dir\\moved_link", false).await, 0);
+    assert_eq!(b.set_delete(alias, true).await, 0);
+    b.close(alias).await;
+    assert!(root.join("dir/moved_link").is_symlink());
+    a.close(link).await;
+    assert!(!root.join("dir/moved_link").is_symlink());
+    assert!(root.join("dir/target").is_dir());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_stream_open_removes_only_the_verified_base() {
+    for replace in [false, true] {
+        let td = tempdir().unwrap();
+        let (backend, counters) = Probe::new(
+            td.path(),
+            Counters {
+                unlink_gate: Some(Semaphore::new(0)),
+                ..Counters::default()
+            },
+        );
+        if !backend.capabilities().named_streams {
+            return;
+        }
+        // Probe opens the base on disk and refuses the named stream.
+        let server = Server::public(backend).await;
+        let mut maker = server.client().await;
+        let create = Create {
+            name: "new:s",
+            disposition: FILE_CREATE,
+            ..Create::default()
+        };
+        let path = td.path().join("new");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mid = maker.send_no_wait(Command::Create, &create.body()).await;
+            counters.unlink_started.notified().await;
+            assert!(path.exists());
+            assert_eq!(Counters::get(&counters.stats), 1);
+            if replace {
+                let replacement = td.path().join("replacement");
+                std::fs::write(&replacement, b"host data").unwrap();
+                std::fs::rename(replacement, &path).unwrap();
+            }
+            counters.unlink_gate.as_ref().unwrap().add_permits(1);
+            assert_eq!(
+                maker.recv(mid, Command::Create).await.0,
+                ntstatus::STATUS_ACCESS_DENIED
+            );
+        })
+        .await
+        .expect("rollback must finish");
+        if replace {
+            assert_eq!(std::fs::read(path).unwrap(), b"host data");
+        } else {
+            assert!(!path.exists());
+        }
+    }
+}
+
+fn create_with_eas() -> Create<'static> {
+    let mut create = Create {
+        name: "new",
+        disposition: FILE_CREATE,
+        ..Create::default()
+    };
+    CreateContext::encode_chain(
+        &[CreateContext {
+            name: CreateContext::NAME_EXTA.to_vec(),
+            data: b"\0\0\0\0\0\x01\x01\0n\0v".to_vec(),
+        }],
+        &mut create.contexts,
+    )
+    .unwrap();
+    create
+}
+
+#[tokio::test]
+async fn failed_eas_remove_only_an_unclaimed_creation() {
+    for writer in [false, true] {
+        let td = tempdir().unwrap();
+        let (backend, counters) = Probe::new(
+            td.path(),
+            Counters {
+                fail_eas_gate: Some(Semaphore::new(0)),
+                ..Counters::default()
+            },
+        );
+        let server = Server::public(backend).await;
+        let mut maker = server.client().await;
+        let mut other = server.client().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mid = maker
+                .send_no_wait(Command::Create, &create_with_eas().body())
+                .await;
+            counters.ea_started.notified().await;
+            if writer {
+                let id = other.open("new", RW, SHARE_ALL).await.unwrap();
+                assert_eq!(other.write(id, 0, b"saved").await, Ok(5));
+                assert_eq!(other.flush(id).await, 0);
+                other.close(id).await;
+            }
+            counters.fail_eas_gate.as_ref().unwrap().add_permits(1);
+            assert_eq!(
+                maker.recv(mid, Command::Create).await.0,
+                ntstatus::STATUS_ACCESS_DENIED
+            );
+        })
+        .await
+        .expect("EA failure must finish");
+        let path = td.path().join("new");
+        if writer {
+            assert_eq!(std::fs::read(path).unwrap(), b"saved");
+        } else {
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_creator_preserves_the_lease_holders_writes() {
+    claimed_create(true, "new").await;
+    #[cfg(unix)]
+    claimed_create(true, "alias").await;
+}
+
+#[tokio::test]
+async fn failed_creator_stat_preserves_writes_after_the_writer_closes() {
+    claimed_create(false, "new").await;
+    #[cfg(unix)]
+    claimed_create(false, "alias").await;
+}
+
+async fn claimed_create(cancel: bool, name: &str) {
+    use std::sync::atomic::Ordering;
+
+    let td = tempdir().unwrap();
+    #[cfg(unix)]
+    if name != "new" {
+        std::os::unix::fs::symlink("new", td.path().join(name)).unwrap();
+    }
+    let (backend, counters) = Probe::new(
+        td.path(),
+        Counters {
+            created_gate: Some(Semaphore::new(0)),
+            fail_eas_gate: cancel.then(|| Semaphore::new(1)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut maker = server.client().await;
+    let mut holder = server.client().await;
+    let create = if cancel {
+        create_with_eas()
+    } else {
+        Create {
+            name: "new",
+            disposition: FILE_CREATE,
+            ..Create::default()
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mid = maker.send_no_wait(Command::Create, &create.body()).await;
+        assert!(eventually(|| Counters::get(&counters.opens) == 1).await);
+        let held = holder
+            .create(leased(name, rqls_v1([1; 16], RWH)))
+            .await
+            .unwrap();
+        assert_eq!(lease_reply(&held).unwrap().state, RWH);
+        assert_eq!(holder.write(held.file_id, 0, b"saved").await, Ok(5));
+        assert_eq!(holder.flush(held.file_id).await, 0);
+        let gate = counters.created_gate.as_ref().unwrap();
+        if cancel {
+            gate.add_permits(1);
+            let id = maker.recv_interim(mid).await;
+            maker.cancel(mid, Some(id)).await;
+            assert_eq!(
+                maker.recv(mid, Command::Create).await.0,
+                ntstatus::STATUS_CANCELLED
+            );
+            holder.close(held.file_id).await;
+        } else {
+            holder.close(held.file_id).await;
+            // Only the creator's first stat fails. A retry would identify the claimed file.
+            counters.fail_next_stat.store(true, Ordering::SeqCst);
+            gate.add_permits(1);
+            assert_eq!(
+                maker.recv(mid, Command::Create).await.0,
+                ntstatus::STATUS_NOT_SUPPORTED
+            );
+        }
+        let reopened = holder.open("new", RW, SHARE_ALL).await.unwrap();
+        assert_eq!(holder.read(reopened, 0, 5).await.unwrap(), b"saved");
+        holder.close(reopened).await;
+    })
+    .await
+    .expect("creator and writer must finish");
+}
+
 #[tokio::test]
 async fn ea_release_no_deadlock() {
     let td = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -648,19 +865,7 @@ async fn ea_release_no_deadlock() {
     let mut holder = server.client().await;
     let mut mover = server.client().await;
     let source = mover.open("source", DELETE, SHARE_ALL).await.unwrap();
-    let mut create = Create {
-        name: "new",
-        disposition: FILE_CREATE,
-        ..Create::default()
-    };
-    CreateContext::encode_chain(
-        &[CreateContext {
-            name: CreateContext::NAME_EXTA.to_vec(),
-            data: b"\0\0\0\0\0\x01\x01\0n\0v".to_vec(),
-        }],
-        &mut create.contexts,
-    )
-    .unwrap();
+    let create = create_with_eas();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         // Take a write lease between creation on disk and registration in the file table.

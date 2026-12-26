@@ -363,6 +363,88 @@ async fn a_directory_rename_waits_for_handle_caching_below_it_to_be_given_up() {
     assert_eq!(status, 0);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn moving_a_directory_symlink_breaks_only_handles_below_its_name() {
+    let (server, td) = server().await;
+    let root = td.path();
+    std::os::unix::fs::symlink("d", root.join("link")).unwrap();
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let child = hold_rh(&mut a, "link\\f.txt", KEY_A, SHARE_ALL).await;
+    let link = b
+        .open_with_options("link", DELETE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    let mid = b
+        .send_no_wait(Command::SetInfo, &rename_body(link, "moved_link", false))
+        .await;
+    let notice = a.next_break(WAIT).await.expect("break below link");
+    assert_break(&notice, KEY_A, RH, R);
+    assert_eq!(ack(&mut a, KEY_A, R).await, (0, Some(R)));
+    assert_eq!(
+        b.recv(mid, Command::SetInfo).await.0,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    a.close(child).await;
+
+    let direct = a.open("d\\f.txt", RW | DELETE, SHARE_ALL).await.unwrap();
+    assert_eq!(b.rename(link, "moved_link", false).await, 0);
+    std::fs::create_dir(root.join("link")).unwrap();
+    std::fs::write(root.join("link/f.txt"), b"replacement").unwrap();
+    assert_eq!(a.set_delete(direct, true).await, 0);
+    a.close(direct).await;
+    b.close(link).await;
+    assert!(!root.join("d/f.txt").exists());
+    assert_eq!(
+        std::fs::read(root.join("link/f.txt")).unwrap(),
+        b"replacement"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn moving_a_symlink_breaks_a_child_lease_through_a_parent_alias() {
+    let (server, td) = server().await;
+    let root = td.path();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", root.join("alias")).unwrap();
+    std::os::unix::fs::symlink("../d", root.join("dir/link")).unwrap();
+    std::fs::write(root.join("d/direct"), b"direct").unwrap();
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let child = hold_rh(&mut a, "alias\\link\\f.txt", KEY_A, SHARE_ALL).await;
+    let direct = hold_rh(&mut a, "d\\direct", KEY_B, SHARE_ALL).await;
+    let link = b
+        .open_with_options(
+            "dir\\link",
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_DIRECTORY_FILE,
+        )
+        .await
+        .unwrap();
+    let mid = b
+        .send_no_wait(Command::SetInfo, &rename_body(link, "dir\\moved", false))
+        .await;
+    let frame = tokio::time::timeout(WAIT, b.next_frame()).await.unwrap();
+    assert_eq!(status(&frame), ntstatus::STATUS_PENDING);
+    let notice = a.next_break(WAIT).await.expect("break below link");
+    assert_break(&notice, KEY_A, RH, R);
+    assert_eq!(ack(&mut a, KEY_A, R).await, (0, Some(R)));
+    assert!(a.drain_breaks().await.is_empty());
+    assert_eq!(
+        b.recv(mid, Command::SetInfo).await.0,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    a.close(child).await;
+    assert_eq!(b.rename(link, "dir\\moved", false).await, 0);
+    assert!(a.drain_breaks().await.is_empty());
+    assert_eq!(a.read(direct, 0, 6).await.unwrap(), b"direct");
+    a.close(direct).await;
+    b.close(link).await;
+    assert!(root.join("dir/moved").is_symlink());
+}
+
 #[tokio::test]
 async fn an_open_child_blocks_a_directory_rename_over_a_closing_target() {
     rename_over_closing_target(false).await;

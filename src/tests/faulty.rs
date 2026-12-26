@@ -68,6 +68,7 @@ struct State {
     write_log: Vec<(u64, usize)>,
     truncate_log: Vec<u64>,
     open_fault: Option<OpenFault>,
+    resolve_fault: Option<SmbError>,
     unlink_fault: Option<Fault>,
     rename_fault: Option<Fault>,
     write_fault: Option<Fault>,
@@ -75,6 +76,7 @@ struct State {
     truncate_fault: Option<Fault>,
     close_fault: Option<Fault>,
     list_fault: Option<Fault>,
+    deny_next_handle_stat: bool,
     stat_fault: Option<Fault>,
     max_read: Option<u32>,
     max_write: Option<usize>,
@@ -192,6 +194,11 @@ impl<B: ShareBackend> Faulty<B> {
         }
     }
 
+    #[cfg(feature = "localfs")]
+    pub(crate) fn fail_resolution(&self, error: SmbError) {
+        self.state.lock().unwrap().resolve_fault = Some(error);
+    }
+
     /// Fails the `nth` open from now (1 is the next one) with `error`,
     /// counting only the opens for which `when` is true of the path and the
     /// options. The failed open creates nothing.
@@ -255,6 +262,10 @@ impl<B: ShareBackend> Faulty<B> {
     /// Fails the `nth` listing from now (1 is the next one) with `error`.
     pub(crate) fn fail_listing(&self, nth: usize, error: SmbError) {
         self.state.lock().unwrap().list_fault = Some(Fault::new(nth, error));
+    }
+
+    pub(crate) fn deny_stat_on_next_handle(&self) {
+        self.state.lock().unwrap().deny_next_handle_stat = true;
     }
 
     /// Fails the `nth` `stat` of a handle from now (1 is the next one) with
@@ -347,6 +358,7 @@ impl<B: ShareBackend> Faulty<B> {
 
     fn wrap(&self, handle: Box<dyn Handle>) -> Box<dyn Handle> {
         Box::new(FaultyHandle {
+            deny_stat: std::mem::take(&mut self.state.lock().unwrap().deny_next_handle_stat),
             inner: handle,
             state: Arc::clone(&self.state),
         })
@@ -355,6 +367,13 @@ impl<B: ShareBackend> Faulty<B> {
 
 #[async_trait]
 impl<B: ShareBackend> ShareBackend for Faulty<B> {
+    async fn resolve_path(&self, path: &SmbPath) -> SmbResult<crate::PathResolution> {
+        if let Some(error) = self.state.lock().unwrap().resolve_fault.take() {
+            return Err(error);
+        }
+        self.inner.resolve_path(path).await
+    }
+
     async fn open(
         &self,
         path: &SmbPath,
@@ -453,6 +472,7 @@ impl<B: ShareBackend> ShareBackend for Faulty<B> {
 }
 
 struct FaultyHandle {
+    deny_stat: bool,
     inner: Box<dyn Handle>,
     state: Arc<Mutex<State>>,
 }
@@ -517,6 +537,9 @@ impl Handle for FaultyHandle {
     }
 
     async fn stat(&self) -> SmbResult<FileInfo> {
+        if self.deny_stat {
+            return Err(SmbError::AccessDenied);
+        }
         let fault = due(&mut self.state.lock().unwrap().stat_fault);
         if let Some(fault) = fault {
             return Err(fault.error);

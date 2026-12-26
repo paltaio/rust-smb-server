@@ -35,10 +35,10 @@ use crate::dispatch::HandlerResponse;
 use crate::ea::{self, Ea};
 use crate::error::SmbError;
 use crate::files::{
-    AfterSend, BreakWait, CONTENT_CHANGED, Change, Closing, Durability, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRef, Granted, LeaseId, LeaseRef, LeaseRequest,
-    LeaseState, LeaseVersion, MAX_BREAK_WAIT, OpenRequest, OpenSlot, Refused, STREAM_BASE_CHANGED,
-    STREAM_CHANGED, Sharing, finish_close, v2_timeout,
+    AfterSend, BreakWait, CONTENT_CHANGED, Change, Closing, CreateClaim, Durability,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRef, Granted, LeaseId, LeaseRef,
+    LeaseRequest, LeaseState, LeaseVersion, LinkPath, MAX_BREAK_WAIT, OpenRequest, OpenSlot,
+    Refused, STREAM_BASE_CHANGED, STREAM_CHANGED, Sharing, finish_close, v2_timeout,
 };
 use crate::handlers::aapl;
 use crate::handlers::reconnect::{self, Reconnect};
@@ -684,9 +684,7 @@ struct Reserved {
     /// The backend open, when it already ran. An open that truncates runs
     /// it after the wait, so data the clients write back first is not lost
     /// to the truncation.
-    opened: Option<(HeldHandle, OpenAction)>,
-    /// The open made the file, which has yet to get the extended
-    /// attributes of the CREATE; a CREATE that gives up removes it again.
+    opened: Option<(HeldHandle, OpenAction, bool)>,
     made_without_eas: bool,
 }
 
@@ -699,7 +697,8 @@ impl Reserved {
         args: &CreateArgs,
         checks: Checks,
     ) -> Result<bool, Failed> {
-        let handle = probe_existing(share, &args.path, args.stream.as_ref(), args.opts).await?;
+        let handle =
+            probe_existing(share, &self.file.link(), args.stream.as_ref(), args.opts).await?;
         let result = match handle.stat().await {
             Ok(info) if self.file.is_for(&info, &args.path) => checks
                 .validate(handle.as_ref(), &info, args.opts, args.sharing.access)
@@ -742,9 +741,7 @@ impl Stage {
         matches!(self, Stage::Start)
     }
 
-    /// Gives up what a waiting CREATE holds, closing its backend handle. A
-    /// file it made that still lacks the CREATE's extended attributes goes
-    /// again, as on delete-on-close.
+    /// A cancelled reservation removes only a file still missing its requested EAs.
     async fn release(self) {
         if let Stage::Reserved(reserved) = self {
             let Reserved {
@@ -753,27 +750,45 @@ impl Stage {
                 made_without_eas,
                 ..
             } = *reserved;
-            match opened {
-                Some((handle, _)) if made_without_eas => {
-                    let is_directory = file.is_directory();
-                    finish_close(
-                        Some(handle.take()),
-                        Some(file),
-                        true,
-                        is_directory,
-                        Closing::ReadOnly,
-                        false,
-                    )
-                    .await;
-                }
-                Some((handle, _)) => {
-                    let _ = handle.take().close().await;
-                    drop(file);
-                }
-                None => drop(file),
+            if let Some((handle, _, _)) = opened {
+                let directory = file.is_directory() && file.stream().is_none();
+                let delete = made_without_eas && file.reserve_rollback();
+                finish_close(
+                    Some(handle.take()),
+                    Some(file),
+                    delete,
+                    directory,
+                    Closing::ReadOnly,
+                    false,
+                )
+                .await;
             }
         }
     }
+}
+
+/// Close a registered open, removing only what this CREATE made.
+async fn abandon_open(
+    file: FileRef,
+    handle: Box<dyn Handle>,
+    action: OpenAction,
+    created_base: bool,
+) {
+    let stream = file.stream().is_some();
+    let delete = action == OpenAction::Created && file.reserve_rollback();
+    if delete && created_base && stream {
+        file.mark_created_base();
+    }
+    let directory = file.is_directory() && !stream;
+    finish_close(
+        Some(handle),
+        Some(file),
+        delete,
+        directory,
+        Closing::ReadOnly,
+        false,
+    )
+    .await;
 }
 
 /// How an attempt ended.
@@ -1081,7 +1096,7 @@ async fn attempt(
         // The writer can set READONLY before acknowledging the break.
         // Recheck the grant before testing it against intervening opens.
         if let Some(access) = args.read_only_access
-            && let Some((HeldHandle(Some(handle)), OpenAction::Opened)) = &reserved.opened
+            && let Some((HeldHandle(Some(handle)), OpenAction::Opened, _)) = &reserved.opened
         {
             if let Some(wait) = reserved.file.write_break_wait() {
                 return Step::Wait(wait, stage);
@@ -1116,6 +1131,13 @@ async fn attempt(
         return fail(status);
     }
 
+    let link = match &stage {
+        Stage::Reserved(reserved) => reserved.file.link(),
+        _ => match backend.resolve_path(path).await {
+            Ok(result) => LinkPath::resolved(path, result),
+            Err(e) => return fail(e.to_nt_status()),
+        },
+    };
     let break_handles = stage.break_handles();
     let open_request = |sharing, overwrite| OpenRequest {
         sharing,
@@ -1133,10 +1155,7 @@ async fn attempt(
 
     let open_failed = |e: Failed| {
         debug!(error = ?e, path = %path, "backend open failed");
-        let case_sensitive = backend.capabilities().case_sensitive;
-        if matches!(e, Failed::Backend(SmbError::Exists))
-            && share.files.delete_pending_at(path, case_sensitive)
-        {
+        if matches!(e, Failed::Backend(SmbError::Exists)) && share.files.delete_pending_at(&link) {
             return fail(ntstatus::STATUS_DELETE_PENDING);
         }
         fail(e.status())
@@ -1146,6 +1165,9 @@ async fn attempt(
         args.intent,
         OpenIntent::Truncate | OpenIntent::OverwriteOrCreate
     );
+    let claim = (!matches!(stage, Stage::Reserved(_))
+        && !matches!(args.intent, OpenIntent::Open | OpenIntent::Truncate))
+    .then(|| share.files.begin_create(&link));
     let (slot, lease_ref, reserved, opened, registered) = match stage {
         Stage::Reserved(reserved) => {
             let Reserved {
@@ -1155,8 +1177,8 @@ async fn attempt(
                 opened,
                 ..
             } = *reserved;
-            let opened = opened.map(|(handle, action)| (handle.take(), action));
-            if let Some((_, OpenAction::Overwritten)) = &opened {
+            let opened = opened.map(|(handle, action, created)| (handle.take(), action, created));
+            if let Some((_, OpenAction::Overwritten, _)) = &opened {
                 file.finish_overwrite();
             }
             let registered = opened.is_some();
@@ -1187,7 +1209,7 @@ async fn attempt(
                     break (None, None);
                 }
                 let request = open_request(args.sharing, true);
-                match reserve_existing(&share, path, stream, args.opts, checks, request).await {
+                match reserve_existing(&share, &link, stream, args.opts, checks, request).await {
                     Ok(Probe::Reserved(file, Some(wait))) => {
                         let reserved = Reserved {
                             file,
@@ -1212,7 +1234,17 @@ async fn attempt(
                             intent: OpenIntent::Create,
                             ..args.opts
                         };
-                        match open_reported(&share, path, stream, create, false, None).await {
+                        match open_reported(
+                            &share,
+                            &link,
+                            stream,
+                            create,
+                            false,
+                            None,
+                            claim.as_ref(),
+                        )
+                        .await
+                        {
                             Ok(opened) => break (None, Some(opened)),
                             Err(Failed::Backend(SmbError::Exists)) if tries < 2 => tries += 1,
                             Err(e) => return open_failed(e),
@@ -1251,15 +1283,16 @@ async fn attempt(
     }
 
     // The open this attempt made, or the one a waiting CREATE kept.
-    let (handle, action) = match opened {
+    let (handle, action, created_base) = match opened {
         Some(opened) => opened,
         None => match open_reported(
             &share,
-            path,
+            &link,
             stream,
             args.opts,
             replaced.is_some(),
             reserved.as_ref(),
+            claim.as_ref(),
         )
         .await
         {
@@ -1268,10 +1301,10 @@ async fn attempt(
                 if e.status() == ntstatus::STATUS_ACCESS_DENIED
                     && args.read_only_access.is_some() =>
             {
-                match open_if_read_only(&share, args).await {
+                match open_if_read_only(&share, args, &link).await {
                     Ok(Some((handle, info))) => {
                         observed = Some(info);
-                        (handle, OpenAction::Opened)
+                        (handle, OpenAction::Opened, false)
                     }
                     Ok(None) => return open_failed(e),
                     Err(e) => return open_failed(e),
@@ -1333,7 +1366,14 @@ async fn attempt(
         reserved => {
             drop(reserved);
             let overwrite = action == OpenAction::Overwritten;
-            match FileRef::register(&share, &info, path, open_request(sharing, overwrite)) {
+            let creation = claim.as_ref().filter(|_| action == OpenAction::Created);
+            match FileRef::register_with_claim(
+                &share,
+                &info,
+                link,
+                open_request(sharing, overwrite),
+                creation,
+            ) {
                 Ok((file, None)) => {
                     if overwrite {
                         file.finish_overwrite();
@@ -1345,7 +1385,7 @@ async fn attempt(
                         file,
                         slot,
                         lease_ref,
-                        opened: Some((HeldHandle(Some(handle)), action)),
+                        opened: Some((HeldHandle(Some(handle)), action, created_base)),
                         made_without_eas: action == OpenAction::Created
                             && stream.is_none()
                             && args.eas.as_ref().is_ok_and(|eas| !eas.is_empty()),
@@ -1354,11 +1394,16 @@ async fn attempt(
                 }
                 Err(r) => {
                     let _ = handle.close().await;
+                    if let Some(claim) = creation {
+                        undo_create(&share, path, stream, created_base, info.file_index, claim)
+                            .await;
+                    }
                     return refused(r, Stage::AfterHandleBreak);
                 }
             }
         }
     };
+    drop(claim);
     // The streams are marked before another CREATE can open one, and the
     // ones made after the overwrite are left alone.
     let unopened = if action == OpenAction::Overwritten && stream.is_none() && share.named_streams {
@@ -1386,16 +1431,7 @@ async fn attempt(
     };
     if let Err(status) = set {
         debug!(status, path = %path, "extended attributes of a new file not set");
-        let is_directory = info.is_directory;
-        finish_close(
-            Some(handle),
-            Some(file),
-            true,
-            is_directory,
-            Closing::ReadOnly,
-            false,
-        )
-        .await;
+        abandon_open(file, handle, action, created_base).await;
         return fail(status);
     }
     let mut granted = None;
@@ -1412,8 +1448,7 @@ async fn attempt(
                 after_send = Some(guard);
             }
             Err(status) => {
-                drop(file);
-                let _ = handle.close().await;
+                abandon_open(file, handle, action, created_base).await;
                 return fail(status);
             }
         }
@@ -1484,9 +1519,8 @@ async fn attempt(
         drop(tree);
         // The open leaves the table, ending a lease it alone held, before
         // the guard could send a break held back for that lease.
-        drop(file);
+        abandon_open(file, handle, action, created_base).await;
         drop(after_send);
-        let _ = handle.close().await;
         return fail(ntstatus::STATUS_NETWORK_NAME_DELETED);
     }
     let file_id = match &durable {
@@ -1543,12 +1577,14 @@ async fn attempt(
 /// replaced (`eas_replaced`) reports that with it.
 async fn open_reported(
     share: &ShareBindings,
-    path: &SmbPath,
+    link: &LinkPath,
     stream: Option<&StreamName>,
     opts: OpenOptions,
     eas_replaced: bool,
     reserved: Option<&FileRef>,
-) -> Result<(Box<dyn Handle>, OpenAction), Failed> {
+    claim: Option<&CreateClaim<'_>>,
+) -> Result<(Box<dyn Handle>, OpenAction, bool), Failed> {
+    let path = &link.path;
     let names = if opts.directory {
         FILE_NOTIFY_CHANGE_DIR_NAME
     } else {
@@ -1563,7 +1599,7 @@ async fn open_reported(
     }];
     let may_create = !matches!(opts.intent, OpenIntent::Open | OpenIntent::Truncate);
     let expected = may_create.then(|| share.watches.expect(&added, None));
-    let (created, opened) = backend_open(share, path, stream, opts).await;
+    let (created, opened) = backend_open(share, link, stream, opts, claim).await;
     let action = opened.as_ref().ok().map(|(_, action)| *action);
     if opened.is_ok()
         && let Some(file) = reserved
@@ -1583,7 +1619,7 @@ async fn open_reported(
                     .filter(|name| {
                         !share
                             .files
-                            .stream_delete_pending(&info, path, name, case_sensitive)
+                            .stream_delete_pending(&info, link, name, case_sensitive)
                     })
                     .collect(),
                 (Err(e), _) | (_, Err(e)) => {
@@ -1662,7 +1698,7 @@ async fn open_reported(
         _ if !changes.is_empty() => share.watches.report(&changes),
         _ => {}
     }
-    opened
+    opened.map(|(handle, action)| (handle, action, created))
 }
 
 /// Why a backend open for a CREATE failed.
@@ -1707,10 +1743,12 @@ impl Failed {
 /// names lock.
 async fn backend_open(
     share: &ShareBindings,
-    path: &SmbPath,
+    link: &LinkPath,
     stream: Option<&StreamName>,
     opts: OpenOptions,
+    claim: Option<&CreateClaim<'_>>,
 ) -> (bool, Result<(Box<dyn Handle>, OpenAction), Failed>) {
+    let path = &link.path;
     let backend = share.backend.as_ref();
     let Some(stream) = stream else {
         let opened = backend.open(path, opts).await;
@@ -1746,10 +1784,9 @@ async fn backend_open(
         Err(e) => return (false, Err(stream_error(e).into())),
     };
     let created = action == OpenAction::Created;
-    let case_sensitive = backend.capabilities().case_sensitive;
     let (info, refused) = match file.stat().await {
         Ok(info) => {
-            let refused = stream_refusal(share, &info, path, stream, opts);
+            let refused = stream_refusal(share, &info, link, stream, opts);
             (Some(info), refused)
         }
         Err(e) => (None, Some(Failed::from(stream_error(e)))),
@@ -1793,19 +1830,34 @@ async fn backend_open(
             )
         }
         Err(failed) => {
-            // A CREATE of the file itself may have opened it meanwhile; the
-            // file then stays.
-            let opened_elsewhere = info
-                .as_ref()
-                .is_none_or(|info| share.files.has_opens(info, path, case_sensitive));
-            if created
-                && !opened_elsewhere
-                && let Err(e) = backend.unlink(path).await
-            {
-                debug!(error = %e, path = %path, "file made for a stream not removed");
+            if created && let (Some(claim), Some(info)) = (claim, info) {
+                undo_create(share, path, Some(stream), true, info.file_index, claim).await;
             }
             (false, Err(failed))
         }
+    }
+}
+
+/// A concurrent open can claim the new file before registration finishes.
+async fn undo_create(
+    share: &ShareBindings,
+    path: &SmbPath,
+    stream: Option<&StreamName>,
+    created_base: bool,
+    index: u64,
+    claim: &CreateClaim<'_>,
+) {
+    let backend = share.backend.as_ref();
+    let stream = stream.filter(|_| !created_base);
+    if !claim.reserve_removal(index, backend.capabilities().case_sensitive, stream) {
+        return;
+    }
+    let removed = match stream {
+        Some(stream) => backend.remove_stream(path, index, stream).await,
+        _ => backend.unlink_open(path, index).await,
+    };
+    if let Err(e) = removed {
+        debug!(error = %e, path = %path, "failed to remove an incomplete create");
     }
 }
 
@@ -1816,13 +1868,14 @@ const READ_ONLY_DENIED: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_C
 async fn open_if_read_only(
     share: &ShareBindings,
     args: &CreateArgs,
+    link: &LinkPath,
 ) -> Result<Option<(Box<dyn Handle>, FileInfo)>, Failed> {
     let opts = OpenOptions {
         intent: OpenIntent::Open,
         write: false,
         ..args.opts
     };
-    let (handle, _) = match backend_open(share, &args.path, args.stream.as_ref(), opts)
+    let (handle, _) = match backend_open(share, link, args.stream.as_ref(), opts, None)
         .await
         .1
     {
@@ -1863,14 +1916,14 @@ fn read_only_refusal(info: &FileInfo, opts: OpenOptions, access: u32) -> Option<
 fn stream_refusal(
     share: &ShareBindings,
     info: &FileInfo,
-    path: &SmbPath,
+    link: &LinkPath,
     stream: &StreamName,
     opts: OpenOptions,
 ) -> Option<Failed> {
     let case_sensitive = share.backend.capabilities().case_sensitive;
     if share
         .files
-        .stream_delete_pending(info, path, stream, case_sensitive)
+        .stream_delete_pending(info, link, stream, case_sensitive)
     {
         return Some(Failed::Refused(ntstatus::STATUS_DELETE_PENDING));
     }
@@ -1953,7 +2006,7 @@ enum Probe {
 /// the backend refuses a read-only open.
 async fn probe_existing(
     share: &ShareBindings,
-    path: &SmbPath,
+    link: &LinkPath,
     stream: Option<&StreamName>,
     opts: OpenOptions,
 ) -> Result<Box<dyn Handle>, Failed> {
@@ -1968,9 +2021,9 @@ async fn probe_existing(
         write_attributes: false,
         ..probe
     };
-    let mut opened = backend_open(share, path, stream, read_only).await.1;
+    let mut opened = backend_open(share, link, stream, read_only, None).await.1;
     if matches!(opened, Err(ref e) if !e.is_missing()) && probe.write {
-        opened = backend_open(share, path, stream, probe).await.1;
+        opened = backend_open(share, link, stream, probe, None).await.1;
     }
     opened.map(|(handle, _)| handle)
 }
@@ -1979,24 +2032,26 @@ async fn probe_existing(
 /// share's table before truncation.
 async fn reserve_existing(
     share: &Arc<ShareBindings>,
-    path: &SmbPath,
+    link: &LinkPath,
     stream: Option<&StreamName>,
     opts: OpenOptions,
     checks: Checks,
     req: OpenRequest,
 ) -> Result<Probe, Refused> {
-    let handle = match probe_existing(share, path, stream, opts).await {
+    let handle = match probe_existing(share, link, stream, opts).await {
         Ok(handle) => handle,
         Err(e) if e.is_missing() => return Ok(Probe::Missing(e)),
         Err(e) => return Err(e.status().into()),
     };
     let result = match handle.stat().await {
-        Ok(info) => checks
+        Ok(info) => match checks
             .validate(handle.as_ref(), &info, opts, req.sharing.access)
             .await
-            .map_err(Refused::from)
-            .and_then(|()| FileRef::register(share, &info, path, req))
-            .map(|(file, wait)| Probe::Reserved(file, wait)),
+        {
+            Ok(()) => FileRef::register(share, &info, link.clone(), req)
+                .map(|(file, wait)| Probe::Reserved(file, wait)),
+            Err(status) => Err(status.into()),
+        },
         Err(e) => Err(e.to_nt_status().into()),
     };
     let _ = handle.close().await;
@@ -2781,7 +2836,12 @@ mod tests {
                 .is_ok()
         };
 
-        let (created, opened) = backend_open(&share, &path, Some(&stream), opts).await;
+        let link = LinkPath::from(&path);
+        let open = || async {
+            let claim = share.files.begin_create(&link);
+            backend_open(&share, &link, Some(&stream), opts, Some(&claim)).await
+        };
+        let (created, opened) = open().await;
         assert!(!created);
         assert_eq!(
             opened.err().map(|e| e.status()),
@@ -2797,7 +2857,7 @@ mod tests {
         let other = FileRef::register(&share, &FileInfo::new("new"), &path, sharing.into())
             .unwrap()
             .0;
-        let (created, opened) = backend_open(&share, &path, Some(&stream), opts).await;
+        let (created, opened) = open().await;
         assert!(!created && opened.is_err());
         assert!(exists().await, "left to the other open");
         drop(other);

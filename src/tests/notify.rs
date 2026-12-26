@@ -1294,14 +1294,21 @@ async fn a_delete_that_waited_for_a_rename_removes_the_file_by_its_new_name() {
         let state = Arc::clone(&state);
         async move { close(&mut deleter, &state, doomed).await }
     });
-    let pending = "d\\f".parse().unwrap();
+    let pending: crate::SmbPath = "d\\f".parse().unwrap();
     for _ in 0..100 {
-        if share.files.delete_pending_at(&pending, false) {
+        if share
+            .files
+            .delete_pending_at(&crate::files::LinkPath::from(&pending))
+        {
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert!(share.files.delete_pending_at(&pending, false));
+    assert!(
+        share
+            .files
+            .delete_pending_at(&crate::files::LinkPath::from(&pending))
+    );
     settle().await;
     assert_eq!(backend.renames(), 0);
     {

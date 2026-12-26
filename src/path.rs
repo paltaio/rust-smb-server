@@ -113,6 +113,12 @@ impl SmbPath {
         Ok(out)
     }
 
+    pub(crate) fn with_suffix(&self, suffix: &[String]) -> Self {
+        let mut components = self.components.clone();
+        components.extend_from_slice(suffix);
+        Self { components }
+    }
+
     /// Render as a backslash-separated string. Empty for root.
     pub fn display_backslash(&self) -> String {
         self.components.join("\\")
@@ -137,9 +143,7 @@ pub(crate) fn rebase(
     if !starts_with(path, from, case_sensitive) {
         return None;
     }
-    let mut components = to.components.clone();
-    components.extend_from_slice(&path.components[from.components.len()..]);
-    Some(SmbPath { components })
+    Some(to.with_suffix(&path.components[from.components.len()..]))
 }
 
 fn starts_with(path: &SmbPath, prefix: &SmbPath, case_sensitive: bool) -> bool {
