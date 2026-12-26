@@ -80,6 +80,117 @@ async fn refused_overwrite_leaves_the_file_alone() {
 }
 
 #[tokio::test]
+async fn overwrite_implied_access_only_at_admit() {
+    let td = tempdir().unwrap();
+    let path = td.path().join("f.txt");
+    std::fs::write(&path, b"original").unwrap();
+    let server = Server::public(local(td.path())).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let mut c = server.client().await;
+
+    let held = a
+        .create(Create {
+            share: SHARE_READ | SHARE_WRITE,
+            ..leased("f.txt", rqls_v1([1; 16], RWH))
+        })
+        .await
+        .unwrap();
+    assert_eq!(lease_reply(&held).unwrap().state, RWH);
+    let overwrite = Create {
+        name: "f.txt",
+        disposition: FILE_OVERWRITE,
+        access: FILE_READ_ATTRIBUTES,
+        ..Create::default()
+    };
+    let mid = b.send_no_wait(Command::Create, &overwrite.body()).await;
+    let notice = a.next_break(Duration::from_secs(5)).await.unwrap();
+    assert_eq!((notice.lease_key, notice.new_lease_state), ([1; 16], 0));
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    a.write(held.file_id, 0, b"written back").await.unwrap();
+    assert_eq!(a.ack(notice.lease_key, 0).await, 0);
+    let (status, body) = b.recv(mid, Command::Create).await;
+    assert_eq!(status, 0);
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    a.close(held.file_id).await;
+
+    // B's attribute handle allows another client to cache writes.
+    let cached = c
+        .create(leased("f.txt", rqls_v1([2; 16], RWH)))
+        .await
+        .unwrap();
+    assert_eq!(lease_reply(&cached).unwrap().state, RWH);
+    c.close(cached.file_id).await;
+    b.close(CreateResponse::parse(&body).unwrap().file_id).await;
+
+    for (disposition, share) in [
+        (FILE_OVERWRITE, SHARE_READ),
+        (FILE_OVERWRITE_IF, SHARE_READ),
+        (FILE_SUPERSEDE, SHARE_READ | SHARE_WRITE),
+    ] {
+        let request = Create {
+            name: "f.txt",
+            disposition,
+            access: FILE_READ_DATA,
+            share: SHARE_READ,
+            ..Create::default()
+        };
+        let reader = a.open("f.txt", FILE_READ_DATA, share).await.unwrap();
+        assert_eq!(
+            b.create(request.clone()).await.unwrap_err(),
+            ntstatus::STATUS_SHARING_VIOLATION,
+            "disposition {disposition}"
+        );
+        a.close(reader).await;
+
+        let opened = b.create(request).await.unwrap();
+        let reader = c.open("f.txt", FILE_READ_DATA, SHARE_READ).await.unwrap();
+        c.close(reader).await;
+        b.close(opened.file_id).await;
+    }
+}
+
+#[tokio::test]
+async fn overwrite_rechecks_implied_access_after_a_lease_break() {
+    let td = tempdir().unwrap();
+    let path = td.path().join("f.txt");
+    std::fs::write(&path, b"original").unwrap();
+    let server = Server::public(local(td.path())).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let reader = Create {
+        access: FILE_READ_DATA,
+        ..leased("f.txt", rqls_v1([1; 16], RWH))
+    };
+    let held = a.create(reader.clone()).await.unwrap();
+    assert_eq!(lease_reply(&held).unwrap().state, RWH);
+    let overwrite = Create {
+        name: "f.txt",
+        disposition: FILE_OVERWRITE,
+        access: FILE_READ_DATA,
+        ..Create::default()
+    };
+    let mid = b.send_no_wait(Command::Create, &overwrite.body()).await;
+    let notice = a.next_break(Duration::from_secs(5)).await.unwrap();
+    // A stops sharing writes on a second handle before acknowledging.
+    let second = a
+        .create(Create {
+            share: SHARE_READ,
+            ..reader
+        })
+        .await
+        .unwrap();
+    assert_eq!(a.ack(notice.lease_key, 0).await, 0);
+    assert_eq!(
+        b.recv(mid, Command::Create).await.0,
+        ntstatus::STATUS_SHARING_VIOLATION
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    a.close(second.file_id).await;
+    a.close(held.file_id).await;
+}
+
+#[tokio::test]
 async fn overwrite_revalidates_after_wait() {
     for replace in [false, true] {
         let td = tempdir().unwrap();

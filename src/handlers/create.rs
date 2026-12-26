@@ -1065,7 +1065,7 @@ async fn attempt(
         owner: Arc::downgrade(&conn.outbound),
         lease: args.lease.map(|l| l.id),
         overwrite,
-        supersede: args.create_disposition == FILE_SUPERSEDE && stream.is_none(),
+        supersede: args.create_disposition == FILE_SUPERSEDE,
         break_handles,
     };
     let break_handles = stage.break_handles();

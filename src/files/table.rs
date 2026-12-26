@@ -176,18 +176,14 @@ struct OpenEntry {
     /// The named stream the open is on; `None` for the default stream or
     /// the directory.
     stream: Option<StreamName>,
-    /// The open supersedes the file.
-    supersedes: bool,
     /// The lease the open holds.
     lease: Option<LeaseId>,
     /// The connection the open belongs to, where breaks of its lease go.
     owner: Weak<Outbound>,
-    /// A CREATE waiting for other clients to give up write caching. It
-    /// counts against their write caching but not in the sharing check of
-    /// other opens; it runs its own sharing check once the wait ends
-    /// (MS-FSA 2.1.5.1 checks for oplock breaks before the open joins the
-    /// file's opens).
-    waiting: bool,
+    /// Sharing to recheck after a write lease break, including any access
+    /// needed only to truncate the file. While waiting, the open blocks
+    /// write caching but takes no part in other opens' sharing checks.
+    waiting: Option<Sharing>,
     /// Set on a durable open.
     durable: Option<DurableMark>,
 }
@@ -217,14 +213,27 @@ pub(crate) struct OpenRequest {
     pub lease: Option<LeaseId>,
     /// The CREATE supersedes or overwrites the file.
     pub overwrite: bool,
-    /// The CREATE supersedes the file, which the opens of its named
-    /// streams have to share delete access for.
+    /// The CREATE uses FILE_SUPERSEDE.
     pub supersede: bool,
     /// On a sharing violation, break the handle caching of the leases on
     /// the file so their clients can close the handles they keep open
     /// (MS-FSA 2.1.5.1.2). Without it, a violation still waits while such a
     /// break is in progress.
     pub break_handles: bool,
+}
+
+impl OpenRequest {
+    fn admission(&self) -> Sharing {
+        let implied = match (self.overwrite, self.supersede) {
+            (false, _) => 0,
+            (true, true) => DELETE,
+            (true, false) => FILE_WRITE_DATA,
+        };
+        Sharing {
+            access: self.sharing.access | implied,
+            ..self.sharing
+        }
+    }
 }
 
 /// Why [`FileRef::register`] refused an open.
@@ -464,32 +473,21 @@ impl FileNode {
 
 impl FileState {
     /// A pending link or stream refuses new opens. Sharing checks still
-    /// cover the whole file, except waiting CREATEs and the open `except`.
-    ///
-    /// A supersede also fails while an open of a named stream does not
-    /// share delete access; an overwrite does not.
+    /// cover the whole file, except waiting CREATEs.
     fn admit(
         &self,
         path: &SmbPath,
         sharing: Sharing,
         stream: Option<&StreamName>,
-        supersede: bool,
-        except: Option<u64>,
     ) -> Result<(), u32> {
         if self.link_deleted(path) || stream.is_some_and(|s| self.stream_deleted(s)) {
             return Err(ntstatus::STATUS_DELETE_PENDING);
         }
-        let blocks_supersede = |e: &OpenEntry| {
-            supersede
-                && e.stream.is_some()
-                && e.sharing.access & SHARED_ACCESS != 0
-                && e.sharing.share & FILE_SHARE_DELETE == 0
-        };
-        if self.opens.iter().any(|e| {
-            !e.waiting
-                && Some(e.id) != except
-                && (e.conflicts_with(sharing, stream) || blocks_supersede(e))
-        }) {
+        if self
+            .opens
+            .iter()
+            .any(|e| e.waiting.is_none() && e.conflicts_with(sharing, stream))
+        {
             return Err(ntstatus::STATUS_SHARING_VIOLATION);
         }
         Ok(())
@@ -1098,10 +1096,9 @@ impl FileRef {
     /// Adds the open `req` describes of the file `info` describes, reached
     /// through `path`, holding the lease it asks for. Fails with
     /// STATUS_DELETE_PENDING or STATUS_SHARING_VIOLATION when the opens
-    /// already on the file do not allow it. An open that is not
-    /// attribute-only breaks the leases it conflicts with, and returns a
-    /// wait when other clients have to write back what they cache first
-    /// (MS-FSA 2.1.4.12, OPEN).
+    /// already on the file do not allow it. Overwrites and opens beyond
+    /// attribute access break conflicting leases and wait for other
+    /// clients to write back cached data.
     pub(crate) fn register(
         share: &Arc<ShareBindings>,
         info: &FileInfo,
@@ -1135,9 +1132,8 @@ impl FileRef {
             })
             .clone();
         let mut state = node.state();
-        if let Err(status) =
-            state.admit(path, req.sharing, req.stream.as_ref(), req.supersede, None)
-        {
+        let admission = req.admission();
+        if let Err(status) = state.admit(path, admission, req.stream.as_ref()) {
             let mut wait = None;
             let mut notices = Notices::default();
             // MS-FSA 2.1.5.1.2: a violation breaks the handle caching of
@@ -1163,13 +1159,12 @@ impl FileRef {
             sharing: req.sharing,
             path: path.clone(),
             stream: req.stream.clone(),
-            supersedes: req.supersede,
             lease: req.lease,
             owner: req.owner,
-            waiting: false,
+            waiting: None,
             durable: None,
         });
-        let (notices, wait) = if stat_only(req.sharing.access) {
+        let (notices, wait) = if !req.overwrite && stat_only(req.sharing.access) {
             (Notices::default(), None)
         } else {
             let trigger = Trigger::Open {
@@ -1178,7 +1173,7 @@ impl FileRef {
             let on = On::Stream(req.stream.as_ref());
             let (notices, waits) = state.break_for(trigger, req.lease, on);
             if waits && let Some(entry) = state.opens.last_mut() {
-                entry.waiting = true;
+                entry.waiting = Some(admission);
             }
             (notices, waits.then(|| state.wait()))
         };
@@ -1205,20 +1200,15 @@ impl FileRef {
         let Some(entry) = state.entry(self.id) else {
             return Err(ntstatus::STATUS_FILE_CLOSED);
         };
-        let (lease, sharing, stream) = (entry.lease, entry.sharing, entry.stream.clone());
-        let supersede = entry.supersedes;
-        if state.write_break_pending(lease, On::Stream(stream.as_ref())) {
+        let Some(admission) = entry.waiting else {
+            return Ok(None);
+        };
+        if state.write_break_pending(entry.lease, On::Stream(entry.stream.as_ref())) {
             return Ok(Some(state.wait()));
         }
-        state.admit(
-            &entry.path,
-            sharing,
-            stream.as_ref(),
-            supersede,
-            Some(self.id),
-        )?;
+        state.admit(&entry.path, admission, entry.stream.as_ref())?;
         if let Some(entry) = state.opens.iter_mut().find(|e| e.id == self.id) {
-            entry.waiting = false;
+            entry.waiting = None;
         }
         Ok(None)
     }
@@ -1262,7 +1252,7 @@ impl FileRef {
             .filter(|e| here(&e.stream))
             .map(|e| OpenView {
                 lease: e.lease,
-                stat_only: stat_only(e.sharing.access),
+                stat_only: stat_only(e.waiting.unwrap_or(e.sharing).access),
             })
             .collect();
         let leases: Vec<(LeaseId, LeaseState)> = state
@@ -1587,7 +1577,7 @@ impl FileRef {
         !state
             .opens
             .iter()
-            .any(|e| e.id != self.id && !e.waiting && e.conflicts_with(sharing, None))
+            .any(|e| e.id != self.id && e.waiting.is_none() && e.conflicts_with(sharing, None))
     }
 
     /// Moves the opens on the stream `from` of the file, their byte-range
