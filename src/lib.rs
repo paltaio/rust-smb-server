@@ -447,6 +447,7 @@ mod stream;
 #[cfg(test)]
 mod tests {
     mod aapl;
+    pub(crate) mod allocations;
     mod async_requests;
     mod contract;
     mod copy;

@@ -28,9 +28,9 @@ use crate::server::ServerState;
 /// to set in the header. The dispatcher patches the header, applies signing
 /// (if required), and ships the bytes.
 pub struct HandlerResponse {
-    /// Bytes after the SMB2 header - the body. The handler owns body
-    /// construction.
+    /// Encoded body, followed by any READ data.
     pub body: Vec<u8>,
+    pub(crate) read_data: bytes::Bytes,
     /// NTSTATUS for the response header.
     pub status: u32,
     /// Optional override for `tree_id` on the response header (e.g.
@@ -53,6 +53,7 @@ impl HandlerResponse {
     pub fn ok(body: Vec<u8>) -> Self {
         Self {
             body,
+            read_data: bytes::Bytes::new(),
             status: ntstatus::STATUS_SUCCESS,
             override_tree_id: None,
             override_session_id: None,
@@ -67,13 +68,8 @@ impl HandlerResponse {
         let mut buf = Vec::new();
         er.write_to(&mut buf).expect("error response encodes");
         Self {
-            body: buf,
             status,
-            override_tree_id: None,
-            override_session_id: None,
-            skip_signing: false,
-            take_preauth_snapshot_for_session: None,
-            after_send: Vec::new(),
+            ..Self::ok(buf)
         }
     }
 }
@@ -403,11 +399,11 @@ async fn run_chain(
         let range = request.range.clone();
         let remaining = chain.requests.len() - chain.next;
         let received = &chain.frame[range.clone()];
-        let mut sub_frame = received.to_vec();
+        let mut sub_frame = Cow::Borrowed(received);
         let mut failure = chain.chain_failure;
         if failure.is_none()
             && req_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS != 0
-            && let Err(f) = chain.related.apply(&mut sub_frame, &mut req_hdr)
+            && let Err(f) = chain.related.apply_borrowed(&mut sub_frame, &mut req_hdr)
         {
             failure = Some(f.status);
             if f.rest_of_chain {
@@ -487,11 +483,12 @@ async fn run_chain(
                                 chain.encrypted,
                             )
                             .await;
+                            let request = sub_frame.into_owned();
                             take_cancels(server, conn, chain).await;
                             return Some(Suspended {
                                 pending,
                                 ctx,
-                                request: sub_frame,
+                                request,
                             });
                         } else {
                             // No room for an interim response: the request
@@ -1204,12 +1201,15 @@ async fn build_response_bytes(
             }
         }
     }
-    let mut out = Vec::with_capacity(SMB2_HEADER_LEN + handler_resp.body.len());
+    let mut out = Vec::with_capacity(
+        SMB2_HEADER_LEN + handler_resp.body.len() + handler_resp.read_data.len(),
+    );
     if let Err(e) = hdr.write(&mut out) {
         error!(error = %e, "failed to encode response header");
         return (Vec::new(), None);
     }
     out.extend_from_slice(&handler_resp.body);
+    out.extend_from_slice(&handler_resp.read_data);
 
     (out, signing_key)
 }
@@ -1328,11 +1328,15 @@ mod tests {
     /// Server with alice signed in on session 1 and connected to `home` on
     /// tree 1, signing with `KEY`.
     async fn signed_session() -> (Arc<ServerState>, Arc<Connection>) {
+        session_with_file(b"data").await
+    }
+
+    async fn session_with_file(data: &[u8]) -> (Arc<ServerState>, Arc<Connection>) {
         let server = SmbServer::builder()
             .listen("127.0.0.1:0".parse().unwrap())
             .user("alice", "password")
             .share(
-                Share::new("home", MemFsBackend::new().with_file("f.txt", b"data"))
+                Share::new("home", MemFsBackend::new().with_file("f.txt", data))
                     .user("alice", Access::ReadWrite),
             )
             .build()
@@ -1516,6 +1520,95 @@ mod tests {
         let (frame, _) = finish_frame(&conn, vec![reply], None).await.unwrap();
         assert_eq!(frame.as_ptr(), buffer);
         verify(&frame, &KEY, SigningAlgo::AesCmac).unwrap();
+    }
+
+    #[tokio::test]
+    async fn standalone_read_avoids_redundant_copies() {
+        use crate::conn::writer::{response_queue, writer_task};
+        use crate::proto::framing::decode_frame;
+        use crate::proto::messages::{ReadResponse, WriteRequest, WriteResponse};
+        use crate::tests::allocations::MIB_ALLOCATIONS;
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        const MIB: usize = 1024 * 1024;
+        // Overwrite an existing extent so file growth is outside the measurement.
+        let (state, conn) = session_with_file(&vec![0; MIB]).await;
+        let mut create = CreateRequest::parse(&create_body("f.txt")).unwrap();
+        create.desired_access |= crate::access_mask::FILE_WRITE_DATA;
+        let mut body = Vec::new();
+        create.write_to(&mut body).unwrap();
+        let open = signed_compound(&[(Command::Create, body)]);
+        let created = dispatch_frame(&state, &conn, &open).await.unwrap();
+        let id = created_file_id(&created.bytes).unwrap();
+
+        let request = |command, message_id, data: &[u8]| {
+            let hdr = Smb2Header {
+                command,
+                credit_charge: 16,
+                credit_request_response: 16,
+                message_id,
+                tail: HeaderTail::sync(1),
+                session_id: 1,
+                flags: SMB2_FLAGS_SIGNED,
+                ..Default::default()
+            };
+            let mut frame = Vec::new();
+            hdr.write(&mut frame).unwrap();
+            // READ and WRITE share the length, offset and FileId fields.
+            let mut body = [0u8; 48];
+            body[..2].copy_from_slice(&49u16.to_le_bytes());
+            if command == Command::Write {
+                body[2..4].copy_from_slice(&WriteRequest::STANDARD_DATA_OFFSET.to_le_bytes());
+            }
+            body[4..8].copy_from_slice(&(MIB as u32).to_le_bytes());
+            body[16..24].copy_from_slice(&id.persistent.to_le_bytes());
+            body[24..32].copy_from_slice(&id.volatile.to_le_bytes());
+            frame.extend_from_slice(&body);
+            frame.extend_from_slice(data);
+            sign(&mut frame, &KEY, SigningAlgo::AesCmac).unwrap();
+            frame
+        };
+        let data = crate::tests::data::pattern(MIB, 37);
+        let write = request(Command::Write, 11, &data);
+        let read = request(Command::Read, 27, &[0]);
+
+        MIB_ALLOCATIONS.set(0);
+        let written = dispatch_frame(&state, &conn, &write).await.unwrap();
+        let write_allocs = MIB_ALLOCATIONS.get();
+        let (hdr, body) = Smb2Header::parse(&written.bytes).unwrap();
+        assert_eq!(hdr.channel_sequence_status, ntstatus::STATUS_SUCCESS);
+        assert_eq!(WriteResponse::parse(body).unwrap().count as usize, MIB);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_, writer) = tokio::io::split(listener.accept().await.unwrap().0);
+        let (tx, rx) = response_queue();
+        let mut wire = vec![0; 4 + ReadResponse::STANDARD_DATA_OFFSET as usize + MIB];
+
+        // Dispatch, the in-memory backend and the writer all run on this thread.
+        MIB_ALLOCATIONS.set(0);
+        let reply = dispatch_frame(&state, &conn, &read).await.unwrap();
+        tx.send(reply.bytes).await.unwrap();
+        drop(tx);
+        let ((), received) = tokio::join!(
+            writer_task(writer, rx, Duration::from_secs(5)),
+            client.read_exact(&mut wire)
+        );
+        received.unwrap();
+        let read_allocs = MIB_ALLOCATIONS.get();
+        let (frame, rest) = decode_frame(&wire).unwrap();
+        assert!(rest.is_empty());
+        verify(frame, &KEY, SigningAlgo::AesCmac).unwrap();
+        let (hdr, body) = Smb2Header::parse(frame).unwrap();
+        assert_eq!(hdr.channel_sequence_status, ntstatus::STATUS_SUCCESS);
+        assert_eq!(ReadResponse::parse(body).unwrap().data, data);
+        eprintln!("allocations >= 1 MiB: READ {read_allocs}, WRITE {write_allocs}");
+        assert!(read_allocs <= 2, "backend read and response buffer");
+        assert_eq!(write_allocs, 0, "WRITE borrows the request data");
     }
 
     async fn enable_encryption(conn: &Connection, required: bool) -> SessionCipher {

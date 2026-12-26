@@ -130,7 +130,7 @@ pub async fn handle(
     // refused.
     let (op, mut stop) = match reserve(conn, hdr, req.file_id, retained) {
         Ok(reserved) => reserved,
-        Err(refused) => return refused,
+        Err(status) => return Outcome::Done(HandlerResponse::err(status)),
     };
     // A cancelled request leaves the queue and the changes stay buffered
     // for the next one. Its open, tree or session going away closes the
@@ -166,7 +166,7 @@ async fn unanswered(
 ) -> Outcome {
     let (op, mut stop) = match reserve(conn, hdr, file_id, retained) {
         Ok(reserved) => reserved,
-        Err(refused) => return refused,
+        Err(status) => return Outcome::Done(HandlerResponse::err(status)),
     };
     // An open closed, or a tree or session ended, before the request was
     // reserved stopped no request for it; one that ends later stops it.
@@ -193,14 +193,12 @@ fn reserve(
     hdr: &Smb2Header,
     file_id: FileId,
     retained: usize,
-) -> Result<(Arc<AsyncOp>, StopReceiver), Outcome> {
+) -> Result<(Arc<AsyncOp>, StopReceiver), u32> {
     conn.pending
         .reserve(hdr, Some(file_id), retained)
         .ok_or_else(|| {
             warn!("too many waiting requests on the connection");
-            Outcome::Done(HandlerResponse::err(
-                ntstatus::STATUS_INSUFFICIENT_RESOURCES,
-            ))
+            ntstatus::STATUS_INSUFFICIENT_RESOURCES
         })
 }
 

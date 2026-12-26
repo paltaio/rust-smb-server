@@ -268,13 +268,10 @@ fn more_processing(sid: u64, outbound: &[u8]) -> HandlerResponse {
     let body_out =
         build_session_setup_response(ntstatus::STATUS_MORE_PROCESSING_REQUIRED, outbound, 0);
     HandlerResponse {
-        body: body_out,
         status: ntstatus::STATUS_MORE_PROCESSING_REQUIRED,
-        override_tree_id: None,
         override_session_id: Some(sid),
         skip_signing: true, // no key yet
-        take_preauth_snapshot_for_session: None,
-        after_send: Vec::new(),
+        ..HandlerResponse::ok(body_out)
     }
 }
 
@@ -449,15 +446,11 @@ async fn continue_exchange(
     let body_out =
         build_session_setup_response(ntstatus::STATUS_SUCCESS, &success_buf, session_flags);
     let mut response = HandlerResponse {
-        body: body_out,
-        status: ntstatus::STATUS_SUCCESS,
-        override_tree_id: None,
         override_session_id: Some(sid),
         // Anonymous and guest sessions have no key; the dispatcher signs
         // the rest.
         skip_signing: anonymous,
-        take_preauth_snapshot_for_session: None,
-        after_send: Vec::new(),
+        ..HandlerResponse::ok(body_out)
     };
 
     // Reauthentication keeps the session, its key and its trees

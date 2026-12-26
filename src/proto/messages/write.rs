@@ -7,6 +7,7 @@
 //! immediately after the fixed 48-byte prefix, giving 64 + 48 = 112 = 0x70.
 
 use binrw::{BinRead, BinWrite, binrw};
+use bytes::Buf;
 use std::io::Cursor;
 
 use super::create::FileId;
@@ -55,6 +56,46 @@ impl WriteRequest {
         BinWrite::write(self, &mut c)?;
         out.extend_from_slice(&c.into_inner());
         Ok(())
+    }
+}
+
+/// Inline WRITE fields used while the request frame is still available.
+pub(crate) struct WriteRequestRef<'a> {
+    pub(crate) data_offset: u16,
+    pub(crate) length: u32,
+    pub(crate) offset: u64,
+    pub(crate) file_id: FileId,
+    pub(crate) channel: u32,
+    pub(crate) flags: u32,
+    pub(crate) data: &'a [u8],
+}
+
+impl<'a> WriteRequestRef<'a> {
+    pub(crate) fn parse(body: &'a [u8]) -> Option<Self> {
+        let (mut fields, buffer) = body.split_at_checked(48)?;
+        fields.advance(2);
+        let data_offset = fields.get_u16_le();
+        let length = fields.get_u32_le();
+        let offset = fields.get_u64_le();
+        let file_id = FileId::new(fields.get_u64_le(), fields.get_u64_le());
+        let channel = fields.get_u32_le();
+        fields.advance(8);
+        let flags = fields.get_u32_le();
+        let data = if length == 0 {
+            &[][..]
+        } else {
+            let gap = data_offset.checked_sub(WriteRequest::STANDARD_DATA_OFFSET)?;
+            buffer.get(usize::from(gap)..)?.get(..length as usize)?
+        };
+        Some(Self {
+            data_offset,
+            length,
+            offset,
+            file_id,
+            channel,
+            flags,
+            data,
+        })
     }
 }
 
@@ -116,6 +157,14 @@ mod tests {
         let mut buf = Vec::new();
         r.write_to(&mut buf).unwrap();
         assert_eq!(WriteRequest::parse(&buf).unwrap(), r);
+        let view = WriteRequestRef::parse(&buf).unwrap();
+        assert_eq!(view.file_id, r.file_id);
+        assert_eq!(view.offset, r.offset);
+        assert_eq!(view.data, r.data);
+        assert_eq!(view.data.as_ptr(), buf[48..].as_ptr());
+        for end in 0..buf.len() {
+            assert!(WriteRequestRef::parse(&buf[..end]).is_none());
+        }
     }
 
     fn request(data_offset: u16, length: u32, data: Vec<u8>) -> WriteRequest {
@@ -142,21 +191,22 @@ mod tests {
             .unwrap();
         body.extend_from_slice(b"XYZ");
         assert_eq!(WriteRequest::parse(&body).unwrap().data, b"XYZ");
+        assert_eq!(WriteRequestRef::parse(&body).unwrap().data, b"XYZ");
 
         let mut below = Vec::new();
         request(0x68, 3, b"XYZ".to_vec())
             .write_to(&mut below)
             .unwrap();
         assert!(WriteRequest::parse(&below).is_err());
+        assert!(WriteRequestRef::parse(&below).is_none());
     }
 
     #[test]
     fn zero_length_write_has_no_data() {
         let mut body = Vec::new();
-        request(WriteRequest::STANDARD_DATA_OFFSET, 0, vec![0x41])
-            .write_to(&mut body)
-            .unwrap();
+        request(0, 0, vec![0x41]).write_to(&mut body).unwrap();
         assert!(WriteRequest::parse(&body).unwrap().data.is_empty());
+        assert!(WriteRequestRef::parse(&body).unwrap().data.is_empty());
     }
 
     #[test]

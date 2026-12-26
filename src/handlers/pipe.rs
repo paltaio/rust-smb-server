@@ -21,11 +21,12 @@ use crate::handlers::{Outcome, Pending, ioctl, query_info};
 use crate::info_class::FILE_STANDARD_INFORMATION;
 use crate::ntstatus;
 use crate::proto::header::{Command, Smb2Header};
+use crate::proto::messages::write::WriteRequestRef;
 use crate::proto::messages::{
     ChangeNotifyRequest, CloseRequest, CloseResponse, CreateContext, CreateRequest, CreateResponse,
     Dialect, FileId, FlushRequest, FlushResponse, Fsctl, InfoType, IoctlRequest, LockRequest,
-    QueryDirectoryRequest, QueryInfoRequest, QueryInfoResponse, ReadRequest, ReadResponse,
-    SetInfoRequest, WriteRequest, WriteResponse,
+    QueryDirectoryRequest, QueryInfoRequest, QueryInfoResponse, ReadRequest, SetInfoRequest,
+    WriteRequest, WriteResponse,
 };
 use crate::rpc::SRVSVC_PIPE;
 use crate::rpc::pipe::{MAX_PIPES_PER_CONNECTION, Pipe, Read};
@@ -92,7 +93,7 @@ pub(crate) async fn route(
             return Some(read(conn, hdr, pipe, &req, retained).await);
         }
         Command::Write => {
-            let req = WriteRequest::parse(body).ok()?;
+            let req = WriteRequestRef::parse(body)?;
             write(server, conn, find(&tree, req.file_id).await?, &req).await
         }
         Command::Ioctl => {
@@ -281,18 +282,7 @@ async fn read(
 /// A READ response with `bytes`, and STATUS_BUFFER_OVERFLOW when the
 /// message has `more` (MS-SMB2 3.3.4.4).
 fn read_response(bytes: Vec<u8>, more: bool) -> HandlerResponse {
-    let resp = ReadResponse {
-        structure_size: 17,
-        data_offset: ReadResponse::STANDARD_DATA_OFFSET,
-        reserved: 0,
-        data_length: bytes.len() as u32,
-        data_remaining: 0,
-        flags: 0,
-        data: bytes,
-    };
-    let mut buf = Vec::new();
-    resp.write_to(&mut buf).expect("encode");
-    overflowing(HandlerResponse::ok(buf), more)
+    overflowing(super::read::response(bytes.into()), more)
 }
 
 fn overflowing(mut response: HandlerResponse, more: bool) -> HandlerResponse {
@@ -373,7 +363,7 @@ async fn write(
     server: &Arc<ServerState>,
     conn: &Arc<Connection>,
     pipe: Arc<Pipe>,
-    req: &WriteRequest,
+    req: &WriteRequestRef<'_>,
 ) -> HandlerResponse {
     if pipe.granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0 {
         return HandlerResponse::err(ntstatus::STATUS_ACCESS_DENIED);
@@ -394,7 +384,7 @@ async fn write(
     if write_through || unbuffered {
         return HandlerResponse::err(ntstatus::STATUS_INVALID_PARAMETER);
     }
-    if let Err(status) = pipe.write(server, &req.data).await {
+    if let Err(status) = pipe.write(server, req.data).await {
         return HandlerResponse::err(status);
     }
     let mut buf = Vec::new();

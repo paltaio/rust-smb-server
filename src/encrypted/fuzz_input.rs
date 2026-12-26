@@ -458,49 +458,13 @@ fn seal_checked(
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
     use std::collections::HashSet;
     use std::panic;
 
     use super::super::testing::{file_id, other_file_id};
     use super::*;
+    use crate::tests::allocations::LARGEST;
     use crate::tests::data::{nonzero_pattern, xorshift};
-
-    thread_local! {
-        /// The largest allocation of this thread since the last reset.
-        static LARGEST: Cell<usize> = const { Cell::new(0) };
-    }
-
-    struct Largest;
-
-    fn note(size: usize) {
-        LARGEST.with(|largest| largest.set(largest.get().max(size)));
-    }
-
-    unsafe impl GlobalAlloc for Largest {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            note(layout.size());
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            note(layout.size());
-            unsafe { System.alloc_zeroed(layout) }
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            note(new_size);
-            unsafe { System.realloc(ptr, layout, new_size) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: Largest = Largest;
 
     const MARKER: u8 = 0;
     const HEADER: u8 = 1;

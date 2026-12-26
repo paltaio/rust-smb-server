@@ -238,3 +238,127 @@ async fn write_of_the_largest_negotiated_size_succeeds() {
     );
     handle.abort();
 }
+
+#[tokio::test]
+async fn signed_read_write_partial_tcp_framing() {
+    use common::auth::{send, spnego_login};
+    use common::transport::write_chunks;
+    use common::{parse_response_header, smb2_signature, tree_connect_body};
+    use smb_server::wire::header::{SMB2_FLAGS_RELATED_OPERATIONS, SMB2_FLAGS_SIGNED};
+    use smb_server::wire::messages::{FileId, ReadResponse};
+    use smb_server::{Access, LocalFsBackend, Share};
+
+    let _measuring = MEASURING.lock().await;
+    let td = tempfile::tempdir().unwrap();
+    let share = Share::new("home", LocalFsBackend::new(td.path()).unwrap());
+    let builder = SmbServer::builder()
+        .user("alice", "password")
+        .require_signing(true)
+        .share(share.user("alice", Access::ReadWrite));
+    let (addr, handle) = start_server(builder).await;
+    let mut s = connect_negotiated(addr).await;
+    let login = spnego_login(&mut s, 1, 0, "alice", "password").await;
+    assert_eq!(login.status, 0);
+    let sid = login.session_id;
+    let key = &login.key;
+    let check = |msg: &[u8], command, mid| {
+        let (hdr, _) = parse_response_header(msg);
+        assert_eq!((hdr.command, hdr.message_id), (command, mid));
+        assert_eq!(hdr.channel_sequence_status, 0);
+        assert_ne!(hdr.flags & SMB2_FLAGS_SIGNED, 0);
+        assert_eq!(hdr.signature, smb2_signature(msg, key));
+        hdr
+    };
+    check(&login.frame, Command::SessionSetup, 2);
+    let hdr = build_header(Command::TreeConnect, 3, sid, 0);
+    let tree = send(&mut s, hdr, &tree_connect_body(r"\\server\home"), Some(key)).await;
+    let tid = check(&tree, Command::TreeConnect, 3).tree_id().unwrap();
+    let create = Create {
+        name: "signed.bin",
+        disposition: FILE_OVERWRITE_IF,
+        ..Create::default()
+    };
+    let hdr = build_header(Command::Create, 4, sid, tid);
+    let created = send(&mut s, hdr, &create.body(), Some(key)).await;
+    check(&created, Command::Create, 4);
+    let id = CreateResponse::parse(&created[64..]).unwrap().file_id;
+
+    let mut mid = 5;
+    for bytewise in [true, false] {
+        let first = mid;
+        let mut requests = Vec::new();
+        let mut sizes = Vec::new();
+        let pattern = |seed: u8| (0..259).map(|i| i as u8 ^ seed).collect::<Vec<_>>();
+        let standalone = pattern(first as u8);
+        let chained = pattern(first as u8 + 1);
+        let frames = [
+            (&[Command::Write][..], &standalone),
+            (&[Command::Read][..], &standalone),
+            (
+                &[Command::Write, Command::Read, Command::Read][..],
+                &chained,
+            ),
+        ];
+        for (commands, data) in frames {
+            let mut messages = Vec::new();
+            for &command in commands {
+                let mut hdr = build_header(command, mid, sid, tid);
+                hdr.flags |= SMB2_FLAGS_SIGNED;
+                let file = if messages.is_empty() {
+                    id
+                } else {
+                    hdr.flags |= SMB2_FLAGS_RELATED_OPERATIONS;
+                    FileId::any()
+                };
+                let body = if command == Command::Write {
+                    let mut body = Vec::new();
+                    write_request(file, 0, data).write_to(&mut body).unwrap();
+                    body
+                } else {
+                    read_body(file, data.len() as u32)
+                };
+                messages.push(message(&hdr, &body));
+                mid += 1;
+            }
+            let mut frame = compound(&messages);
+            let mut rest = &mut frame[4..];
+            for msg in messages {
+                let end = msg.len().next_multiple_of(8).min(rest.len());
+                let (part, next) = rest.split_at_mut(end);
+                let signature = smb2_signature(part, key);
+                part[48..64].copy_from_slice(&signature);
+                rest = next;
+            }
+            // Leave one byte for the chunk that also starts the next header.
+            if sizes.is_empty() {
+                sizes.push(frame.len() - 1);
+            } else {
+                sizes.extend([3, frame.len() - 3]);
+            }
+            requests.extend(frame);
+        }
+        write_chunks(&mut s, &requests, if bytewise { &[1] } else { &sizes }).await;
+
+        let mut next_mid = first;
+        for (commands, data) in frames {
+            let (_, frame) = read_response(&mut s).await;
+            let mut rest = &frame[..];
+            for (index, &command) in commands.iter().enumerate() {
+                let next = parse_response_header(rest).0.next_command as usize;
+                assert_eq!(next == 0, index + 1 == commands.len());
+                let (msg, tail) = rest.split_at(if next == 0 { rest.len() } else { next });
+                check(msg, command, next_mid);
+                if command == Command::Write {
+                    let written = WriteResponse::parse(&msg[64..]).unwrap();
+                    assert_eq!(written.count as usize, data.len());
+                } else {
+                    let read = ReadResponse::parse(&msg[64..]).unwrap();
+                    assert_eq!(&read.data, data);
+                }
+                next_mid += 1;
+                rest = tail;
+            }
+        }
+    }
+    handle.abort();
+}

@@ -28,22 +28,22 @@ pub const FRAME_HEADER_LEN: usize = 4;
 /// MS-SMB2 §2.1 - `2^24 - 1 = 16_777_215` bytes.
 pub const MAX_FRAME_PAYLOAD: u32 = 0x00FF_FFFF;
 
+pub(crate) fn frame_header(len: usize) -> ProtoResult<[u8; FRAME_HEADER_LEN]> {
+    if len > MAX_FRAME_PAYLOAD as usize {
+        return Err(ProtoError::Malformed("frame payload exceeds 16 MiB - 1"));
+    }
+    Ok((len as u32).to_be_bytes())
+}
+
 /// Encode a single Direct-TCP frame: 4-byte header + payload.
 ///
 /// Fails with [`ProtoError::Malformed`] if the payload exceeds
 /// [`MAX_FRAME_PAYLOAD`].
+#[cfg(test)]
 pub fn encode_frame(payload: &[u8], out: &mut Vec<u8>) -> ProtoResult<()> {
-    if payload.len() > MAX_FRAME_PAYLOAD as usize {
-        return Err(ProtoError::Malformed("frame payload exceeds 16 MiB - 1"));
-    }
-    let len = payload.len() as u32;
-    // Top byte is the NetBIOS session-message type (0x00 for Direct-TCP).
-    // Lower 3 bytes are payload length, big-endian.
+    let header = frame_header(payload.len())?;
     out.reserve(FRAME_HEADER_LEN + payload.len());
-    out.push(0x00);
-    out.push(((len >> 16) & 0xFF) as u8);
-    out.push(((len >> 8) & 0xFF) as u8);
-    out.push((len & 0xFF) as u8);
+    out.extend_from_slice(&header);
     out.extend_from_slice(payload);
     Ok(())
 }

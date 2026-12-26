@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::proto::header::Smb2Header;
+use crate::proto::messages::write::WriteRequestRef;
 use crate::proto::messages::{Dialect, WriteRequest, WriteResponse};
 
 use crate::access_mask::{FILE_APPEND_DATA, FILE_WRITE_DATA};
@@ -26,9 +27,8 @@ pub async fn handle(
     hdr: &Smb2Header,
     body: &[u8],
 ) -> HandlerResponse {
-    let req = match WriteRequest::parse(body) {
-        Ok(r) => r,
-        Err(_) => return HandlerResponse::err(ntstatus::STATUS_INVALID_PARAMETER),
+    let Some(req) = WriteRequestRef::parse(body) else {
+        return HandlerResponse::err(ntstatus::STATUS_INVALID_PARAMETER);
     };
     let max_write = *conn.max_write_size.read().await;
     if req.length > max_write {
@@ -92,7 +92,7 @@ pub async fn handle(
             || file.check_io(req.offset, u64::from(req.length), true),
             async {
                 file.break_leases(Trigger::Write);
-                let result = handle.write_owned(req.offset, req.data).await;
+                let result = handle.write(req.offset, req.data).await;
                 if !result
                     .as_ref()
                     .is_err_and(SmbError::leaves_target_unchanged)

@@ -1,12 +1,13 @@
 //! Per-connection writer task: adds the transport length prefix and writes
 //! responses to the socket.
 
+use std::io::{self, IoSlice};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::proto::framing::encode_frame;
-use tokio::io::{AsyncWriteExt, WriteHalf};
+use crate::proto::framing::{FRAME_HEADER_LEN, frame_header};
+use tokio::io::{AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, error, warn};
@@ -162,6 +163,21 @@ impl Drop for ResponseReceiver {
     }
 }
 
+async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+    let header = frame_header(bytes.len()).map_err(io::Error::other)?;
+    let mut slices = [IoSlice::new(&header), IoSlice::new(bytes)];
+    let mut remaining = &mut slices[..];
+    while !remaining.is_empty() {
+        match writer.write_vectored(remaining).await {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut remaining, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Writes each response, giving up on the connection when one takes longer
 /// than `io_timeout` to send.
 pub async fn writer_task(
@@ -169,28 +185,16 @@ pub async fn writer_task(
     mut queue: ResponseReceiver,
     io_timeout: Duration,
 ) {
-    while let Some(payload) = queue.rx.recv().await {
-        let mut out = Vec::with_capacity(payload.bytes.len() + 4);
-        if let Err(e) = encode_frame(&payload.bytes, &mut out) {
-            error!(
-                error = %e,
-                len = payload.bytes.len(),
-                "cannot frame response; closing connection"
-            );
-            return;
-        }
-        drop(payload);
-        match tokio::time::timeout(io_timeout, writer.write_all(&out)).await {
-            Ok(Ok(())) => debug!(len = out.len(), "wrote frame"),
+    while let Some(bytes) = queue.rx.recv().await.map(|payload| payload.bytes) {
+        let len = FRAME_HEADER_LEN + bytes.len();
+        match tokio::time::timeout(io_timeout, write_frame(&mut writer, &bytes)).await {
+            Ok(Ok(())) => debug!(len, "wrote frame"),
             Ok(Err(e)) => {
                 error!(error = %e, "writer task: socket write failed");
                 return;
             }
             Err(_) => {
-                warn!(
-                    len = out.len(),
-                    "response not sent in time; closing connection"
-                );
+                warn!(len, "response not sent in time; closing connection");
                 return;
             }
         }
@@ -204,6 +208,65 @@ pub async fn writer_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    #[derive(Default)]
+    struct ShortWriter {
+        limit: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for ShortWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.poll_write_vectored(cx, &[IoSlice::new(buf)])
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let before = self.bytes.len();
+            let limit = self.limit;
+            self.bytes
+                .extend(bufs.iter().flat_map(|b| b.iter()).take(limit));
+            Poll::Ready(Ok(self.bytes.len() - before))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn short_writes_preserve_the_header_and_payload() {
+        let data: Vec<u8> = (0..=255).collect();
+        let mut expected = Vec::new();
+        crate::proto::framing::encode_frame(&data, &mut expected).unwrap();
+        crate::proto::framing::encode_frame(&[], &mut expected).unwrap();
+        for limit in [1, 2, 3, 7] {
+            let mut writer = ShortWriter {
+                limit,
+                ..Default::default()
+            };
+            write_frame(&mut writer, &data).await.unwrap();
+            write_frame(&mut writer, &[]).await.unwrap();
+            assert_eq!(writer.bytes, expected, "write limit {limit}");
+        }
+        let err = write_frame(&mut ShortWriter::default(), &data)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    }
 
     #[tokio::test]
     async fn notices_bypass_the_response_limits_and_keep_queue_order() {

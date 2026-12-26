@@ -68,6 +68,10 @@ pub async fn handle(
     if (bytes.is_empty() && req.length > 0) || bytes.len() < req.minimum_count as usize {
         return HandlerResponse::err(ntstatus::STATUS_END_OF_FILE);
     }
+    response(bytes)
+}
+
+pub(super) fn response(bytes: bytes::Bytes) -> HandlerResponse {
     let resp = ReadResponse {
         structure_size: 17,
         data_offset: ReadResponse::STANDARD_DATA_OFFSET,
@@ -75,9 +79,12 @@ pub async fn handle(
         data_length: bytes.len() as u32,
         data_remaining: 0,
         flags: 0,
-        data: bytes.to_vec(),
+        data: Vec::new(),
     };
     let mut buf = Vec::new();
     resp.write_to(&mut buf).expect("encode");
-    HandlerResponse::ok(buf)
+    HandlerResponse {
+        read_data: bytes,
+        ..HandlerResponse::ok(buf)
+    }
 }

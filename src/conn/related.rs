@@ -1,5 +1,7 @@
 //! Related compounded requests (MS-SMB2 3.3.5.2.7.2).
 
+use std::borrow::Cow;
+
 use crate::dispatch::{read_u32, read_u64};
 use crate::ntstatus;
 use crate::proto::header::{
@@ -37,6 +39,24 @@ pub struct Failure {
 }
 
 impl RelatedContext {
+    /// Try the patch on the prefix first. The last possible FileId is
+    /// QUERY_INFO's, 24 bytes into the body.
+    pub(crate) fn apply_borrowed(
+        &self,
+        request: &mut Cow<'_, [u8]>,
+        hdr: &mut Smb2Header,
+    ) -> Result<(), Failure> {
+        let mut prefix = [0; SMB2_HEADER_LEN + 24 + 16];
+        let len = request.len().min(prefix.len());
+        let prefix = &mut prefix[..len];
+        prefix.copy_from_slice(&request[..len]);
+        self.apply(prefix, hdr)?;
+        if prefix != &request[..len] {
+            request.to_mut()[..len].copy_from_slice(prefix);
+        }
+        Ok(())
+    }
+
     /// Puts the previous request's SessionId, TreeId and FileId into a
     /// related request, both in `request` and in `hdr`, or returns how it
     /// fails instead.
