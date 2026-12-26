@@ -22,6 +22,9 @@ use crate::files::{
     BreakWait, CONTENT_CHANGED, Change, FileRef, LinkPath, MAX_BREAK_WAIT, STREAM_BASE_CHANGED,
     STREAM_CHANGED, Trigger,
 };
+use crate::handlers::create::{
+    FILE_NO_INTERMEDIATE_BUFFERING, FILE_SEQUENTIAL_ONLY, SETTABLE_MODE,
+};
 use crate::handlers::shared::{lookup_open, lookup_session_tree};
 use crate::handlers::{Outcome, Pending};
 use crate::info_class as ic;
@@ -51,6 +54,7 @@ const SETTABLE_CLASSES: [u8; 15] = [4, 10, 11, 13, 14, 15, 16, 19, 20, 23, 32, 3
 /// File information classes SET_INFO applies.
 enum Class {
     Basic,
+    Mode,
     EndOfFile,
     Disposition,
     Rename,
@@ -110,6 +114,7 @@ async fn set(
     // cannot be set.
     let (class, required) = match req.file_information_class {
         ic::FILE_BASIC_INFORMATION => (Class::Basic, FILE_WRITE_ATTRIBUTES),
+        ic::FILE_MODE_INFORMATION => (Class::Mode, 0),
         ic::FILE_DISPOSITION_INFORMATION => (Class::Disposition, DELETE),
         ic::FILE_RENAME_INFORMATION => (Class::Rename, DELETE),
         ic::FILE_END_OF_FILE_INFORMATION => (Class::EndOfFile, FILE_WRITE_DATA),
@@ -141,6 +146,7 @@ async fn set(
                 Err(status) => Err(status),
             }
         }
+        Class::Mode => set_mode(&mut *open_arc.write().await, &buffer),
         Class::EndOfFile => {
             if buffer.len() < 8 {
                 return Ok(HandlerResponse::err(ntstatus::STATUS_INFO_LENGTH_MISMATCH));
@@ -1042,6 +1048,26 @@ async fn open_data(
     let (file, _) = backend.open(path, OpenOptions::default()).await?;
     let (handle, _) = backend.open_stream(file, path, stream, opts).await?;
     Ok(Box::new(StreamHandle(handle)))
+}
+
+fn set_mode(open: &mut Open, buffer: &[u8]) -> Result<(), u32> {
+    let bytes = buffer
+        .first_chunk()
+        .ok_or(ntstatus::STATUS_INFO_LENGTH_MISMATCH)?;
+    let mode = u32::from_le_bytes(*bytes);
+    if mode & !SETTABLE_MODE != 0 {
+        return Err(ntstatus::STATUS_INVALID_PARAMETER);
+    }
+    if open.handle.is_none() {
+        return Err(ntstatus::STATUS_FILE_CLOSED);
+    }
+    let mutable = if open.create_options & FILE_NO_INTERMEDIATE_BUFFERING != 0 {
+        FILE_SEQUENTIAL_ONLY
+    } else {
+        SETTABLE_MODE
+    };
+    open.create_options = (open.create_options & !mutable) | (mode & mutable);
+    Ok(())
 }
 
 /// Returns the notification bits for the attributes and times the backend

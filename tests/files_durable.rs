@@ -649,6 +649,8 @@ async fn a_dropped_connection_s_open_comes_back_with_its_data_lease_and_lock() {
         let f = open_durable(&mut a, "f.txt", KEY_A, RWH, SHARE_ALL)
             .await
             .file_id;
+        let mode = FILE_WRITE_THROUGH.to_le_bytes().to_vec();
+        assert_eq!(a.set_info(f, FILE_MODE_INFORMATION, mode.clone()).await, 0);
         let data: Vec<u8> = (0..64 * 1024).map(|n| (n % 251) as u8).collect();
         assert_eq!(a.write(f, 0, &data).await, Ok(data.len() as u32));
         assert_eq!(
@@ -685,6 +687,10 @@ async fn a_dropped_connection_s_open_comes_back_with_its_data_lease_and_lock() {
         assert_eq!(durable_reply(&resp), None);
         assert_eq!(Counters::get(&counters.opens), 2, "the same backend handle");
         let f = resp.file_id;
+        assert_eq!(
+            a.query_info(f, INFO_FILE, FILE_MODE_INFORMATION, 4).await,
+            (ntstatus::STATUS_SUCCESS, mode)
+        );
         assert_eq!(a.read(f, 0, data.len() as u32).await.unwrap(), data);
 
         // The lease still caches writes: bob's open waits for the break,

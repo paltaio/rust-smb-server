@@ -9,6 +9,7 @@ use crate::backend::{FileInfo, Handle, OpenOptions};
 use crate::conn::state::{Connection, EaCursor, Open};
 use crate::dispatch::HandlerResponse;
 use crate::ea::{self, Ea};
+use crate::handlers::create::{FILE_NO_INTERMEDIATE_BUFFERING, SETTABLE_MODE};
 use crate::handlers::shared::{lookup_open, lookup_session_tree};
 use crate::info_class as ic;
 use crate::ntstatus;
@@ -195,6 +196,10 @@ async fn query_file(open: &Open, share: &ShareBindings, class: u8, cap: usize) -
         return Err(ntstatus::STATUS_INFO_LENGTH_MISMATCH);
     }
     let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
+    let mode = open.create_options & (SETTABLE_MODE | FILE_NO_INTERMEDIATE_BUFFERING);
+    if class == ic::FILE_MODE_INFORMATION {
+        return Ok((ic::encode_file_mode_information(mode), overflow));
+    }
     let info = handle.stat().await.map_err(|e| e.to_nt_status())?;
     if class == ic::FILE_STREAM_INFORMATION {
         return Ok((stream_information(open, share, info).await?, overflow));
@@ -222,6 +227,7 @@ async fn query_file(open: &Open, share: &ShareBindings, class: u8, cap: usize) -
                     links,
                     open.delete_pending(),
                     ea_size,
+                    mode,
                 )
             }
         }
@@ -229,7 +235,6 @@ async fn query_file(open: &Open, share: &ShareBindings, class: u8, cap: usize) -
         ic::FILE_EA_INFORMATION => ic::encode_file_ea_information(ea_size),
         ic::FILE_ACCESS_INFORMATION => ic::encode_file_access_information(open.granted_access),
         ic::FILE_POSITION_INFORMATION => ic::encode_file_position_information(),
-        ic::FILE_MODE_INFORMATION => ic::encode_file_mode_information(0),
         ic::FILE_ALIGNMENT_INFORMATION => ic::encode_file_alignment_information(),
         ic::FILE_NETWORK_OPEN_INFORMATION => ic::encode_file_network_open_information(&info),
         // MS-FSA 2.1.5.12.4. Files here have no 8.3 short name.
@@ -311,10 +316,9 @@ async fn query_filesystem(open: &Open, share: &ShareBindings, class: u8, cap: us
         .map_err(|e| e.to_nt_status())?;
     let buf = match class {
         ic::FS_VOLUME_INFORMATION => {
-            let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
-            let creation_time = handle.stat().await.map_or(0, |i| i.creation_time);
+            open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
             let label = volume.label.as_deref().unwrap_or(&share.name);
-            ic::encode_fs_volume_information(creation_time, volume.serial_number, label)
+            ic::encode_fs_volume_information(0, volume.serial_number, label)
         }
         ic::FS_SIZE_INFORMATION => ic::encode_fs_size_information(
             volume.total_allocation_units,

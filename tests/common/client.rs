@@ -62,6 +62,7 @@ pub const FILE_OVERWRITE_IF: u32 = 5;
 
 pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 pub const FILE_WRITE_THROUGH: u32 = 0x0000_0002;
+pub const FILE_SEQUENTIAL_ONLY: u32 = 0x0000_0004;
 pub const FILE_NO_INTERMEDIATE_BUFFERING: u32 = 0x0000_0008;
 pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 pub const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
@@ -82,6 +83,7 @@ pub const FILE_NAME_INFORMATION: u8 = 0x09;
 pub const FILE_RENAME_INFORMATION: u8 = 0x0A;
 pub const FILE_LINK_INFORMATION: u8 = 0x0B;
 pub const FILE_DISPOSITION_INFORMATION: u8 = 0x0D;
+pub const FILE_MODE_INFORMATION: u8 = 0x10;
 pub const FILE_ALL_INFORMATION: u8 = 0x12;
 pub const FILE_ALLOCATION_INFORMATION: u8 = 0x13;
 pub const FILE_END_OF_FILE_INFORMATION: u8 = 0x14;
@@ -849,6 +851,8 @@ pub struct Counters {
     pub closes: AtomicUsize,
     pub flushes: AtomicUsize,
     pub stats: AtomicUsize,
+    /// File creation times on hosts that cannot set birth times.
+    pub creation_times: HashMap<String, u64>,
     /// Stats after this many fail; 0 for never.
     pub fail_stats_after: AtomicUsize,
     pub fail_next_stat: std::sync::atomic::AtomicBool,
@@ -989,7 +993,11 @@ impl Handle for ProbeHandle {
         if self.counters.fail_next_stat.swap(false, Ordering::SeqCst) || (limit != 0 && n > limit) {
             return Err(smb_server::SmbError::NotSupported);
         }
-        self.inner.stat().await
+        let mut info = self.inner.stat().await?;
+        if let Some(&time) = self.counters.creation_times.get(&info.name) {
+            info.creation_time = time;
+        }
+        Ok(info)
     }
 
     async fn set_eas(&self, eas: &[smb_server::Ea]) -> SmbResult<()> {

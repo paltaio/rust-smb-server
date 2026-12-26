@@ -463,7 +463,7 @@ pub struct Open {
     pub delete_on_close: bool,
     pub search_state: Option<DirCursor>,
     pub(crate) fixed_times: FixedTimes,
-    /// CreateOptions of the CREATE request.
+    /// CreateOptions with any changes made through FileModeInformation.
     pub create_options: u32,
     /// The open's entry in its share's table of open files, which holds its
     /// current name. `None` once the open is closed.

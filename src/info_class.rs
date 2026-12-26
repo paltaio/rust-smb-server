@@ -138,6 +138,7 @@ pub fn encode_file_all_information(
     links: u32,
     delete_pending: bool,
     ea_size: u32,
+    mode: u32,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&encode_file_basic_information(info));
@@ -150,7 +151,7 @@ pub fn encode_file_all_information(
     out.extend_from_slice(&encode_file_ea_information(ea_size));
     out.extend_from_slice(&encode_file_access_information(access_mask));
     out.extend_from_slice(&encode_file_position_information());
-    out.extend_from_slice(&encode_file_mode_information(0));
+    out.extend_from_slice(&encode_file_mode_information(mode));
     out.extend_from_slice(&encode_file_alignment_information());
     out.extend_from_slice(&0u32.to_le_bytes()); // FileNameLength
     // Linux cifs checks FileAllInformation against its struct with
@@ -566,7 +567,7 @@ mod tests {
 
     #[test]
     fn file_all_information_empty_name_keeps_linux_minimum_size() {
-        let bytes = encode_file_all_information(&fake_info(), 0x001F_01FF, 1, false, 0);
+        let bytes = encode_file_all_information(&fake_info(), 0x001F_01FF, 1, false, 0, 0);
         assert_eq!(bytes.len(), 101);
         // FileNameLength
         assert_eq!(bytes[96..100], [0; 4]);

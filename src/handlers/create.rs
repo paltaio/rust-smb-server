@@ -58,6 +58,7 @@ use crate::utils::utf16le_to_units;
 // CreateOptions
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_WRITE_THROUGH: u32 = 0x0000_0002;
+pub(crate) const FILE_SEQUENTIAL_ONLY: u32 = 0x0000_0004;
 pub(crate) const FILE_NO_INTERMEDIATE_BUFFERING: u32 = 0x0000_0008;
 const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x0000_0010;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
@@ -94,6 +95,9 @@ const DIRECTORY_OPTIONS: u32 = FILE_DIRECTORY_FILE
 /// CreateOptions under which every write through the open reaches storage
 /// before it completes.
 pub(crate) const WRITE_THROUGH_OPTIONS: u32 = FILE_WRITE_THROUGH | FILE_NO_INTERMEDIATE_BUFFERING;
+
+/// SMB2 ignores synchronous I/O options on CREATE, so SET_INFO cannot enable them.
+pub(crate) const SETTABLE_MODE: u32 = FILE_WRITE_THROUGH | FILE_SEQUENTIAL_ONLY;
 
 // CreateDisposition
 const FILE_SUPERSEDE: u32 = 0x0000_0000;

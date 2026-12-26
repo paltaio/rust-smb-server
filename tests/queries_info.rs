@@ -94,6 +94,109 @@ async fn volume_size_and_identity_come_from_the_backend() {
 }
 
 #[tokio::test]
+async fn volume_creation_time_independent_of_file() {
+    let td = tempdir().unwrap();
+    let files = [
+        ("a", 132_000_000_000_000_000),
+        ("b", 133_000_000_000_000_000),
+    ];
+    let (backend, _) = Probe::new(
+        td.path(),
+        Counters {
+            creation_times: files.map(|(name, time)| (name.to_owned(), time)).into(),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut c = server.client().await;
+    let mut times = Vec::new();
+    for (name, created) in files {
+        std::fs::write(td.path().join(name), b"x").unwrap();
+        let file = c.open(name, FILE_GENERIC_READ, SHARE_ALL).await.unwrap();
+        let (status, basic) = c
+            .query_info(file, INFO_FILE, FILE_BASIC_INFORMATION, 40)
+            .await;
+        assert_eq!(status, ntstatus::STATUS_SUCCESS);
+        assert_eq!(u64_at(&basic, 0), created);
+        let (status, volume) = c
+            .query_info(file, INFO_FILESYSTEM, FS_VOLUME_INFORMATION, 4096)
+            .await;
+        assert_eq!(status, ntstatus::STATUS_SUCCESS);
+        times.push(u64_at(&volume, 0));
+        c.close(file).await;
+    }
+    assert_eq!(times, [0, 0]);
+}
+
+#[tokio::test]
+async fn file_mode_reports_write_through() {
+    let td = tempdir().unwrap();
+    std::fs::write(td.path().join("f"), b"x").unwrap();
+    let (backend, counters) = Probe::new(td.path(), Counters::default());
+    let server = Server::public(backend).await;
+    let mut c = server.client().await;
+    let through = c
+        .open_with_options("f", RW, FILE_WRITE_THROUGH)
+        .await
+        .unwrap();
+    let plain = c
+        .open_with_options("f", RW, FILE_NON_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    let modes = async |c: &mut Client, file| {
+        let (status, mode) = c
+            .query_info(file, INFO_FILE, FILE_MODE_INFORMATION, 4)
+            .await;
+        assert_eq!((status, mode.len()), (ntstatus::STATUS_SUCCESS, 4));
+        let (status, all) = c
+            .query_info(file, INFO_FILE, FILE_ALL_INFORMATION, 4096)
+            .await;
+        assert_eq!(status, ntstatus::STATUS_SUCCESS);
+        [u32_at(&mode, 0), u32_at(&all, 88)]
+    };
+    assert_eq!(modes(&mut c, plain).await, [0; 2]);
+    assert_eq!(modes(&mut c, through).await, [FILE_WRITE_THROUGH; 2]);
+
+    assert_eq!(
+        c.set_info(through, FILE_MODE_INFORMATION, vec![0; 3]).await,
+        ntstatus::STATUS_INFO_LENGTH_MISMATCH
+    );
+    let set_mode = async |c: &mut Client, file, mode: u32| {
+        c.set_info(file, FILE_MODE_INFORMATION, mode.to_le_bytes().to_vec())
+            .await
+    };
+    assert_eq!(
+        set_mode(&mut c, through, FILE_NO_INTERMEDIATE_BUFFERING).await,
+        ntstatus::STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(modes(&mut c, through).await, [FILE_WRITE_THROUGH; 2]);
+    for (file, mode) in [(through, 0), (plain, FILE_WRITE_THROUGH)] {
+        assert_eq!(set_mode(&mut c, file, mode).await, ntstatus::STATUS_SUCCESS);
+        assert_eq!(modes(&mut c, file).await, [mode; 2]);
+        let before = Counters::get(&counters.flushes);
+        assert_eq!(c.write(file, 0, b"x").await, Ok(1));
+        assert_eq!(
+            Counters::get(&counters.flushes) - before,
+            usize::from(mode != 0)
+        );
+    }
+    c.close(through).await;
+    c.close(plain).await;
+
+    let options = FILE_NO_INTERMEDIATE_BUFFERING | FILE_WRITE_THROUGH;
+    let unbuffered = c.open_with_options("f", RW, options).await.unwrap();
+    assert_eq!(
+        set_mode(&mut c, unbuffered, FILE_SEQUENTIAL_ONLY).await,
+        ntstatus::STATUS_SUCCESS
+    );
+    assert_eq!(
+        modes(&mut c, unbuffered).await,
+        [options | FILE_SEQUENTIAL_ONLY; 2]
+    );
+    c.close(unbuffered).await;
+}
+
+#[tokio::test]
 async fn short_buffers_get_partial_data_or_a_length_error() {
     let td = tempdir().expect("tempdir");
     std::fs::write(td.path().join("f.txt"), b"data").expect("write");
