@@ -663,6 +663,10 @@ fn publish_store_id(dir: &Dir, id: &[u8; 16]) -> io::Result<()> {
 pub(in crate::fs) static FAIL_RENAME_SYNC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+pub(super) static BLOCK_RENAME_BACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Makes [`publish_store_id`] act as on a filesystem without
 /// RENAME_NOREPLACE.
 #[cfg(test)]
@@ -1253,9 +1257,19 @@ impl Spilled {
         )?)
     }
 
-    /// Renames the stream `from` to `to`, replacing a stream `to`.
+    /// Moves the name only. The caller syncs the directory separately
+    /// so it knows whether a failed rename needs to be undone.
     pub(in crate::fs) fn rename(&self, from: &StreamName, to: &StreamName) -> io::Result<()> {
-        rustix::fs::renameat(&self.dir, file_name(from)?, &self.dir, file_name(to)?)?;
+        let from = file_name(from)?;
+        rustix::fs::renameat(&self.dir, &from, &self.dir, file_name(to)?)?;
+        #[cfg(test)]
+        if BLOCK_RENAME_BACK.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.dir.create_dir(from).unwrap();
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_dir(&self) -> io::Result<()> {
         #[cfg(test)]
         crate::tests::faulty::check_fsync(&FAIL_RENAME_SYNC)?;
         Ok(rustix::fs::fsync(&self.dir)?)
@@ -1309,9 +1323,7 @@ impl Spilled {
             write(&file)?;
             file.sync_all()?;
             rustix::fs::renameat(&self.dir, &temp, &self.dir, &name)?;
-            #[cfg(test)]
-            crate::tests::faulty::check_fsync(&FAIL_RENAME_SYNC)?;
-            rustix::fs::fsync(&self.dir)?;
+            self.sync_dir()?;
             Ok(file)
         })();
         if written.is_err() {

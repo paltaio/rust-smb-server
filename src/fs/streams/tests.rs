@@ -956,11 +956,75 @@ fn a_spill_rename_can_fail_at_the_directory_sync() {
     let (from, to) = (name("a"), name("b"));
     streams.dir.write(hex(b"a"), b"data").unwrap();
     spill::FAIL_RENAME_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
-    let error = streams.rename(&from, &to).unwrap_err();
+    streams.rename(&from, &to).unwrap();
+    let error = streams.sync_dir().unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EIO));
     assert_eq!(streams.dir.read(hex(b"b")).unwrap(), b"data");
     streams.rename(&to, &from).unwrap();
+    streams.sync_dir().unwrap();
     assert_eq!(streams.dir.read(hex(b"a")).unwrap(), b"data");
+}
+
+#[tokio::test]
+async fn spill_rename_fsync_eio_preserves_source_data() {
+    use std::sync::atomic::Ordering;
+
+    if !alone_in_child("spill_rename_fsync_eio_preserves_source_data") {
+        return;
+    }
+    let (td, backend) = backend().expect("the test filesystem needs user extended attributes");
+    let source = pattern(80 * 1024);
+    let large = vec![0xaa; 70 * 1024];
+    for (path, target, blocked) in [
+        ("spilled", large.as_slice(), false),
+        ("inline", b"old", false),
+        ("blocked-spilled", &large, true),
+        ("blocked-inline", b"old", true),
+    ] {
+        create(&backend, path, "src", &source).await;
+        create(&backend, path, "dst", target).await;
+        let (src, _) = open(&backend, path, "src", OpenIntent::Open).await.unwrap();
+        spill::BLOCK_RENAME_BACK.store(blocked, Ordering::SeqCst);
+        spill::FAIL_RENAME_SYNC.store(true, Ordering::SeqCst);
+        let result = backend
+            .rename_stream(
+                &p(path),
+                id(&td, path),
+                Some(&name("src")),
+                Some(&name("dst")),
+                true,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SmbError::Io(ref e)) if e.raw_os_error() == Some(libc::EIO)),
+            "{path}: {result:?}"
+        );
+        assert!(!spill::FAIL_RENAME_SYNC.load(Ordering::SeqCst));
+
+        if blocked {
+            std::fs::remove_dir(spilled(&td, path, "src")).unwrap();
+            assert!(xattr(&td.path().join(path), "user.DosStream.dst:$DATA").is_none());
+            assert_eq!(
+                streams(&backend, path).await,
+                [("dst".into(), source.len() as u64)]
+            );
+        } else {
+            assert_eq!(
+                streams(&backend, path).await,
+                [
+                    ("dst".into(), target.len() as u64),
+                    ("src".into(), source.len() as u64)
+                ],
+                "{path}"
+            );
+        }
+        let (dst, _) = open(&backend, path, "dst", OpenIntent::Open).await.unwrap();
+        let expected = if blocked { &source[..] } else { target };
+        assert_eq!(dst.read(0, 81 * 1024).await.unwrap(), expected, "{path}");
+        assert_eq!(src.read(0, 81 * 1024).await.unwrap()[..], source, "{path}");
+        dst.close().await.unwrap();
+        src.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

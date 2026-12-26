@@ -634,8 +634,7 @@ impl<'a> Access<'a> {
     }
 }
 
-/// The names of a stream a rename replaces, set aside until the rename is
-/// done, so a failed rename puts them back.
+/// The names of a stream a rename replaces, set aside until the rename is done.
 struct Aside {
     attrs: Vec<(StreamName, Vec<u8>)>,
     spilled: Vec<StreamName>,
@@ -678,6 +677,7 @@ impl Aside {
         Ok(aside)
     }
 
+    /// Only restore the destination while the source still has its own name.
     fn put_back(&self, fd: &File, view: &View) {
         for (name, value) in &self.attrs {
             let restored = attr_name(name.as_str())
@@ -818,7 +818,7 @@ impl Place {
 
     /// Renames a stream of the file at `rel`, which has the id `id`, as
     /// [`ShareBackend::rename_stream`](crate::ShareBackend::rename_stream)
-    /// says. A step that fails undoes the ones before it.
+    /// says.
     pub(super) async fn rename_stream(
         self,
         rel: PathBuf,
@@ -841,10 +841,11 @@ impl Place {
             };
             match (source, to) {
                 (Some(source), Some(to)) => {
-                    let aside = Aside::take(&base, &view, view.find(&to), replace)?;
                     let src = &source.main;
-                    let moved = if src.spilled {
-                        view.spilled().and_then(|s| s.rename(&src.name, &to))
+                    let spill = src.spilled.then(|| view.spilled()).transpose()?;
+                    let aside = Aside::take(&base, &view, view.find(&to), replace)?;
+                    let moved = if let Some(spill) = spill {
+                        spill.rename(&src.name, &to)
                     } else {
                         attr_name(src.name.as_str()).and_then(|attr| {
                             let data = get(&base, &attr)?;
@@ -858,6 +859,21 @@ impl Place {
                     };
                     if let Err(e) = moved {
                         aside.put_back(&base, &view);
+                        return Err(e);
+                    }
+                    if let Some(spill) = spill
+                        && let Err(e) = spill.sync_dir()
+                    {
+                        if let Err(undo) = spill.rename(&to, &src.name) {
+                            // The source still occupies the destination.
+                            open.rename(&src.name, &to);
+                            debug!(error = %undo, "stream rename not undone");
+                            return Err(e);
+                        }
+                        aside.put_back(&base, &view);
+                        if let Err(sync) = spill.sync_dir() {
+                            debug!(error = %sync, "stream rename rollback not synced");
+                        }
                         return Err(e);
                     }
                     view.remove_others(&base, source);
