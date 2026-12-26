@@ -566,11 +566,12 @@ fn dispatch(inotify: BorrowedFd<'_>, events: &[RawEvent], watches: &mut Watches)
         let mut batch = changes(&of_wd);
         // A moved directory's new parent is watched before anyone hears of
         // the move.
-        if batch.iter().any(|c| c.kind == DirChangeKind::Moved) {
+        if let Some(at) = batch.iter().position(|c| c.kind == DirChangeKind::Moved) {
             watches.unwatch_parent(inotify, wd);
             let _ = watches.watch_parent(inotify, wd);
             // The new parent may have reported the deletion before we watched it.
             if watches.dirs.get(&wd).is_some_and(|w| is_deleted(&w.dir)) {
+                batch.truncate(at);
                 deleted.push(wd);
             }
         }
@@ -887,6 +888,22 @@ mod tests {
         let instance = lock(&hub.instance).upgrade().expect("instance");
         let watches = lock(&instance.shared.watches);
         assert!(watches.dirs.is_empty() && watches.children.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_directory_deleted_before_its_move_is_read_reports_only_deletion() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("d");
+        let moved = td.path().join("moved");
+        std::fs::create_dir(&path).unwrap();
+        let dir = std::fs::File::open(&path).unwrap();
+        let hub = Hub::default();
+        let mut watch = hub.watch(&dir).expect("watched");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::remove_dir(&moved).unwrap();
+        let batch = next(&mut watch).await.expect("changes");
+        assert_eq!(batch, [DirChange::new("", DirChangeKind::Deleted, true)]);
+        assert!(next(&mut watch).await.is_none());
     }
 
     #[tokio::test]

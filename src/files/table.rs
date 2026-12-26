@@ -207,7 +207,7 @@ pub(super) struct FileNode {
 #[derive(Clone, Default)]
 pub(crate) struct LinkPath {
     pub path: SmbPath,
-    ancestors: Vec<u64>,
+    pub ancestors: Vec<u64>,
     traversed_symlinks: Vec<(u64, usize)>,
     resolved: Option<SmbPath>,
     missing_referent: Option<SmbPath>,
@@ -296,6 +296,14 @@ struct PathChange<'a> {
 }
 
 impl PathChange<'_> {
+    fn rebase(&self, path: &SmbPath, same_entry: bool) -> Option<SmbPath> {
+        // A host move can leave an open at the replacement's name.
+        if !same_entry && same_path(path, &self.from.path, self.case_sensitive) {
+            return None;
+        }
+        rebase(path, &self.from.path, &self.to.path, self.case_sensitive)
+    }
+
     fn apply(&self, link: &mut LinkPath, same_file: bool) -> bool {
         let same_entry = match self.from.symlink_index {
             Some(index) => link.symlink_index == Some(index),
@@ -319,18 +327,22 @@ impl PathChange<'_> {
             link.rebase_symlinks(self.to, remaining);
             return true;
         }
-        let text = rebase(
-            &link.path,
-            &self.from.path,
-            &self.to.path,
-            self.case_sensitive,
-        );
+        let text = self.rebase(&link.path, same_entry);
         let position = link
             .ancestors
             .iter()
             .position(|&id| self.dir_index != 0 && id == self.dir_index);
         let Some(at) = position else {
             let Some(path) = text else { return false };
+            // With a resolved alias the two paths can have different depths.
+            let depth = self.from.path.components().len();
+            if self.dir_index != 0
+                && link.resolved.is_none()
+                && depth > 0
+                && link.ancestors.get(depth - 1).is_some_and(|&id| id != 0)
+            {
+                return false;
+            }
             // A relative link can leave the moved directory through "..".
             link.path = if self.dir_index != 0 {
                 link.traversed_symlinks.clear();
@@ -1430,7 +1442,9 @@ impl FileTable {
         let mut rekeyed = Vec::new();
         for node in files.nodes.values() {
             let mut state = node.state();
-            let same_file = index == 0 || state.key == FileKey::Index(index);
+            let same_file = index == 0
+                || state.key == FileKey::Index(index)
+                || (directory && matches!(state.key, FileKey::Path(_)));
             let watch = directory && state.is_directory;
             for entry in &mut state.opens {
                 let old = watch.then(|| entry.link.path.clone());
@@ -1447,7 +1461,7 @@ impl FileTable {
                     change.apply(base, same_file);
                 }
             }
-            if let Some(path) = rebase(&state.name, &from.path, &to.path, case_sensitive) {
+            if let Some(path) = change.rebase(&state.name, same_file) {
                 state.name = path;
             }
             if matches!(state.key, FileKey::Path(_)) {
@@ -1941,6 +1955,15 @@ impl FileRef {
             .state()
             .entry(self.id)
             .map(|e| e.link.path.clone())
+            .unwrap_or_default()
+    }
+
+    /// A rename can change both the name and the directory that hears a change.
+    pub(crate) fn notify_path(&self) -> (SmbPath, Vec<u64>) {
+        self.node
+            .state()
+            .entry(self.id)
+            .map(|e| (e.link.path.clone(), e.link.ancestors.clone()))
             .unwrap_or_default()
     }
 
@@ -2539,19 +2562,26 @@ impl PendingDelete {
         ))
     }
 
-    fn link_target(&self) -> Option<(SmbPath, u64, bool)> {
+    fn link_target(&self) -> Option<(SmbPath, u64, bool, Vec<u64>)> {
         let mut state = self.node.state();
         let owner = self.link?;
         let at = state.closing_link(owner)?;
         let link = &state.pending_links[at].link;
         let index = state.key.file_index();
         if state.rollback.as_ref().is_some_and(|r| r.owner == owner) {
-            return Some((link.rollback_path(index)?.clone(), index, false));
+            let path = link.rollback_path(index)?;
+            let ancestors = if path == &link.path {
+                link.ancestors.clone()
+            } else {
+                Vec::new()
+            };
+            return Some((path.clone(), index, false, ancestors));
         }
         Some((
             link.path.clone(),
             link.symlink_index.unwrap_or(index),
             link.symlink_index.is_some(),
+            link.ancestors.clone(),
         ))
     }
 
@@ -2579,7 +2609,7 @@ impl PendingDelete {
         }
         let share = Arc::clone(&self.share);
         let _names = share.files.names_lock().await;
-        let Some((path, file_index, symlink)) = self.link_target() else {
+        let Some((path, file_index, symlink, ancestors)) = self.link_target() else {
             return;
         };
         let filter = if self.is_directory {
@@ -2589,6 +2619,7 @@ impl PendingDelete {
         };
         let removed = [Change {
             path: &path,
+            ancestors: &ancestors,
             stream: None,
             action: FILE_ACTION_REMOVED,
             filter,
@@ -2839,7 +2870,7 @@ mod tests {
         );
         assert!(a.release(false).is_none());
         let pending = b.release(false).expect("last close removes the file");
-        assert_eq!(pending.link_target(), Some((p("f"), 7, false)));
+        assert_eq!(pending.link_target(), Some((p("f"), 7, false, vec![])));
         assert_eq!(
             open(&s, "f", FILE_READ_DATA, ALL).err(),
             Some(ntstatus::STATUS_DELETE_PENDING)
@@ -2978,8 +3009,26 @@ mod tests {
         let child = pending(via, 7);
         let other = pending(direct, 8);
         s.files.rename_paths(&from, &link("moved"), 0, true, true);
-        assert_eq!(child.link_target(), Some((p("moved\\f"), 7, false)));
-        assert_eq!(other.link_target(), Some((p("dir\\g"), 8, false)));
+        assert_eq!(
+            child.link_target(),
+            Some((p("moved\\f"), 7, false, vec![2]))
+        );
+        assert_eq!(other.link_target(), Some((p("dir\\g"), 8, false, vec![2])));
+    }
+
+    #[test]
+    fn renaming_a_replacement_leaves_the_original_child_at_its_registered_path() {
+        let mut child = link("d\\sub\\f");
+        child.ancestors = vec![2, 4];
+        let change = PathChange {
+            from: &link("d"),
+            to: &link("e"),
+            dir_index: 3,
+            directory: true,
+            case_sensitive: true,
+        };
+        assert!(!change.apply(&mut child, false));
+        assert_eq!(child.path, p("d\\sub\\f"));
     }
 
     #[test]
@@ -3027,7 +3076,10 @@ mod tests {
             pending.stream_target(&"s".parse().unwrap()),
             Some((moved.clone(), 7))
         );
-        assert_eq!(pending.link_target(), Some((moved, 7, false)));
+        assert_eq!(
+            pending.link_target(),
+            Some((moved, 7, false, vec![9, 2, 3]))
+        );
         drop(pending);
         drop(guard);
         assert!(s.files.files().is_empty());
@@ -3247,7 +3299,7 @@ mod tests {
         a.set_delete_pending(true);
         assert!(s.files.delete_pending_at(&link("e\\f")));
         let pending = a.release(false).expect("pending removal");
-        assert_eq!(pending.link_target(), Some((p("e\\f"), 0, false)));
+        assert_eq!(pending.link_target(), Some((p("e\\f"), 0, false, vec![])));
         drop(pending);
         assert!(s.files.files().is_empty());
     }

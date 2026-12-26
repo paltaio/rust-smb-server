@@ -87,15 +87,18 @@ impl Closing {
         } else {
             Self::ReadOnly
         };
-        if let Some(file) = &open.file {
+        let eas_changed = open.eas_changed.load(Ordering::Acquire);
+        if let Some(file) = &open.file
+            && !file.share().watches.is_empty()
+            && (closing != Self::ReadOnly || eas_changed)
+        {
             let watches = &file.share().watches;
-            match closing {
-                _ if open.eas_changed.load(Ordering::Acquire) => watches.touch(&file.path()),
-                Self::ReadOnly => {}
-                Self::Unwritten => watches.closed(&file.path()),
-                Self::Wrote | Self::StreamWrote { .. } | Self::StreamResized => {
-                    watches.touch(&file.path())
-                }
+            let (path, ancestors) = file.notify_path();
+            let parent = ancestors.last().copied().unwrap_or(0);
+            if closing == Self::Unwritten && !eas_changed {
+                watches.closed(&path, parent);
+            } else {
+                watches.touch(&path, parent);
             }
         }
         closing
@@ -244,12 +247,13 @@ pub(crate) async fn finish_close(
         None
     };
     let heard = names.is_some() || exclusive.is_some();
-    let path = file.path();
+    let (path, ancestors) = file.notify_path();
     let stream = file.stream();
     let mut changes = Vec::new();
     if let Some(filter) = file_filter {
         changes.push(Change {
             path: &path,
+            ancestors: &ancestors,
             stream: None,
             action: FILE_ACTION_MODIFIED,
             filter,
@@ -259,6 +263,7 @@ pub(crate) async fn finish_close(
     if stream_changed {
         changes.push(Change {
             path: &path,
+            ancestors: &ancestors,
             stream: stream.as_ref(),
             action: FILE_ACTION_MODIFIED_STREAM,
             filter: STREAM_CHANGED,

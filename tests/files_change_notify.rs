@@ -884,6 +884,26 @@ async fn a_rename_reaches_watches_by_the_kind_of_entry() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_move_into_a_deeper_symlink_target_reports_the_visible_directory() {
+    let td = tempfile::tempdir().unwrap();
+    let d = td.path().join("d");
+    std::fs::create_dir_all(d.join("sub/dir")).unwrap();
+    std::os::unix::fs::symlink("sub/dir", d.join("link")).unwrap();
+    let srv = Server::public(local(td.path()).watch_host_changes(false)).await;
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    create_file(&mut maker, "f").await;
+    let dir = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, dir, NAMES | LAST_WRITE, true).await;
+    rename(&mut maker, "f", "d\\link\\f", false, 0).await;
+    assert_eq!(
+        now(&mut watcher, dir, true).await,
+        Some(vec![added("link\\f"), modified("link")])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_watch_follows_a_directory_symlink_rename() {
     let td = tempfile::tempdir().unwrap();
     std::fs::create_dir(td.path().join("dir")).unwrap();
@@ -1242,6 +1262,203 @@ async fn a_late_watch_on_a_moved_handle_does_not_take_over_its_old_path() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn a_late_watch_only_hears_creates_in_the_moved_directory() {
+    let (srv, td) = server().await;
+    let d = td.path().join("d");
+    let moved = td.path().join("moved");
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    std::fs::rename(&d, &moved).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    arm_idle(&mut watcher, old, NAMES, false).await;
+    create_file(&mut maker, "d\\same").await;
+    assert_eq!(now(&mut watcher, old, false).await, None);
+
+    let pending = arm(&mut watcher, old, 4096, NAMES, false).await;
+    std::fs::write(moved.join("same"), b"").unwrap();
+    assert_eq!(
+        wait_notify(&mut watcher, pending, 4096).await,
+        (STATUS_SUCCESS, vec![added("same")])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_older_replacement_handle_can_rearm_after_a_delete_mark_clears() {
+    let td = tempfile::tempdir().unwrap();
+    let d = td.path().join("d");
+    std::fs::create_dir(&d).unwrap();
+    let srv = Server::public(local(td.path()).watch_host_changes(false)).await;
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, old, NAMES, false).await;
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    let first = watcher.open_dir("d").await;
+    let second = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, first, NAMES, false).await;
+    arm_idle(&mut watcher, second, NAMES, false).await;
+    let mark = maker
+        .open_with_options("d", DELETE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    assert_eq!(maker.set_delete(mark, true).await, STATUS_SUCCESS);
+    assert_eq!(maker.set_delete(mark, false).await, STATUS_SUCCESS);
+    arm_idle(&mut watcher, first, NAMES, false).await;
+    create_file(&mut maker, "d\\new").await;
+    assert_eq!(
+        now(&mut watcher, first, false).await,
+        Some(vec![added("new")])
+    );
+    assert_eq!(now(&mut watcher, old, false).await, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn renaming_a_replacement_symlink_keeps_the_original_watch_until_its_delete_mark() {
+    let td = tempfile::tempdir().unwrap();
+    let d = td.path().join("d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::create_dir(td.path().join("other")).unwrap();
+    let srv = Server::public(local(td.path()).watch_host_changes(false)).await;
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    let pending = arm(&mut watcher, old, 4096, NAMES, false).await;
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink("other", &d).unwrap();
+    rename(&mut maker, "d", "e", false, FILE_DIRECTORY_FILE).await;
+    let moved = maker
+        .open_with_options("moved", DELETE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    assert_eq!(maker.set_delete(moved, true).await, STATUS_SUCCESS);
+    assert_eq!(
+        wait_notify(&mut watcher, pending, 4096).await,
+        (STATUS_DELETE_PENDING, vec![])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resizing_a_nested_file_only_notifies_the_original_tree_watch() {
+    let td = tempfile::tempdir().unwrap();
+    let d = td.path().join("d");
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    std::fs::write(d.join("sub/f"), b"old").unwrap();
+    let srv = Server::public(local(td.path()).watch_host_changes(false)).await;
+    let mut watcher = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    let writer = watcher
+        .open("d\\sub\\f", FILE_WRITE_DATA, SHARE_ALL)
+        .await
+        .unwrap();
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    let new = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, old, LAST_WRITE, true).await;
+    arm_idle(&mut watcher, new, LAST_WRITE, true).await;
+    assert_eq!(
+        watcher
+            .set_info(
+                writer,
+                FILE_END_OF_FILE_INFORMATION,
+                1u64.to_le_bytes().to_vec()
+            )
+            .await,
+        STATUS_SUCCESS
+    );
+    assert_eq!(now(&mut watcher, new, true).await, None);
+    assert_eq!(
+        now(&mut watcher, old, true).await,
+        Some(vec![modified("sub\\f")])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_older_open_of_the_replacement_can_watch_its_tree_after_the_newer_one_closes() {
+    let (srv, td) = server().await;
+    let d = td.path().join("d");
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    arm_idle(&mut watcher, old, NAMES, true).await;
+    let first = watcher.open_dir("d").await;
+    let second = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, second, NAMES, true).await;
+    watcher.close(second).await;
+    arm_idle(&mut watcher, first, NAMES, true).await;
+    create_file(&mut maker, "d\\sub\\f").await;
+    assert_eq!(
+        now(&mut watcher, first, true).await,
+        Some(vec![added("sub\\f")])
+    );
+    assert_eq!(now(&mut watcher, old, true).await, None);
+    watcher.close(first).await;
+    watcher.close(old).await;
+    assert!(eventually(|| kernel_watches_on(&d) == 0).await);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn renaming_the_replacement_keeps_the_original_watch_until_its_delete_mark() {
+    let (srv, td) = server().await;
+    let d = td.path().join("d");
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    let moving = arm(&mut watcher, old, 4096, NAMES, false).await;
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    assert_eq!(
+        wait_notify(&mut watcher, moving, 4096).await,
+        (STATUS_NOTIFY_ENUM_DIR, vec![])
+    );
+    let pending = arm(&mut watcher, old, 4096, NAMES, false).await;
+    let new = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, new, NAMES, false).await;
+    rename(&mut maker, "d", "e", false, FILE_DIRECTORY_FILE).await;
+    let moved = maker
+        .open_with_options("moved", DELETE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    assert_eq!(maker.set_delete(moved, true).await, STATUS_SUCCESS);
+    assert_eq!(
+        wait_notify(&mut watcher, pending, 4096).await,
+        (STATUS_DELETE_PENDING, vec![])
+    );
+    create_file(&mut maker, "e\\f").await;
+    assert_eq!(now(&mut watcher, new, false).await, Some(vec![added("f")]));
+    watcher.close(old).await;
+    maker.close(moved).await;
+    watcher.close(new).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn renaming_an_unwatched_replacement_leaves_the_old_watch_in_place() {
+    let td = tempfile::tempdir().unwrap();
+    let d = td.path().join("d");
+    std::fs::create_dir(&d).unwrap();
+    let srv = Server::public(local(td.path()).watch_host_changes(false)).await;
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, old, NAMES, false).await;
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    rename(&mut maker, "d", "e", false, FILE_DIRECTORY_FILE).await;
+    create_file(&mut maker, "e\\f").await;
+    assert_eq!(now(&mut watcher, old, false).await, None);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn an_open_in_a_moved_directory_does_not_hide_writes_to_its_replacement() {
     let (srv, td) = server().await;
     let d = td.path().join("d");
@@ -1262,6 +1479,81 @@ async fn an_open_in_a_moved_directory_does_not_hide_writes_to_its_replacement() 
         (STATUS_SUCCESS, vec![modified("f")])
     );
     watcher.close(writer).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn resizing_a_file_in_a_moved_directory_only_notifies_the_original_watch() {
+    let (srv, td) = server().await;
+    let d = td.path().join("d");
+    std::fs::write(d.join("f"), b"old").unwrap();
+    let mut watcher = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    let writer = watcher
+        .open("d\\f", FILE_WRITE_DATA, SHARE_ALL)
+        .await
+        .unwrap();
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("f"), b"").unwrap();
+    let new = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, old, LAST_WRITE, false).await;
+    arm_idle(&mut watcher, new, LAST_WRITE, false).await;
+    assert_eq!(
+        watcher
+            .set_info(
+                writer,
+                FILE_END_OF_FILE_INFORMATION,
+                1u64.to_le_bytes().to_vec()
+            )
+            .await,
+        STATUS_SUCCESS
+    );
+    assert_eq!(now(&mut watcher, new, false).await, None);
+    assert_eq!(
+        now(&mut watcher, old, false).await,
+        Some(vec![modified("f")])
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn close_in_moved_directory(write: bool) {
+    let (srv, td) = server().await;
+    let d = td.path().join("d");
+    let mut watcher = srv.client().await;
+    std::fs::write(d.join("f"), b"old").unwrap();
+    let writer = watcher
+        .open("d\\f", FILE_WRITE_DATA, SHARE_ALL)
+        .await
+        .unwrap();
+    if write {
+        assert_eq!(watcher.write(writer, 0, b"data").await, Ok(4));
+    }
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("f"), b"").unwrap();
+    let new = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, new, LAST_WRITE, false).await;
+    watcher.close(writer).await;
+    assert_eq!(now(&mut watcher, new, false).await, None);
+    let mid = arm(&mut watcher, new, 4096, LAST_WRITE, false).await;
+    std::fs::write(d.join("f"), b"new").unwrap();
+    assert_eq!(
+        wait_notify(&mut watcher, mid, 4096).await,
+        (STATUS_SUCCESS, vec![modified("f")])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn closing_an_unwritten_file_does_not_hide_a_write_in_the_replacement() {
+    close_in_moved_directory(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn closing_a_written_file_does_not_report_a_write_in_the_replacement() {
+    close_in_moved_directory(true).await;
 }
 
 #[cfg(target_os = "linux")]

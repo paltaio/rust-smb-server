@@ -266,10 +266,16 @@ async fn report_modified(share: &ShareBindings, open_arc: &RwLock<Open>, filter:
         return;
     }
     let _names = share.files.names_lock().await;
-    let path = open_arc.read().await.path();
-    if let Some(path) = path {
+    let named = open_arc
+        .read()
+        .await
+        .file
+        .as_ref()
+        .map(FileRef::notify_path);
+    if let Some((path, ancestors)) = named {
         share.watches.report(&[Change {
             path: &path,
+            ancestors: &ancestors,
             stream: None,
             action: FILE_ACTION_MODIFIED,
             filter,
@@ -306,14 +312,15 @@ async fn report_stream(share: &ShareBindings, open_arc: &RwLock<Open>, file_filt
         .await
         .file
         .as_ref()
-        .map(|file| (file.path(), file.stream()));
-    let Some((path, stream @ Some(_))) = named else {
+        .map(|file| (file.notify_path(), file.stream()));
+    let Some(((path, ancestors), stream @ Some(_))) = named else {
         return;
     };
     let mut changes = Vec::with_capacity(2);
     if let Some(filter) = file_filter {
         changes.push(Change {
             path: &path,
+            ancestors: &ancestors,
             stream: None,
             action: FILE_ACTION_MODIFIED,
             filter,
@@ -322,6 +329,7 @@ async fn report_stream(share: &ShareBindings, open_arc: &RwLock<Open>, file_filt
     }
     changes.push(Change {
         path: &path,
+        ancestors: &ancestors,
         stream: stream.as_ref(),
         action: FILE_ACTION_MODIFIED_STREAM,
         filter: STREAM_CHANGED,
@@ -562,26 +570,45 @@ async fn rename_attempt(
         && replaced
             .as_ref()
             .is_some_and(|entry| entry.file_index == from_id);
+    // A watch on a directory symlink belongs to its referent.
+    let watch_index = if source.symlink_index.is_some() {
+        file.file_index()
+    } else {
+        from_id
+    };
     drop(open);
     let changes = if same_entry && from.file_name() == to.file_name() {
         Vec::new()
     } else {
         rename_changes(from, to, is_directory, replaced, links, case_sensitive)
     };
+    let mut destination = probe.link;
     let changes: Vec<Change<'_>> = changes
         .iter()
         .map(|(path, action, filter, seen)| Change {
             path,
+            ancestors: match *action {
+                // The parent report names the visible directory. A symlink
+                // can put its target at a different depth.
+                FILE_ACTION_MODIFIED => destination
+                    .ancestors
+                    .split_last()
+                    .filter(|_| destination.ancestors.len() == path.components().len())
+                    .map_or(&[], |(_, ids)| ids),
+                _ if path == from => &source.ancestors,
+                _ => &destination.ancestors,
+            },
             stream: None,
             action: *action,
             filter: *filter,
             seen: *seen,
         })
         .collect();
-    let expected = share.watches.expect(&changes, is_directory.then_some(from));
+    let expected = share
+        .watches
+        .expect(&changes, is_directory.then_some((from, watch_index)));
     let result = match share.backend.rename_entry(from, to, rename.replace).await {
         Ok(outcome) => {
-            let mut destination = probe.link;
             if outcome == RenameOutcome::Moved {
                 destination.symlink_index = source.symlink_index;
             }
@@ -593,7 +620,7 @@ async fn rename_attempt(
                 case_sensitive,
             );
             for (old, new) in moved {
-                share.watches.rename(&old, &new);
+                share.watches.rename(&old, &new, watch_index);
             }
             if let Some(file) = open_arc.read().await.file.as_ref() {
                 file.close_kept_stream_opens();
@@ -829,7 +856,7 @@ async fn rename_stream(
         (None, None) => return Err(ntstatus::STATUS_OBJECT_NAME_COLLISION),
         _ => {}
     }
-    let path = file.path();
+    let (path, ancestors) = file.notify_path();
     let file_index = file.file_index();
     let backend = share.backend.as_ref();
     let status = |e: SmbError| stream_error(e).to_nt_status();
@@ -876,6 +903,7 @@ async fn rename_stream(
         // file's times.
         let of_stream = |stream| Change {
             path: &path,
+            ancestors: &ancestors,
             stream: Some(stream),
             action: FILE_ACTION_MODIFIED_STREAM,
             filter: STREAM_CHANGED,
@@ -885,6 +913,7 @@ async fn rename_stream(
             of_stream(old),
             Change {
                 path: &path,
+                ancestors: &ancestors,
                 stream: None,
                 action: FILE_ACTION_MODIFIED,
                 filter: STREAM_BASE_CHANGED,
@@ -953,6 +982,7 @@ async fn rename_stream(
     if let Some(from) = &from {
         share.watches.report(&[Change {
             path: &path,
+            ancestors: &ancestors,
             stream: Some(from),
             action: FILE_ACTION_MODIFIED_STREAM,
             filter: STREAM_CHANGED,

@@ -66,6 +66,8 @@ pub(crate) const STREAM_BASE_CHANGED: u32 =
 /// bits `filter`.
 pub(crate) struct Change<'a> {
     pub path: &'a SmbPath,
+    /// Directory IDs below the share root, ending with the resolved parent.
+    pub ancestors: &'a [u64],
     /// Reported as `path:stream`.
     pub stream: Option<&'a StreamName>,
     pub action: u32,
@@ -74,6 +76,23 @@ pub(crate) struct Change<'a> {
     /// itself. The removal of an entry a rename replaced is not seen: the
     /// backend sees only the rename.
     pub seen: bool,
+}
+
+impl Change<'_> {
+    fn parent_index(&self) -> u64 {
+        self.ancestors.last().copied().unwrap_or(0)
+    }
+
+    fn directory_index(&self, depth: usize, parent: usize) -> u64 {
+        if depth == parent {
+            return self.parent_index();
+        }
+        // Expanding a symlink can change the number of path components.
+        if depth == 0 || self.ancestors.len() != parent {
+            return 0;
+        }
+        self.ancestors[depth - 1]
+    }
 }
 
 /// How a CHANGE_NOTIFY is answered.
@@ -468,11 +487,13 @@ impl Drop for Expected {
     }
 }
 
-/// Only the directory still at this path receives server reports. Handles
-/// on a directory moved away keep their own listener until the last close.
+/// A directory and its replacement can have watches under the same name.
+/// Only reports without a directory ID use the most recent open.
 /// Backends without file IDs share a single entry at index zero.
 #[derive(Default)]
 struct DirWatches {
+    // Keep this ID after the last watch ends. An older open of the same
+    // directory can rearm after a delete mark clears.
     current: Option<u64>,
     latest_open: u64,
     by_index: HashMap<u64, Watched>,
@@ -483,11 +504,12 @@ impl DirWatches {
         self.by_index.get(&self.current?)
     }
 
-    fn remove(&mut self, index: u64) -> Option<Watched> {
-        if self.current == Some(index) {
-            self.current = None;
+    fn get(&self, index: u64) -> Option<&Watched> {
+        if index == 0 {
+            self.current()
+        } else {
+            self.by_index.get(&index)
         }
-        self.by_index.remove(&index)
     }
 }
 
@@ -800,7 +822,7 @@ impl WatchTable {
         };
         watched.watches.swap_remove(at);
         if watched.watches.is_empty() {
-            dir.remove(watch.file_index);
+            dir.by_index.remove(&watch.file_index);
             if dir.by_index.is_empty() {
                 dirs.remove(&key);
             }
@@ -832,14 +854,18 @@ impl WatchTable {
     /// reports of them are left out whenever they arrive; with
     /// `renamed_dir`, also the rename of that watched directory itself.
     /// The changes are reported through the returned [`Expected`].
-    pub(crate) fn expect(&self, changes: &[Change<'_>], renamed_dir: Option<&SmbPath>) -> Expected {
+    pub(crate) fn expect(
+        &self,
+        changes: &[Change<'_>],
+        renamed_dir: Option<(&SmbPath, u64)>,
+    ) -> Expected {
         let mut marks = Vec::new();
         if self.is_empty() {
             return Expected { marks };
         }
         let dirs = lock(&self.dirs);
         for (at, change) in changes.iter().enumerate() {
-            if let Some((host, key)) = self.host_of(&dirs, change.path) {
+            if let Some((host, key)) = self.host_of(&dirs, change.path, change.parent_index()) {
                 let noted = self.note(&host, change, &key);
                 let name = change.path.file_name().unwrap_or_default().to_string();
                 marks.push(Mark {
@@ -852,9 +878,9 @@ impl WatchTable {
                 });
             }
         }
-        let renamed = renamed_dir.and_then(|dir| {
+        let renamed = renamed_dir.and_then(|(dir, index)| {
             dirs.get(&dir_key(dir.components(), self.case_sensitive))?
-                .current()?
+                .get(index)?
                 .host
                 .clone()
                 .filter(|host| !host.idle.load(Ordering::Acquire))
@@ -879,12 +905,13 @@ impl WatchTable {
         &self,
         dirs: &HashMap<String, DirWatches>,
         path: &SmbPath,
+        parent_index: u64,
     ) -> Option<(Arc<Host>, String)> {
         let components = path.components();
         let parent = components.len().checked_sub(1)?;
         let host = dirs
             .get(&dir_key(&components[..parent], self.case_sensitive))?
-            .current()?
+            .get(parent_index)?
             .host
             .clone()
             .filter(|host| !host.idle.load(Ordering::Acquire))?;
@@ -927,7 +954,7 @@ impl WatchTable {
             let Some(parent) = components.len().checked_sub(1) else {
                 continue;
             };
-            if let Some((host, name)) = self.host_of(&dirs, change.path)
+            if let Some((host, name)) = self.host_of(&dirs, change.path, change.parent_index())
                 && !noted(at, &host)
             {
                 self.note(&host, change, &name);
@@ -939,9 +966,10 @@ impl WatchTable {
             }
             let top = if deep { 0 } else { parent };
             for depth in (top..=parent).rev() {
+                let index = change.directory_index(depth, parent);
                 let Some(watched) = dirs
                     .get(&dir_key(&components[..depth], self.case_sensitive))
-                    .and_then(DirWatches::current)
+                    .and_then(|dir| dir.get(index))
                 else {
                     continue;
                 };
@@ -1012,7 +1040,7 @@ impl WatchTable {
         let Some(dir) = dirs.get_mut(key) else {
             return Vec::new();
         };
-        let Some(mut watched) = dir.remove(file_index) else {
+        let Some(mut watched) = dir.by_index.remove(&file_index) else {
             return Vec::new();
         };
         if dir.by_index.is_empty() {
@@ -1039,35 +1067,26 @@ impl WatchTable {
     /// Notes that the server changed the entry at `path`, or is about to
     /// close it after changing it, so the backend's reports of that
     /// entry's modification are dropped for [`ECHO_TIME`].
-    pub(crate) fn touch(&self, path: &SmbPath) {
-        self.echo_at(path, Echo::touch);
+    pub(crate) fn touch(&self, path: &SmbPath, parent_index: u64) {
+        self.echo_at(path, parent_index, Echo::touch);
     }
 
     /// Notes that the server is about to close the entry at `path`, open
     /// to write, created or overwritten, without having written it, so the
     /// backend's next report of its modification is dropped.
-    pub(crate) fn closed(&self, path: &SmbPath) {
-        self.echo_at(path, Echo::closed);
+    pub(crate) fn closed(&self, path: &SmbPath, parent_index: u64) {
+        self.echo_at(path, parent_index, Echo::closed);
     }
 
     /// Records the server's change to the entry at `path` with `record`,
     /// when its directory hears the backend.
-    fn echo_at(&self, path: &SmbPath, record: fn(&mut Echo, String)) {
+    fn echo_at(&self, path: &SmbPath, parent_index: u64, record: fn(&mut Echo, String)) {
         if self.is_empty() {
             return;
         }
-        let components = path.components();
-        let Some(parent) = components.len().checked_sub(1) else {
-            return;
-        };
         let dirs = lock(&self.dirs);
-        let host = dirs
-            .get(&dir_key(&components[..parent], self.case_sensitive))
-            .and_then(DirWatches::current)
-            .and_then(|watched| watched.host.as_ref())
-            .filter(|host| !host.idle.load(Ordering::Acquire));
-        if let Some(host) = host {
-            record(&mut lock(&host.echo), self.name_key(&components[parent]));
+        if let Some((host, name)) = self.host_of(&dirs, path, parent_index) {
+            record(&mut lock(&host.echo), name);
         }
     }
 
@@ -1097,11 +1116,18 @@ impl WatchTable {
     /// Moves every watch of `from`, or of a directory below it, to the
     /// matching directory under `to`, which `from` was renamed to, with the
     /// backend's reports for it. What the watches buffered stays.
-    pub(crate) fn rename(&self, from: &SmbPath, to: &SmbPath) {
+    pub(crate) fn rename(&self, from: &SmbPath, to: &SmbPath, file_index: u64) {
         if self.count.load(Ordering::Acquire) == 0 {
             return;
         }
         let mut dirs = lock(&self.dirs);
+        // The source may have replaced a watched directory without ever
+        // having a watch of its own.
+        if file_index != 0
+            && let Some(dir) = dirs.get_mut(&dir_key(from.components(), self.case_sensitive))
+        {
+            dir.current = dir.by_index.contains_key(&file_index).then_some(file_index);
+        }
         let mut moved = Vec::new();
         for dir in dirs.values_mut() {
             let Some(index) = dir.current else {
@@ -1127,8 +1153,9 @@ impl WatchTable {
                 }
             }
             if let Some(new_key) = new_key
-                && let Some(watched) = dir.remove(index)
+                && let Some(watched) = dir.by_index.remove(&index)
             {
+                dir.current = None;
                 moved.push((new_key, index, dir.latest_open, watched));
             }
         }
@@ -1537,6 +1564,7 @@ mod tests {
     fn added(table: &WatchTable, path: &str) {
         table.report(&[Change {
             path: &p(path),
+            ancestors: &[],
             stream: None,
             action: FILE_ACTION_ADDED,
             filter: FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -1727,6 +1755,7 @@ mod tests {
         let watch = Arc::clone(reg.watch());
         share.watches.report(&[Change {
             path: &p("d\\ab"),
+            ancestors: &[],
             stream: None,
             action: FILE_ACTION_REMOVED,
             filter: FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -1737,6 +1766,7 @@ mod tests {
         assert_eq!(budget.bytes(), 0);
         share.watches.report(&[Change {
             path: &p("d\\ab"),
+            ancestors: &[],
             stream: None,
             action: FILE_ACTION_ADDED,
             filter: FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -1862,7 +1892,7 @@ mod tests {
         let below = watch_on(&table, "a\\b", NAMES, true, 4096, &budget);
         let sibling = watch_on(&table, "ab", NAMES, false, 4096, &budget);
         added(&table, "a\\early");
-        table.rename(&p("A"), &p("z"));
+        table.rename(&p("A"), &p("z"), 0);
         added(&table, "z\\late");
         added(&table, "z\\b\\c\\deep");
         added(&table, "ab\\s");
@@ -1887,7 +1917,7 @@ mod tests {
         table.insert(&old, 0);
         table.insert(&new, 1);
         added(&table, "d\\child\\one");
-        table.rename(&p("d"), &p("e"));
+        table.rename(&p("d"), &p("e"), 2);
         added(&table, "e\\two");
         assert!(!table.watching(&p("d\\three")));
         assert_eq!(names(&old), None);
@@ -1957,6 +1987,7 @@ mod tests {
         table.report(&[
             Change {
                 path: &from,
+                ancestors: &[],
                 stream: None,
                 action: FILE_ACTION_RENAMED_OLD_NAME,
                 filter: FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -1964,6 +1995,7 @@ mod tests {
             },
             Change {
                 path: &to,
+                ancestors: &[],
                 stream: None,
                 action: FILE_ACTION_RENAMED_NEW_NAME,
                 filter: FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -2016,6 +2048,7 @@ mod tests {
         let server = |action, path: &str, seen| {
             share.watches.report(&[Change {
                 path: &p(path),
+                ancestors: &[],
                 stream: None,
                 action,
                 filter: FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -2026,7 +2059,7 @@ mod tests {
         server(FILE_ACTION_ADDED, "d\\X", true);
         server(FILE_ACTION_RENAMED_OLD_NAME, "d\\X", true);
         server(FILE_ACTION_RENAMED_NEW_NAME, "d\\y", true);
-        share.watches.touch(&p("d\\w"));
+        share.watches.touch(&p("d\\w"), 0);
         assert_eq!(names(&watch).unwrap(), ["X", "X", "y"]);
         assert_eq!(names(&names_only).unwrap(), ["X", "X", "y"]);
 
@@ -2086,7 +2119,7 @@ mod tests {
         assert_eq!(actions(&names_only).unwrap(), expected);
 
         // A close of a file opened to write hides one modification.
-        share.watches.closed(&p("d\\u"));
+        share.watches.closed(&p("d\\u"), 0);
         take(vec![host_change("u", DirChangeKind::Modified)]);
         assert_eq!(names(&watch), None);
         take(vec![host_change("u", DirChangeKind::Modified)]);
@@ -2115,8 +2148,8 @@ mod tests {
             let ticket = watch.enqueue(4096, true);
             assert_eq!(watch.take(&ticket), Some(Answer::EnumDir));
         }
-        let expected = share.watches.expect(&[], Some(&p("d")));
-        share.watches.rename(&p("d"), &p("e"));
+        let expected = share.watches.expect(&[], Some((&p("d"), 0)));
+        share.watches.rename(&p("d"), &p("e"), 0);
         expected.report(&share.watches, &[]);
         take(vec![host_change("", DirChangeKind::Moved)]);
         assert_eq!(both(), (None, None));
@@ -2158,6 +2191,7 @@ mod tests {
         let expected = share.watches.expect(
             &[Change {
                 path: &p("d\\x"),
+                ancestors: &[],
                 stream: None,
                 action: FILE_ACTION_ADDED,
                 filter: FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -2230,7 +2264,7 @@ mod tests {
         };
         let old = attach("e");
         let moved = attach("d");
-        share.watches.rename(&p("d"), &p("e"));
+        share.watches.rename(&p("d"), &p("e"), 0);
         let dirs = lock(&share.watches.dirs);
         let kept = dirs["e"].current().unwrap().host.as_ref();
         assert!(kept.is_some_and(|host| Arc::ptr_eq(host, &moved)));

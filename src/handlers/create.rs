@@ -1629,6 +1629,7 @@ async fn open_reported(
     };
     let added = [Change {
         path,
+        ancestors: &link.ancestors,
         stream: None,
         action: FILE_ACTION_ADDED,
         filter: names,
@@ -1696,6 +1697,7 @@ async fn open_reported(
         .iter()
         .map(|name| Change {
             path,
+            ancestors: &link.ancestors,
             stream: Some(name),
             action: FILE_ACTION_REMOVED_STREAM,
             filter: FILE_NOTIFY_CHANGE_STREAM_NAME,
@@ -1704,6 +1706,7 @@ async fn open_reported(
         .collect();
     let modified = |filter| Change {
         path,
+        ancestors: &link.ancestors,
         stream: None,
         action: FILE_ACTION_MODIFIED,
         filter,
@@ -1711,6 +1714,7 @@ async fn open_reported(
     };
     let of_stream = |action, filter| Change {
         path,
+        ancestors: &link.ancestors,
         stream,
         action,
         filter,
