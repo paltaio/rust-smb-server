@@ -17,6 +17,18 @@ use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
 use crate::stream::{StreamInfo, StreamName};
 
+/// Fails one directory sync after the rename has taken effect.
+#[cfg(any(
+    all(target_os = "linux", feature = "localfs"),
+    all(unix, feature = "s3")
+))]
+pub(crate) fn check_fsync(fail_next: &std::sync::atomic::AtomicBool) -> std::io::Result<()> {
+    if fail_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(())
+}
+
 /// Wraps `inner` and fails chosen opens, unlinks, renames, writes, flushes,
 /// truncates, closes, listings and stats, and cuts reads and writes short. The
 /// unlink, rename, flush, close and stat faults exist with the `encryption`

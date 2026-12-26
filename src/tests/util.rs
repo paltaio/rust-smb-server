@@ -182,7 +182,7 @@ fn walk(root: &std::path::Path, names: &[String]) {
 }
 
 /// Set in the child process [`alone_in_child`] starts.
-#[cfg(all(unix, feature = "s3"))]
+#[cfg(unix)]
 const CHILD: &str = "SMB_SERVER_TEST_CHILD";
 
 /// Whether to run the body of the test `name` of the module `module` (its
@@ -190,15 +190,16 @@ const CHILD: &str = "SMB_SERVER_TEST_CHILD";
 /// process of the test binary, asserts that it passed there and returns false;
 /// in that child, returns true. A child can lower its descriptor limit without
 /// starving the tests that run beside it.
-#[cfg(all(unix, feature = "s3"))]
+#[cfg(unix)]
 pub(crate) fn alone_in_child(module: &str, name: &str) -> bool {
-    if std::env::var_os(CHILD).is_some() {
+    let module = module.split_once("::").unwrap().1;
+    let test = format!("{module}::{name}");
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(&test)) {
         return true;
     }
-    let module = module.split_once("::").unwrap().1;
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([&format!("{module}::{name}"), "--exact", "--test-threads=1"])
-        .env(CHILD, "1")
+        .args([&test, "--exact", "--test-threads=1"])
+        .env(CHILD, test)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -212,7 +213,7 @@ pub(crate) fn alone_in_child(module: &str, name: &str) -> bool {
 
 /// How many descriptors below 4096 this process has open. It probes each
 /// number, so it needs no descriptor of its own.
-#[cfg(all(unix, feature = "s3"))]
+#[cfg(unix)]
 pub(crate) fn open_descriptors() -> usize {
     (0..4096)
         // SAFETY: F_GETFD reads the flags of a descriptor and fails for one that
@@ -224,7 +225,7 @@ pub(crate) fn open_descriptors() -> usize {
 /// Opens files until the process has no descriptor left, and returns them.
 /// Dropping them frees the descriptors again. The soft limit has to be low
 /// already.
-#[cfg(all(unix, feature = "s3"))]
+#[cfg(unix)]
 pub(crate) fn exhaust_descriptors() -> Vec<std::fs::File> {
     let mut taken = Vec::new();
     while let Ok(file) = std::fs::File::open("/dev/null") {
@@ -235,7 +236,7 @@ pub(crate) fn exhaust_descriptors() -> Vec<std::fs::File> {
 
 /// Lowers the soft descriptor limit of this process to `headroom` above the
 /// descriptors it has open.
-#[cfg(all(unix, feature = "s3"))]
+#[cfg(unix)]
 pub(crate) fn limit_descriptors(headroom: usize) {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -247,4 +248,32 @@ pub(crate) fn limit_descriptors(headroom: usize) {
         limit.rlim_cur = (open_descriptors() + headroom) as libc::rlim_t;
         assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
     }
+}
+
+/// Runs a test alone with every descriptor taken. Drop the files to release them.
+#[cfg(unix)]
+pub(crate) fn with_exhausted_descriptors(
+    module: &str,
+    name: &str,
+    test: impl FnOnce(Vec<std::fs::File>),
+) {
+    if alone_in_child(module, name) {
+        limit_descriptors(16);
+        test(exhaust_descriptors());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn descriptor_exhaustion_ends_when_the_files_close() {
+    with_exhausted_descriptors(
+        module_path!(),
+        "descriptor_exhaustion_ends_when_the_files_close",
+        |files| {
+            let open = || std::fs::File::open("/dev/null");
+            assert_eq!(open().unwrap_err().raw_os_error(), Some(libc::EMFILE));
+            drop(files);
+            open().unwrap();
+        },
+    );
 }

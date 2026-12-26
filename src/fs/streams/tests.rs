@@ -839,6 +839,27 @@ async fn a_stream_the_filesystem_has_no_room_for_reads_back_whole() {
     );
 }
 
+#[test]
+fn a_spill_rename_can_fail_at_the_directory_sync() {
+    if !alone_in_child("a_spill_rename_can_fail_at_the_directory_sync") {
+        return;
+    }
+    let td = tempfile::tempdir().unwrap();
+    let dir = Dir::from_std_file(File::open(td.path()).unwrap());
+    let streams = spill::Spilled {
+        dir,
+        names: Vec::new(),
+    };
+    let (from, to) = (name("a"), name("b"));
+    streams.dir.write(hex(b"a"), b"data").unwrap();
+    spill::FAIL_RENAME_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = streams.rename(&from, &to).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    assert_eq!(streams.dir.read(hex(b"b")).unwrap(), b"data");
+    streams.rename(&to, &from).unwrap();
+    assert_eq!(streams.dir.read(hex(b"a")).unwrap(), b"data");
+}
+
 #[tokio::test]
 async fn spilled_streams_rename_and_remove_like_kept_ones() {
     let Some((td, backend)) = backend() else {

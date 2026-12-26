@@ -722,6 +722,9 @@ fn time_from_nanos(nanos: i128) -> Option<SystemTime> {
 }
 
 #[cfg(test)]
+mod frozen;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

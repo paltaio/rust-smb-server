@@ -9,7 +9,7 @@ mod gateway;
 mod listings;
 mod lookups;
 mod moves;
-mod proxy;
+pub(crate) mod proxy;
 mod readonly;
 mod reads;
 mod recovery;

@@ -1,8 +1,8 @@
 //! An HTTP proxy between a client and the gateway. It passes requests along
 //! and fails the ones it is told to.
 //!
-//! The proxy serves one request per connection and answers with
-//! `Connection: close`, so every request of a client opens a connection.
+//! Clients can reuse an HTTP/1.1 connection. Each forwarded request opens
+//! its own upstream connection.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -10,12 +10,69 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
 const HEAD_END: &[u8] = b"\r\n\r\n";
+
+/// A resolver for a URI without an explicit port. Only the last address
+/// accepts connections. Each earlier listener has a full accept queue.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct Blackholes {
+    full: Arc<Vec<(TcpListener, TcpStream)>>,
+    live: SocketAddr,
+}
+
+#[cfg(target_os = "linux")]
+impl Blackholes {
+    pub(crate) async fn new(addresses: usize, live: SocketAddr) -> Self {
+        assert!(addresses >= 2 && live.ip().is_loopback());
+        let mut full = Vec::new();
+        for _ in 1..addresses {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            // Linux queues one connection with backlog zero and drops
+            // further SYNs while that connection waits for accept.
+            let listener = socket.listen(0).unwrap();
+            let filler = tokio::time::timeout(
+                Duration::from_secs(2),
+                TcpStream::connect(listener.local_addr().unwrap()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            full.push((listener, filler));
+        }
+        Self {
+            full: Arc::new(full),
+            live,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl tower_service::Service<hyper_util::client::legacy::connect::dns::Name> for Blackholes {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = io::Error;
+    type Future = std::future::Ready<io::Result<Self::Response>>;
+
+    fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: hyper_util::client::legacy::connect::dns::Name) -> Self::Future {
+        let addresses = self
+            .full
+            .iter()
+            .map(|(listener, _)| listener.local_addr().unwrap())
+            .chain([self.live])
+            .collect::<Vec<_>>();
+        std::future::ready(Ok(addresses.into_iter()))
+    }
+}
 
 /// What the proxy does with a request it was told to fail.
 #[derive(Debug, Clone)]
@@ -89,19 +146,34 @@ impl Reply {
         )
     }
 
-    fn to_bytes(&self) -> Vec<u8> {
+    fn to_bytes(&self, head: bool, close: bool) -> Vec<u8> {
         let mut out = format!("HTTP/1.1 {} Canned\r\n", self.status).into_bytes();
         for (name, value) in &self.headers {
             out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
-        out.extend_from_slice(
-            format!(
-                "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                self.declared_length.unwrap_or(self.body.len())
-            )
-            .as_bytes(),
-        );
-        out.extend_from_slice(&self.body);
+        if close {
+            out.extend_from_slice(b"Connection: close\r\n");
+        }
+        let chunked = self.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked")
+        });
+        if !chunked && self.status >= 200 && self.status != 204 {
+            let length = self.declared_length.unwrap_or(self.body.len());
+            out.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        if !head && !bodyless(self.status) {
+            if chunked {
+                if !self.body.is_empty() {
+                    out.extend_from_slice(format!("{:x}\r\n", self.body.len()).as_bytes());
+                    out.extend_from_slice(&self.body);
+                    out.extend_from_slice(b"\r\n");
+                }
+                out.extend_from_slice(b"0\r\n\r\n");
+            } else {
+                out.extend_from_slice(&self.body);
+            }
+        }
         out
     }
 }
@@ -112,6 +184,7 @@ pub(super) struct Seen {
     pub(super) method: String,
     /// The path and query as sent.
     pub(super) target: String,
+    keep_alive: bool,
     /// Header names in lowercase.
     headers: Vec<(String, String)>,
     pub(super) body: Vec<u8>,
@@ -124,11 +197,16 @@ impl Seen {
         let mut request_line = lines.next().unwrap_or_default().split(' ');
         let method = request_line.next().unwrap_or_default().to_owned();
         let target = request_line.next().unwrap_or_default().to_owned();
-        let headers = lines
+        let headers: Vec<_> = lines
             .filter_map(|line| line.split_once(':'))
             .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
             .collect();
+        let keep_alive = request_line.next() == Some("HTTP/1.1")
+            && !headers
+                .iter()
+                .any(|(name, value)| name == "connection" && token(value, "close"));
         Seen {
+            keep_alive,
             method,
             target,
             headers,
@@ -173,6 +251,7 @@ struct State {
     upstream: SocketAddr,
     seen: Mutex<Vec<Seen>>,
     rules: Mutex<Vec<Rule>>,
+    accepted: AtomicUsize,
     /// Connections whose request the client did not finish.
     aborted: AtomicUsize,
 }
@@ -207,6 +286,7 @@ impl Proxy {
             upstream,
             seen: Mutex::new(Vec::new()),
             rules: Mutex::new(Vec::new()),
+            accepted: AtomicUsize::new(0),
             aborted: AtomicUsize::new(0),
         });
         let accepting = tokio::spawn(accept(listener, state.clone()));
@@ -242,6 +322,10 @@ impl Proxy {
         self.state.seen.lock().unwrap().clone()
     }
 
+    pub(super) fn connections(&self) -> usize {
+        self.state.accepted.load(Ordering::SeqCst)
+    }
+
     /// The number of connections on which the client closed before it had sent
     /// a whole request. Such a request is neither recorded nor passed on.
     pub(super) fn aborted(&self) -> usize {
@@ -264,6 +348,7 @@ impl Drop for Proxy {
 async fn accept(listener: TcpListener, state: Arc<State>) {
     let mut connections = JoinSet::new();
     while let Ok((stream, _)) = listener.accept().await {
+        state.accepted.fetch_add(1, Ordering::SeqCst);
         let state = state.clone();
         connections.spawn(async move {
             let _ = serve(&state, stream).await;
@@ -272,66 +357,59 @@ async fn accept(listener: TcpListener, state: Arc<State>) {
     }
 }
 
-async fn serve(state: &State, mut client: TcpStream) -> io::Result<()> {
-    let Ok(Some((head, read))) = read_head(&mut client).await else {
-        state.aborted.fetch_add(1, Ordering::SeqCst);
-        return Ok(());
-    };
-    let mut seen = Seen::parse(&head);
-    let fault = state.take_fault(&seen);
-    let body = if matches!(fault, Some(Fault::AnswerEarly(_))) {
-        Vec::new()
-    } else {
-        let Ok(Some(body)) = read_body(&mut client, &head, read).await else {
-            state.aborted.fetch_add(1, Ordering::SeqCst);
-            return Ok(());
+async fn serve(state: &State, client: TcpStream) -> io::Result<()> {
+    let mut client = BufReader::new(client);
+    loop {
+        let head = match read_head(&mut client).await {
+            Ok(Some(head)) => head,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                state.aborted.fetch_add(1, Ordering::SeqCst);
+                return Err(e);
+            }
         };
-        body
-    };
-    seen.body.clone_from(&body);
-    state.seen.lock().unwrap().push(seen);
-    match fault {
-        Some(Fault::Reply(reply)) => client.write_all(&reply.to_bytes()).await?,
-        Some(Fault::AnswerEarly(reply)) => {
-            client.write_all(&reply.to_bytes()).await?;
-            return read_slowly(&mut client).await;
+        let mut seen = Seen::parse(&head);
+        let is_head = seen.method == "HEAD";
+        let fault = state.take_fault(&seen);
+        let close = !seen.keep_alive || matches!(fault, Some(Fault::CutBody | Fault::CutReply(_)));
+
+        let mut body = Vec::new();
+        if !matches!(fault, Some(Fault::AnswerEarly(_))) {
+            let framing = framing(&head)?.unwrap_or(Framing::Length(0));
+            if let Err(e) = read_body(&mut client, framing, &mut body, Some(&mut seen.body)).await {
+                state.aborted.fetch_add(1, Ordering::SeqCst);
+                return Err(e);
+            }
         }
-        Some(Fault::CutReply(reply)) => {
-            let answer = reply.to_bytes();
-            client.write_all(&answer[..halfway(&answer)]).await?;
-        }
-        Some(Fault::Stall) => wait_for_close(&mut client).await?,
-        Some(Fault::DropAnswer) => {
-            pass(state.upstream, &head, &body).await?;
-            return Ok(());
-        }
-        Some(Fault::CutBody) => {
-            let answer = pass(state.upstream, &head, &body).await?;
-            client.write_all(&answer[..halfway(&answer)]).await?;
-        }
-        Some(Fault::StallBody) => {
-            let answer = pass(state.upstream, &head, &body).await?;
-            client.write_all(&answer[..halfway(&answer)]).await?;
-            client.flush().await?;
-            wait_for_close(&mut client).await?;
-        }
-        Some(Fault::Hold(gate)) => {
+        state.seen.lock().unwrap().push(seen);
+        if let Some(Fault::Hold(gate) | Fault::HoldReply(gate, _)) = &fault {
             gate.notified().await;
-            client
-                .write_all(&pass(state.upstream, &head, &body).await?)
-                .await?
         }
-        Some(Fault::HoldReply(gate, reply)) => {
-            gate.notified().await;
-            client.write_all(&reply.to_bytes()).await?;
+        let answer = match &fault {
+            Some(Fault::Reply(reply) | Fault::HoldReply(_, reply) | Fault::CutReply(reply)) => {
+                reply.to_bytes(is_head, close)
+            }
+            Some(Fault::AnswerEarly(reply)) => {
+                client.write_all(&reply.to_bytes(is_head, true)).await?;
+                return read_slowly(client.get_mut()).await;
+            }
+            Some(Fault::Stall) => return wait_for_close(client.get_mut()).await,
+            _ => pass(state.upstream, &head, &body, is_head, close).await?,
+        };
+        match fault {
+            Some(Fault::DropAnswer) => return Ok(()),
+            Some(Fault::CutBody | Fault::CutReply(_) | Fault::StallBody) => {
+                client.write_all(&answer[..halfway(&answer)]).await?;
+                if matches!(fault, Some(Fault::StallBody)) {
+                    return wait_for_close(client.get_mut()).await;
+                }
+            }
+            _ => client.write_all(&answer).await?,
         }
-        None => {
-            client
-                .write_all(&pass(state.upstream, &head, &body).await?)
-                .await?
+        if close {
+            return client.shutdown().await;
         }
     }
-    client.shutdown().await
 }
 
 /// The length of the head of `answer` and the first half of its body.
@@ -354,76 +432,164 @@ async fn read_slowly(client: &mut TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads the head of a request. Returns it with the bytes after it that came
-/// in with it, or `None` when the client closes before the head is complete.
-async fn read_head(client: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
-    let mut buffer = Vec::new();
-    let mut chunk = vec![0; 64 * 1024];
-    let head_end = loop {
-        if let Some(i) = find(&buffer, HEAD_END) {
-            break i + HEAD_END.len();
+/// An empty read between messages is a normal disconnect.
+async fn read_head(stream: &mut BufReader<TcpStream>) -> io::Result<Option<Vec<u8>>> {
+    let mut head = Vec::new();
+    while !head.ends_with(HEAD_END) {
+        if stream.read_until(b'\n', &mut head).await? == 0 {
+            if head.is_empty() {
+                return Ok(None);
+            }
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        match client.read(&mut chunk).await? {
-            0 => return Ok(None),
-            n => buffer.extend_from_slice(&chunk[..n]),
-        }
-    };
-    let read = buffer.split_off(head_end);
-    Ok(Some((buffer, read)))
+    }
+    Ok(Some(head))
 }
 
-/// Reads the body of the request with this `head`, as long as `Content-Length`
-/// says. `body` holds what came in after the head. `None` when the client
-/// closes before the body is complete.
-async fn read_body(
-    client: &mut TcpStream,
-    head: &[u8],
-    mut body: Vec<u8>,
-) -> io::Result<Option<Vec<u8>>> {
-    let length = String::from_utf8_lossy(head)
+fn bodyless(status: u16) -> bool {
+    matches!(status, 100..=199 | 204 | 304)
+}
+
+fn token(value: &str, wanted: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(wanted))
+}
+
+enum Framing {
+    Length(u64),
+    Chunked,
+}
+
+fn framing(head: &[u8]) -> io::Result<Option<Framing>> {
+    let text = String::from_utf8_lossy(head);
+    let mut framing = None;
+    for (name, value) in text
         .split("\r\n")
+        .skip(1)
         .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-        .map_or(Ok(0), |(_, value)| value.trim().parse())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad Content-Length"))?;
-    let mut chunk = vec![0; 64 * 1024];
-    while body.len() < length {
-        match client.read(&mut chunk).await? {
-            0 => return Ok(None),
-            n => body.extend_from_slice(&chunk[..n]),
+    {
+        if name.eq_ignore_ascii_case("transfer-encoding") && token(value, "chunked") {
+            return Ok(Some(Framing::Chunked));
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let len = value
+                .trim()
+                .parse()
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+            framing = Some(Framing::Length(len));
         }
     }
-    body.truncate(length);
-    Ok(Some(body))
+    Ok(framing)
 }
 
-/// Sends a request to the upstream and returns its whole answer. The request
-/// carries `Connection: close`, so the answer ends when the upstream closes.
-async fn pass(upstream: SocketAddr, head: &[u8], body: &[u8]) -> io::Result<Vec<u8>> {
-    let mut stream = TcpStream::connect(upstream).await?;
-    stream.write_all(&close_after(head)).await?;
-    stream.write_all(body).await?;
-    let mut answer = Vec::new();
-    tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut answer))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the upstream did not close"))??;
-    Ok(close_after(&answer))
-}
-
-/// A message with `Connection: close` as its only `Connection` header.
-fn close_after(message: &[u8]) -> Vec<u8> {
-    let head_end = find(message, HEAD_END).unwrap_or(message.len());
-    let head = String::from_utf8_lossy(&message[..head_end]);
-    let mut out: Vec<u8> = Vec::with_capacity(message.len() + 20);
-    for line in head
-        .split("\r\n")
-        .filter(|line| !line.to_ascii_lowercase().starts_with("connection:"))
-    {
-        out.extend_from_slice(line.as_bytes());
-        out.extend_from_slice(b"\r\n");
+/// Keeps the wire bytes for forwarding and records just the payload for Seen.
+async fn read_body(
+    stream: &mut BufReader<TcpStream>,
+    framing: Framing,
+    wire: &mut Vec<u8>,
+    mut payload: Option<&mut Vec<u8>>,
+) -> io::Result<()> {
+    loop {
+        let length = match framing {
+            Framing::Length(n) => n,
+            Framing::Chunked => {
+                let start = wire.len();
+                read_line(stream, wire).await?;
+                let size = wire[start..].split(|&b| b == b';').next().unwrap();
+                let n = u64::from_str_radix(String::from_utf8_lossy(size).trim(), 16)
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                if n == 0 {
+                    while read_line(stream, wire).await? != 2 {}
+                    return Ok(());
+                }
+                n
+            }
+        };
+        let start = wire.len();
+        if stream.take(length).read_to_end(wire).await? as u64 != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Some(payload) = &mut payload {
+            payload.extend_from_slice(&wire[start..]);
+        }
+        if matches!(framing, Framing::Length(_)) {
+            return Ok(());
+        }
+        if read_line(stream, wire).await? != 2 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out.extend_from_slice(message.get(head_end + HEAD_END.len()..).unwrap_or_default());
+}
+
+async fn read_line(stream: &mut BufReader<TcpStream>, wire: &mut Vec<u8>) -> io::Result<usize> {
+    let n = stream.read_until(b'\n', wire).await?;
+    if n < 2 || !wire.ends_with(b"\r\n") {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(n)
+}
+
+async fn pass(
+    upstream: SocketAddr,
+    head: &[u8],
+    body: &[u8],
+    is_head: bool,
+    close: bool,
+) -> io::Result<Vec<u8>> {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut stream = BufReader::new(TcpStream::connect(upstream).await?);
+        stream.write_all(&connection(head, true)).await?;
+        stream.write_all(body).await?;
+        loop {
+            let head = read_head(&mut stream)
+                .await?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            let status = String::from_utf8_lossy(&head)
+                .split_ascii_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            if status < 200 {
+                continue;
+            }
+            let mut answer = connection(&head, close);
+            if !is_head && !bodyless(status) {
+                if let Some(framing) = framing(&head)? {
+                    read_body(&mut stream, framing, &mut answer, None).await?;
+                } else {
+                    let mut body = Vec::new();
+                    stream.read_to_end(&mut body).await?;
+                    answer.truncate(answer.len() - 2);
+                    answer.extend_from_slice(
+                        format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes(),
+                    );
+                    answer.extend_from_slice(&body);
+                }
+            }
+            return Ok(answer);
+        }
+    })
+    .await?
+}
+
+fn connection(head: &[u8], close: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(head.len() + 20);
+    for line in head.split_inclusive(|&b| b == b'\n') {
+        if line != b"\r\n"
+            && !line
+                .split(|&b| b == b':')
+                .next()
+                .unwrap()
+                .eq_ignore_ascii_case(b"connection")
+        {
+            out.extend_from_slice(line);
+        }
+    }
+    if close {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
     out
 }
 
@@ -435,6 +601,128 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_connection_carries_pipelined_requests_and_framed_replies() {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy = Proxy::start(upstream.local_addr().unwrap()).await;
+        proxy.inject(
+            |seen| seen.method == "HEAD",
+            Fault::Reply(Reply::new(200, "abc")),
+            1,
+        );
+        proxy.inject(
+            |seen| seen.target == "/end",
+            Fault::Reply(Reply::new(204, "")),
+            1,
+        );
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        let gateway = async {
+            let (mut stream, _) = upstream.accept().await.unwrap();
+            let request =
+                b"PUT /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                            2;ext=x\r\nab\r\n1\r\nc\r\n0\r\nTrailer: value\r\n\r\n";
+            let mut received = vec![0; request.len()];
+            stream.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\
+                               Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                               2\r\nok\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // Keep the socket open until the proxy finishes reading the chunks.
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        };
+        let exchange = async {
+            client.write_all(b"HEAD /a HTTP/1.1\r\n\r\n\
+                               PUT /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                               2;ext=x\r\nab\r\n1\r\nc\r\n0\r\nTrailer: value\r\n\r\n\
+                               PUT /end HTTP/1.1\r\nContent-Length: 2\r\nConnection: keep-alive, Close\r\n\r\nxy")
+                .await.unwrap();
+            let mut replies = Vec::new();
+            client.read_to_end(&mut replies).await.unwrap();
+            assert_eq!(
+                replies,
+                b"HTTP/1.1 200 Canned\r\nContent-Length: 3\r\n\r\n\
+                                  HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                                  2\r\nok\r\n0\r\n\r\n\
+                                  HTTP/1.1 204 Canned\r\nConnection: close\r\n\r\n"
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(gateway, exchange)
+        })
+        .await
+        .unwrap();
+        assert_eq!(proxy.connections(), 1);
+        assert_eq!(proxy.aborted(), 0);
+        let seen = proxy.seen();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].body, b"abc");
+        assert_eq!(seen[2].body, b"xy");
+    }
+
+    #[tokio::test]
+    async fn the_s3_client_reuses_a_connection_after_chunked_and_bodyless_replies() {
+        use crate::s3::payload::Payload;
+        use crate::s3::transport::{Activity, RequestBody, client};
+        use http_body_util::BodyExt as _;
+
+        let proxy = Proxy::start((Ipv4Addr::LOCALHOST, 0).into()).await;
+        let client = client().unwrap();
+        let url = format!("http://{}/", proxy.addr);
+        let empty = Payload::from(bytes::Bytes::new());
+        for reply in [
+            Reply::new(200, "chunk").header("Transfer-Encoding", "chunked"),
+            Reply::new(304, "").declaring(5),
+            Reply::new(200, "end"),
+        ] {
+            proxy.inject(|_| true, Fault::Reply(reply.clone()), 1);
+            let request = http::Request::get(&url)
+                .body(RequestBody::new(&empty, Activity::new()))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let response = client.request(request).await.unwrap();
+                assert_eq!(response.status(), reply.status);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body, reply.body);
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(proxy.connections(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cut_reply_ends_a_reused_connection() {
+        let proxy = Proxy::start((Ipv4Addr::LOCALHOST, 0).into()).await;
+        proxy.inject(|_| true, Fault::Reply(Reply::new(200, "first")), 1);
+        proxy.inject(|_| true, Fault::CutReply(Reply::new(200, "last")), 1);
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        let request = b"GET / HTTP/1.1\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        let first = b"HTTP/1.1 200 Canned\r\nContent-Length: 5\r\n\r\nfirst";
+        let mut response = vec![0; first.len()];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, first);
+        client.write_all(request).await.unwrap();
+        response.clear();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response,
+            b"HTTP/1.1 200 Canned\r\nConnection: close\r\nContent-Length: 4\r\n\r\nla"
+        );
+        assert_eq!(proxy.connections(), 1);
+    }
 
     #[test]
     fn parses_a_request_head() {

@@ -173,6 +173,25 @@ pub fn read_body(file_id: FileId, length: u32) -> Vec<u8> {
     body
 }
 
+/// Writes framed bytes in a repeating pattern of chunk sizes. A chunk can
+/// contain the end of one frame and the start of the next.
+pub async fn write_chunks(s: &mut TcpStream, mut bytes: &[u8], sizes: &[usize]) {
+    assert!(!sizes.is_empty() && !sizes.contains(&0));
+    tokio::time::timeout(WAIT, async {
+        for &size in sizes.iter().cycle() {
+            let (chunk, rest) = bytes.split_at(size.min(bytes.len()));
+            s.write_all(chunk).await.expect("write chunk");
+            if rest.is_empty() {
+                break;
+            }
+            bytes = rest;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("write in time");
+}
+
 /// Reads one response and splits off its header.
 pub async fn read_response(s: &mut TcpStream) -> (Smb2Header, Vec<u8>) {
     let frame = tokio::time::timeout(WAIT, try_read_frame(s))

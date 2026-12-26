@@ -648,6 +648,11 @@ fn publish_store_id(dir: &Dir, id: &[u8; 16]) -> io::Result<()> {
     }
 }
 
+/// Set only in an isolated child process.
+#[cfg(test)]
+pub(in crate::fs) static FAIL_RENAME_SYNC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Makes [`publish_store_id`] act as on a filesystem without
 /// RENAME_NOREPLACE.
 #[cfg(test)]
@@ -1153,6 +1158,8 @@ impl Spilled {
     /// Renames the stream `from` to `to`, replacing a stream `to`.
     pub(in crate::fs) fn rename(&self, from: &StreamName, to: &StreamName) -> io::Result<()> {
         rustix::fs::renameat(&self.dir, file_name(from)?, &self.dir, file_name(to)?)?;
+        #[cfg(test)]
+        crate::tests::faulty::check_fsync(&FAIL_RENAME_SYNC)?;
         Ok(rustix::fs::fsync(&self.dir)?)
     }
 

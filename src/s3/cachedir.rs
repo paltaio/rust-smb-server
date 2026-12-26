@@ -51,6 +51,9 @@ pub(crate) struct CacheDir {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Hooks {
+    pub(crate) volume: Mutex<Option<VolumeInfo>>,
+    #[cfg(unix)]
+    pub(crate) fail_rename_sync: AtomicBool,
     pub(crate) record_writes: AtomicUsize,
     /// The record writes that succeed before `record_writes` starts to fail.
     pub(crate) record_write_skips: AtomicUsize,
@@ -256,6 +259,8 @@ impl CacheDir {
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, &target)?;
+        #[cfg(all(test, unix))]
+        crate::tests::faulty::check_fsync(&self.hooks.fail_rename_sync)?;
         match target.parent() {
             Some(dir) => sync_dir(dir),
             None => Ok(()),
@@ -377,6 +382,10 @@ impl CacheDir {
     /// The size and free space of the volume of the directory.
     #[cfg(unix)]
     pub(crate) fn volume_info(&self) -> io::Result<VolumeInfo> {
+        #[cfg(test)]
+        if let Some(info) = self.hooks.volume.lock().unwrap().clone() {
+            return Ok(info);
+        }
         let st = rustix::fs::fstatvfs(&self.lock)?;
         Ok(crate::host::volume_info(&st, st.f_fsid))
     }
@@ -384,6 +393,10 @@ impl CacheDir {
     /// The size and free space of the volume of the directory.
     #[cfg(windows)]
     pub(crate) fn volume_info(&self) -> io::Result<VolumeInfo> {
+        #[cfg(test)]
+        if let Some(info) = self.hooks.volume.lock().unwrap().clone() {
+            return Ok(info);
+        }
         crate::host::volume_info_of(&self.lock)
     }
 
@@ -927,6 +940,43 @@ mod tests {
         }
         assert_eq!(mode(dir.data_path(&record.id)), 0o600);
         assert_eq!(mode(dir.record_path(&record.id)), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_sync_failure_leaves_the_whole_new_record() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let mut record = entry("f", None);
+        store(&dir, &record, None);
+        record.generation += 1;
+        dir.hooks.fail_rename_sync.store(true, Ordering::SeqCst);
+        let text = record.encode();
+        let error = dir.write_record(&record.id, &text).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert_eq!(
+            fs::read_to_string(dir.record_path(&record.id)).unwrap(),
+            text
+        );
+        assert!(names(&temp.path().join("tmp")).is_empty());
+        dir.write_record(&record.id, &text).unwrap();
+    }
+
+    #[test]
+    fn a_volume_override_applies_only_to_its_cache_directory() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let other = CacheDir::open(&temp.path().join("other"), &who()).unwrap();
+        let info = VolumeInfo {
+            caller_available_allocation_units: 0,
+            actual_available_allocation_units: 3,
+            ..VolumeInfo::default()
+        };
+        *dir.hooks.volume.lock().unwrap() = Some(info.clone());
+        assert_eq!(dir.volume_info().unwrap(), info);
+        assert_ne!(other.volume_info().unwrap(), info);
+        *dir.hooks.volume.lock().unwrap() = None;
+        assert_ne!(dir.volume_info().unwrap(), info);
     }
 
     #[test]

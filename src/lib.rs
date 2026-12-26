@@ -468,7 +468,7 @@ mod tests {
     mod pipes;
     pub(crate) mod recorder;
     #[cfg(feature = "s3")]
-    mod s3;
+    pub(crate) mod s3;
     mod stream_leases;
     mod streams;
     pub(crate) mod util;

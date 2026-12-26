@@ -315,6 +315,32 @@ mod tests {
         Request::get(url).body(body).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connector_reaches_the_last_address_after_stalled_connects() {
+        use crate::tests::s3::proxy::Blackholes;
+
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = live.local_addr().unwrap();
+        let budget = Duration::from_millis(400);
+        for count in [2, 8] {
+            let resolver = Blackholes::new(count, addr).await;
+            let mut http = HttpConnector::new_with_resolver(resolver);
+            http.set_connect_timeout(Some(budget));
+            let mut connector = ConnectTimeout {
+                inner: http,
+                limit: Duration::from_secs(3),
+            };
+            let start = Instant::now();
+            let socket = connector
+                .call("http://bucket.test/".parse().unwrap())
+                .await
+                .unwrap();
+            assert!(start.elapsed() >= budget - budget / count as u32);
+            assert_eq!(socket.inner().peer_addr().unwrap(), addr);
+        }
+    }
+
     #[tokio::test]
     async fn a_connection_that_never_completes_times_out() {
         // Nothing accepts on the listener, so the handshake gets no reply.
