@@ -569,6 +569,10 @@ fn dispatch(inotify: BorrowedFd<'_>, events: &[RawEvent], watches: &mut Watches)
         if batch.iter().any(|c| c.kind == DirChangeKind::Moved) {
             watches.unwatch_parent(inotify, wd);
             let _ = watches.watch_parent(inotify, wd);
+            // The new parent may have reported the deletion before we watched it.
+            if watches.dirs.get(&wd).is_some_and(|w| is_deleted(&w.dir)) {
+                deleted.push(wd);
+            }
         }
         // The deletion ends the stream, after what came before it.
         if let Some(at) = batch.iter().position(|c| c.kind == DirChangeKind::Deleted) {

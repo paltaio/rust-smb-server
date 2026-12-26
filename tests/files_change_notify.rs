@@ -1153,6 +1153,27 @@ async fn a_watched_directory_moved_on_disk_asks_for_a_listing() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn moved_and_deleted_dir_ends_watch_cleanly() {
+    let (srv, td) = server().await;
+    let sub = td.path().join("d/sub");
+    let moved = td.path().join("moved");
+    std::fs::create_dir(&sub).unwrap();
+    let mut watcher = srv.client().await;
+    let dir = watcher.open_dir("d\\sub").await;
+    let mid = arm(&mut watcher, dir, 4096, NAMES, false).await;
+
+    // Keep the inotify reader off this thread until both operations finish.
+    std::fs::rename(&sub, &moved).unwrap();
+    std::fs::remove_dir(&moved).unwrap();
+
+    let pending = wait_notify(&mut watcher, mid, 4096).await;
+    let (next, _) = ask(&mut watcher, dir, 4096, NAMES, false).await;
+    assert_eq!(pending, (STATUS_DELETE_PENDING, vec![]));
+    assert_eq!(next, STATUS_DELETE_PENDING);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn a_directory_deleted_on_disk_ends_its_watches() {
     let (srv, td) = server().await;
     let sub = td.path().join("d").join("sub");
