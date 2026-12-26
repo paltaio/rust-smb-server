@@ -13,7 +13,11 @@ A lease breaks when another open that does not hold the lease opens, writes, loc
 | Operation | While the break is pending |
 |---|---|
 | Open, rename | Waits until the client writes back or closes, up to 35 s |
-| Lock | Refused until the client writes back |
+| Single blocking lock | Waits for the write-lease break to end by acknowledgment, close, or timeout |
+| Lock with `FAIL_IMMEDIATELY` | Returns `STATUS_LOCK_NOT_GRANTED` during a write-lease break |
+| Multiple lock elements, each with `FAIL_IMMEDIATELY` | Returns `STATUS_LOCK_NOT_GRANTED` during a write-lease break |
+
+A blocking lock can wait only on its own or at the end of a compound request. If another command follows, a lock that would wait returns `STATUS_INTERNAL_ERROR`.
 
 ## Named streams
 

@@ -190,8 +190,9 @@ SmbServer::builder()
 //!   byte-range lock, rename or delete made through an open that does not
 //!   hold the lease breaks it when it needs what the lease caches, whether
 //!   that open belongs to another client or to the same client under
-//!   another lease key or none; attribute-only opens and opens holding the
-//!   same lease break nothing. Each named stream of a file or directory has
+//!   another lease key or none. Opening a file for attribute access alone
+//!   leaves leases intact. A later lock through that open can break them.
+//!   Each named stream of a file or directory has
 //!   leases of its own, which only opens of that stream grant and break,
 //!   except that an overwrite of the file breaks their handle caching; a
 //!   lease key held on one stream fails with STATUS_INVALID_PARAMETER on
@@ -199,9 +200,14 @@ SmbServer::builder()
 //!   write back or close first waits until the client acknowledges the
 //!   break or closes, or until the break times out 35 seconds after the
 //!   server sent it; meanwhile its backend handle stays open, except for
-//!   one that truncates, which calls `open` after the wait. A byte-range
-//!   lock asked for while another lease still caches writes is refused
-//!   with STATUS_LOCK_NOT_GRANTED until that client has written back.
+//!   one that truncates, which calls `open` after the wait. A single
+//!   blocking byte-range lock waits for a conflicting lock to be released
+//!   or a write-lease break to complete. The client can cancel the wait.
+//!   A lock can wait only as a standalone request or last in a compound.
+//!   If another command follows, a lock that would wait returns
+//!   STATUS_INTERNAL_ERROR. On either conflict, FAIL_IMMEDIATELY returns
+//!   STATUS_LOCK_NOT_GRANTED. Each element of a multi-lock request must
+//!   set FAIL_IMMEDIATELY.
 //!   Changes made outside the server, including through another share over
 //!   the same directory, break nothing: clients keep serving stale cached
 //!   data. Turn leases off on such shares.

@@ -411,7 +411,7 @@ struct FileState {
     /// Leases held by the opens, one per LeaseId.
     leases: Vec<FileLease>,
     /// Counts changes that can unblock an operation waiting on the file: a
-    /// lease break that completed, a lease that ended, an open that left.
+    /// lease break that completed, a lock released or an open that left.
     changed: tokio::sync::watch::Sender<u64>,
     /// Counts sets of the file's extended attributes while it is open.
     ea_changes: u64,
@@ -1426,6 +1426,11 @@ impl FileTable {
     }
 }
 
+pub(crate) enum LockWait {
+    Range(tokio::sync::watch::Receiver<u64>),
+    Lease(BreakWait),
+}
+
 /// One open's entry in its share's [`FileTable`]. Dropping it removes the
 /// entry and its locks; [`FileRef::release`] does the same and hands back a
 /// delete still to be done.
@@ -2180,44 +2185,61 @@ impl FileRef {
         exclusive: bool,
         limit: usize,
     ) -> Result<(), u32> {
+        if self
+            .lock_range_or_wait(offset, length, exclusive, limit, || Ok(()))?
+            .is_some()
+        {
+            return Err(ntstatus::STATUS_LOCK_NOT_GRANTED);
+        }
+        Ok(())
+    }
+
+    /// Takes the lock or subscribes to the next change before releasing
+    /// the file mutex. A release before the first poll still wakes the caller.
+    pub(crate) fn lock_range_or_wait(
+        &self,
+        offset: u64,
+        length: u64,
+        exclusive: bool,
+        limit: usize,
+        claim: impl FnOnce() -> Result<(), u32>,
+    ) -> Result<Option<LockWait>, u32> {
         if length != 0 && offset.checked_add(length - 1).is_none() {
             return Err(ntstatus::STATUS_INVALID_LOCK_RANGE);
         }
         let mut state = self.node.state();
+        let entry = state
+            .entry(self.id)
+            .filter(|e| !e.durable.as_ref().is_some_and(|d| d.detached))
+            .ok_or(ntstatus::STATUS_FILE_CLOSED)?;
         if state.locks.iter().filter(|l| l.owner == self.id).count() >= limit {
             return Err(ntstatus::STATUS_INSUFFICIENT_RESOURCES);
         }
-        let stream = state.entry(self.id).and_then(|e| e.stream.clone());
-        if state.range_conflicts(self.id, stream.as_ref(), offset, length, exclusive, true) {
-            return Err(ntstatus::STATUS_LOCK_NOT_GRANTED);
-        }
-        // MS-FSA 2.1.5.8: a lock breaks the leases on the stream, all but
-        // the one this open holds, wherever the range lies. Under the same
-        // lock no lease can be granted between the two. While another lease
-        // still caches writes, which only an attribute-only open allows,
-        // the lock is refused: a lock taken now would keep that client from
-        // writing back. Lock requests do not wait, so the client retries.
-        let exempt = state.entry(self.id).and_then(|e| e.lease);
-        let on = On::Stream(stream.as_ref());
-        let caching_writes = state.leases.iter().any(|l| {
-            Some(l.id) != exempt && on.reaches(l.stream.as_ref()) && l.state.contains(LeaseState::W)
-        });
-        let notices = state.break_for(Trigger::Write, exempt, on).0;
-        if !caching_writes {
-            state.locks.push(RangeLock {
-                owner: self.id,
-                stream,
-                offset,
-                length,
-                exclusive,
-            });
-        }
+        let stream = entry.stream.clone();
+        // A detached lease holder can own the conflicting range. Breaking
+        // its lease closes that open and releases its locks.
+        let exempt = entry.lease;
+        let (notices, caching_writes) =
+            state.break_for(Trigger::Write, exempt, On::Stream(stream.as_ref()));
+        let result = if caching_writes {
+            Ok(Some(LockWait::Lease(state.wait())))
+        } else if state.range_conflicts(self.id, stream.as_ref(), offset, length, exclusive, true) {
+            Ok(Some(LockWait::Range(state.changed.subscribe())))
+        } else {
+            claim().map(|()| {
+                state.locks.push(RangeLock {
+                    owner: self.id,
+                    stream,
+                    offset,
+                    length,
+                    exclusive,
+                });
+                None
+            })
+        };
         drop(state);
         drop(notices);
-        if caching_writes {
-            return Err(ntstatus::STATUS_LOCK_NOT_GRANTED);
-        }
-        Ok(())
+        result
     }
 
     /// Releases a lock this open holds on exactly this range, an exclusive
@@ -2238,6 +2260,7 @@ impl FileRef {
             .or_else(|| state.locks.iter().position(|l| matches(l, false)))
             .ok_or(ntstatus::STATUS_RANGE_NOT_LOCKED)?;
         state.locks.remove(at);
+        state.bump();
         Ok(())
     }
 
@@ -2252,6 +2275,7 @@ impl FileRef {
                 && l.exclusive == exclusive
         }) {
             state.locks.remove(at);
+            state.bump();
         }
     }
 
@@ -2975,6 +2999,21 @@ mod tests {
         assert!(s.files.files().is_empty());
         let missing = s.backend.open(&p("f"), OpenOptions::default()).await;
         assert!(matches!(missing, Err(SmbError::NotFound)));
+    }
+
+    #[test]
+    fn undo_lock_wakes_a_waiter_before_its_first_poll() {
+        let s = share();
+        let a = open(&s, "f", FILE_WRITE_DATA, ALL).unwrap();
+        let b = open(&s, "f", FILE_WRITE_DATA, ALL).unwrap();
+        a.lock_range(0, 10, true, CAP).unwrap();
+        let Ok(Some(LockWait::Range(wait))) = b.lock_range_or_wait(0, 10, true, CAP, || Ok(()))
+        else {
+            panic!("expected a range conflict");
+        };
+        a.undo_lock(0, 10, true);
+        assert!(wait.has_changed().unwrap());
+        b.lock_range(0, 10, true, CAP).unwrap();
     }
 
     #[test]

@@ -110,6 +110,27 @@ pub const LOCK_EXCLUSIVE: u32 = LockElement::FLAG_EXCLUSIVE_LOCK;
 pub const LOCK_UNLOCK: u32 = LockElement::FLAG_UNLOCK;
 pub const LOCK_FAIL_IMMEDIATELY: u32 = LockElement::FLAG_FAIL_IMMEDIATELY;
 
+pub fn lock_body(file_id: FileId, locks: &[(u64, u64, u32)]) -> Vec<u8> {
+    let req = LockRequest {
+        structure_size: 48,
+        lock_count: locks.len() as u16,
+        lock_sequence: 0,
+        file_id,
+        locks: locks
+            .iter()
+            .map(|&(offset, length, flags)| LockElement {
+                offset,
+                length,
+                flags,
+                reserved: 0,
+            })
+            .collect(),
+    };
+    let mut body = Vec::new();
+    req.write_to(&mut body).expect("write");
+    body
+}
+
 /// A server on a loopback port with its configuration handle.
 pub struct Server {
     pub addr: SocketAddr,
@@ -570,23 +591,7 @@ impl Client {
     }
 
     pub async fn lock(&mut self, file_id: FileId, locks: &[(u64, u64, u32)]) -> u32 {
-        let req = LockRequest {
-            structure_size: 48,
-            lock_count: locks.len() as u16,
-            lock_sequence: 0,
-            file_id,
-            locks: locks
-                .iter()
-                .map(|&(offset, length, flags)| LockElement {
-                    offset,
-                    length,
-                    flags,
-                    reserved: 0,
-                })
-                .collect(),
-        };
-        let mut body = Vec::new();
-        req.write_to(&mut body).expect("write");
+        let body = lock_body(file_id, locks);
         self.send(Command::Lock, &body).await.0
     }
 

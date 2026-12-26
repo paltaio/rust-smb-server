@@ -459,11 +459,11 @@ async fn run_chain(
                     Some(Dispatched::Done(reply)) => reply,
                     Some(Dispatched::Pending(pending, ctx)) => {
                         let async_id = pending.op.async_id;
-                        // A CHANGE_NOTIFY can wait indefinitely, and the
-                        // requests after it would wait with it: it fails
-                        // unless it is last (MS-SMB2 3.3.5.2.7). A watch it
-                        // armed stays armed.
-                        if req_hdr.command == Command::ChangeNotify && remaining > 0 {
+                        // An indefinite wait would also hold up every
+                        // later request in the chain, including an unlock.
+                        if matches!(req_hdr.command, Command::ChangeNotify | Command::Lock)
+                            && remaining > 0
+                        {
                             conn.pending.finish(async_id);
                             drop(pending);
                             let error = HandlerResponse::err(ntstatus::STATUS_INTERNAL_ERROR);

@@ -84,6 +84,8 @@ pub(crate) struct PendingOps {
     /// Set once the connection is closing: no request goes asynchronous.
     closed: AtomicBool,
     tasks: Mutex<JoinSet<()>>,
+    #[cfg(test)]
+    pub(crate) before_lock_retry: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Default for PendingOps {
@@ -94,6 +96,8 @@ impl Default for PendingOps {
             next_async_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             tasks: Mutex::default(),
+            #[cfg(test)]
+            before_lock_retry: Mutex::default(),
         }
     }
 }
@@ -137,11 +141,24 @@ impl PendingOps {
         Some((op, rx))
     }
 
-    /// Forgets the request `async_id` once it has its final response.
+    fn remove(&self, async_id: u64) -> Option<Arc<AsyncOp>> {
+        let op = lock(&self.ops).remove(&async_id)?;
+        self.bytes.fetch_sub(op.retained, Ordering::AcqRel);
+        Some(op)
+    }
+
+    /// Claims a lock grant under the file mutex. Every stop is sent under
+    /// the ops mutex, so removal rules out a later CANCEL. No holder of
+    /// the ops mutex takes a file mutex.
+    pub(crate) fn claim_lock(&self, async_id: u64) -> Result<(), Stop> {
+        let op = self.remove(async_id).ok_or(Stop::Cancelled)?;
+        let reason = *op.stop.borrow();
+        reason.map_or(Ok(()), Err)
+    }
+
+    /// Releases a request unless the lock grant already claimed it.
     pub(crate) fn finish(&self, async_id: u64) {
-        if let Some(op) = lock(&self.ops).remove(&async_id) {
-            self.bytes.fetch_sub(op.retained, Ordering::AcqRel);
-        }
+        self.remove(async_id);
     }
 
     /// MS-SMB2 3.3.5.16: cancels the request a CANCEL names, by AsyncId when
@@ -174,6 +191,12 @@ impl PendingOps {
         let mut tasks = lock(&self.tasks);
         while tasks.try_join_next().is_some() {}
         tasks.spawn(task);
+    }
+
+    /// Stops continuations when the driver cannot await shutdown.
+    pub(crate) fn abort(&self) {
+        self.closed.store(true, Ordering::Release);
+        lock(&self.tasks).abort_all();
     }
 
     /// Refuses new asynchronous requests, cancels the waiting ones and

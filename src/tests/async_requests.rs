@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ShareBackend;
+use crate::access_mask::FILE_WRITE_ATTRIBUTES;
 use crate::dispatch::dispatch_frame;
 use crate::files::LEASE_BREAK_TIMEOUT;
 use crate::ntstatus;
@@ -13,9 +14,10 @@ use crate::proto::crypto::{SigningAlgo, verify};
 use crate::proto::header::{Command, SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_SIGNED, SMB2_HEADER_LEN};
 use crate::proto::messages::{
     CloseRequest, CreateContext, CreateRequest, CreateResponse, FileId, LeaseBreakAck,
-    LeaseBreakNotification, LeaseContext, WriteRequest,
+    LeaseBreakNotification, LeaseContext, LockElement, LockRequest, SetInfoRequest, WriteRequest,
 };
 use crate::server::ServerState;
+use crate::tests::gated::{Gated, Op};
 use crate::tests::memfs::MemFsBackend;
 use crate::tests::peer::{KEY, Peer, START_CREDITS, header, status};
 use crate::{Share, SmbServer};
@@ -795,4 +797,259 @@ async fn an_overwrite_that_finds_no_file_and_then_one_still_waits_before_truncat
     assert_eq!(status(&reply), 0);
     assert_eq!(status(&waiter.next().await), 0);
     assert_eq!(size().await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocking_lock_ends_on_lease_close_timeout_or_disconnect() {
+    for end in ["close", "timeout", "disconnect", "lost timer", "range"] {
+        let state = server().await;
+        let mut holder = Peer::new(&state, false).await;
+        let (_, held) = holder
+            .request(
+                &state,
+                Command::Create,
+                &create_body_with(READ_WRITE, 7, Some(7)),
+            )
+            .await;
+        let held = CreateResponse::parse(&held[SMB2_HEADER_LEN..]).unwrap();
+        if end == "range" {
+            let body = lock_body(held.file_id, 0, LockElement::FLAG_EXCLUSIVE_LOCK);
+            let (_, reply) = holder.request(&state, Command::Lock, &body).await;
+            assert_eq!(status(&reply), 0);
+        }
+        let mut waiter = Peer::new(&state, true).await;
+        let (_, opened) = waiter
+            .request(
+                &state,
+                Command::Create,
+                &create_body(READ_ATTRIBUTES, 7, false),
+            )
+            .await;
+        let opened = CreateResponse::parse(&opened[SMB2_HEADER_LEN..]).unwrap();
+        let body = lock_body(opened.file_id, 0, LockElement::FLAG_SHARED_LOCK);
+        let started = tokio::time::Instant::now();
+        let (_, interim) = waiter.request(&state, Command::Lock, &body).await;
+        assert_eq!(status(&interim), ntstatus::STATUS_PENDING);
+        assert!(holder.rx.try_recv().is_some());
+        assert_eq!(waiter.conn.pending.len(), 1);
+        let expected = match end {
+            "close" => {
+                let (_, reply) = holder
+                    .request(&state, Command::Close, &close_body(held.file_id))
+                    .await;
+                assert_eq!(status(&reply), 0);
+                0
+            }
+            "range" => {
+                // The write break expires, but the conflicting range remains.
+                tokio::time::sleep(crate::files::MAX_BREAK_WAIT * 2).await;
+                assert_eq!(waiter.conn.pending.len(), 1);
+                let body = lock_body(held.file_id, 0, LockElement::FLAG_UNLOCK);
+                let (_, reply) = holder.request(&state, Command::Lock, &body).await;
+                assert_eq!(status(&reply), 0);
+                0
+            }
+            "lost timer" => {
+                tokio::task::yield_now().await;
+                state.find_share("home").await.unwrap().files.stop_timers();
+                ntstatus::STATUS_LOCK_NOT_GRANTED
+            }
+            "disconnect" => {
+                waiter.conn.pending.shutdown(Duration::from_secs(1)).await;
+                ntstatus::STATUS_CANCELLED
+            }
+            _ => 0,
+        };
+        let reply = tokio::time::timeout(
+            crate::files::MAX_BREAK_WAIT + Duration::from_secs(1),
+            waiter.next(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("lock stalled on {end}"));
+        assert_eq!(status(&reply), expected, "{end}");
+        assert_eq!(header(&reply).async_id(), header(&interim).async_id());
+        assert!(verify(&reply, &KEY, SigningAlgo::AesCmac).is_ok());
+        assert_eq!(
+            started.elapsed() >= LEASE_BREAK_TIMEOUT,
+            matches!(end, "timeout" | "lost timer" | "range")
+        );
+        if end == "lost timer" {
+            assert!(started.elapsed() <= crate::files::MAX_BREAK_WAIT);
+        }
+        assert_eq!(waiter.conn.pending.len(), 0);
+        assert_eq!(waiter.conn.pending.held_bytes(), 0);
+    }
+}
+
+fn lock_body(file_id: FileId, offset: u64, flags: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    LockRequest {
+        structure_size: 48,
+        lock_count: 1,
+        lock_sequence: 0,
+        file_id,
+        locks: vec![LockElement {
+            offset,
+            length: 1,
+            flags,
+            reserved: 0,
+        }],
+    }
+    .write_to(&mut body)
+    .unwrap();
+    body
+}
+
+async fn open_for_lock(state: &Arc<ServerState>, peer: &mut Peer) -> FileId {
+    let open = create_body(READ_WRITE | FILE_WRITE_ATTRIBUTES, 7, false);
+    let (_, reply) = peer.request(state, Command::Create, &open).await;
+    CreateResponse::parse(&reply[SMB2_HEADER_LEN..])
+        .unwrap()
+        .file_id
+}
+
+#[tokio::test(start_paused = true)]
+async fn lock_retry_behind_set_info_does_not_delay_revocation() {
+    let backend = Gated::new(MemFsBackend::new().with_file("f.txt", b"data"));
+    let server = SmbServer::builder()
+        .listen("127.0.0.1:0".parse().unwrap())
+        .user("alice", "password")
+        .share(Share::new("home", backend.clone()).user("alice", crate::Access::ReadWrite))
+        .build()
+        .unwrap();
+    let state = server.state();
+    let mut waiter = Peer::new(&state, true).await;
+    let mut holder = Peer::new(&state, true).await;
+    state.active_connections.register(&waiter.conn).await;
+    state.active_connections.register(&holder.conn).await;
+    // Put the stalled connection first in the revocation sweep.
+    if Arc::ptr_eq(&state.active_connections.live().await[0], &holder.conn) {
+        std::mem::swap(&mut waiter, &mut holder);
+    }
+    let a = open_for_lock(&state, &mut holder).await;
+    let b = open_for_lock(&state, &mut waiter).await;
+    let take = LockElement::FLAG_EXCLUSIVE_LOCK;
+    let (_, held) = holder
+        .request(&state, Command::Lock, &lock_body(a, 0, take))
+        .await;
+    assert_eq!(status(&held), 0);
+    let (_, interim) = waiter
+        .request(&state, Command::Lock, &lock_body(b, 0, take))
+        .await;
+    assert_eq!(status(&interim), ntstatus::STATUS_PENDING);
+
+    let mut body = Vec::new();
+    SetInfoRequest {
+        structure_size: 33,
+        info_type: 1,
+        file_information_class: crate::info_class::FILE_BASIC_INFORMATION,
+        buffer_length: 40,
+        buffer_offset: 0x60,
+        reserved: 0,
+        additional_information: 0,
+        file_id: b,
+        buffer: vec![0; 40],
+    }
+    .write_to(&mut body)
+    .unwrap();
+    let gate = backend.arm(Op::Stat);
+    let (_, frame) = waiter.message(Command::SetInfo, &body);
+    let set = dispatch_frame(&state, &waiter.conn, &frame);
+    tokio::pin!(set);
+    tokio::select! {
+        () = gate.reached() => {}
+        _ = &mut set => panic!("SET_INFO ended before stat"),
+    }
+
+    // On this single-threaded runtime the retry polls the open before
+    // the test can resume from the wakeup.
+    let (awake, reached) = tokio::sync::oneshot::channel();
+    *waiter.conn.pending.before_lock_retry.lock().unwrap() = Some(Box::new(move || {
+        awake.send(()).unwrap();
+    }));
+    let unlock = lock_body(a, 0, LockElement::FLAG_UNLOCK);
+    let (_, reply) = holder.request(&state, Command::Lock, &unlock).await;
+    assert_eq!(status(&reply), 0);
+    let limit = Duration::from_secs(1);
+    tokio::time::timeout(limit, reached).await.unwrap().unwrap();
+
+    let config = server.config_handle();
+    let remove = config.remove_user("alice");
+    tokio::pin!(remove);
+    assert!(tokio::time::timeout(limit, &mut remove).await.is_err());
+    let (_, reply) = holder
+        .request(&state, Command::Lock, &lock_body(a, 0, take))
+        .await;
+    assert_eq!(status(&reply), ntstatus::STATUS_USER_SESSION_DELETED);
+    let reply = tokio::time::timeout(limit, waiter.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status(&reply), ntstatus::STATUS_RANGE_NOT_LOCKED);
+    gate.release();
+    assert_eq!(status(&set.await.unwrap().bytes), 0);
+    remove.await.unwrap();
+    assert!(!f_is_open(&state).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_before_unlock_stops_an_awake_lock_waiter() {
+    cancel_awake_lock_waiter(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_before_close_stops_an_awake_lock_waiter() {
+    cancel_awake_lock_waiter(true).await;
+}
+
+async fn cancel_awake_lock_waiter(close: bool) {
+    let state = server().await;
+    let mut holder = Peer::new(&state, false).await;
+    let mut waiter = Peer::new(&state, false).await;
+    let a = open_for_lock(&state, &mut holder).await;
+    let b = open_for_lock(&state, &mut waiter).await;
+    let take = LockElement::FLAG_EXCLUSIVE_LOCK | LockElement::FLAG_FAIL_IMMEDIATELY;
+    let unlock = LockElement::FLAG_UNLOCK;
+    let mut lock = async |offset, flags| {
+        let (_, reply) = holder
+            .request(&state, Command::Lock, &lock_body(a, offset, flags))
+            .await;
+        assert_eq!(status(&reply), 0);
+    };
+    lock(0, take).await;
+    lock(1, take).await;
+    let (mid, interim) = waiter
+        .request(
+            &state,
+            Command::Lock,
+            &lock_body(b, 0, LockElement::FLAG_EXCLUSIVE_LOCK),
+        )
+        .await;
+    assert_eq!(status(&interim), ntstatus::STATUS_PENDING);
+
+    // An unrelated unlock wakes the retry. Pause it after it polls for
+    // cancellation but before it checks whether byte zero is free.
+    let (awake, reached) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let limit = Duration::from_secs(2);
+    *waiter.conn.pending.before_lock_retry.lock().unwrap() = Some(Box::new(move || {
+        awake.send(()).unwrap();
+        paused.recv_timeout(limit).unwrap();
+    }));
+    lock(1, unlock).await;
+    tokio::time::timeout(limit, reached).await.unwrap().unwrap();
+    let cancel = waiter.message_with(Command::Cancel, mid, 1, &[4, 0, 0, 0]);
+    assert!(waiter.dispatch(&state, &cancel).await.is_none());
+    if close {
+        let (_, reply) = waiter.request(&state, Command::Close, &close_body(b)).await;
+        assert_eq!(status(&reply), 0);
+    }
+    lock(0, unlock).await;
+    resume.send(()).unwrap();
+    let reply = tokio::time::timeout(limit, waiter.next()).await.unwrap();
+    assert_eq!(status(&reply), ntstatus::STATUS_CANCELLED);
+    assert_eq!(header(&reply).async_id(), header(&interim).async_id());
+    assert_eq!(waiter.conn.pending.len(), 0);
+    assert_eq!(waiter.conn.pending.held_bytes(), 0);
+    lock(0, take).await;
 }

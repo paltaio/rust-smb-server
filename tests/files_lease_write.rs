@@ -190,22 +190,42 @@ async fn a_lock_waits_for_the_writes_another_client_caches() {
         a.drain_breaks().await.is_empty(),
         "attribute-only opens break nothing"
     );
-    // A lock through that open breaks to NONE and is refused while the
-    // holder may still write back.
-    assert_eq!(
-        b.lock(attrs, &[(0, 1, LOCK_EXCLUSIVE)]).await,
-        ntstatus::STATUS_LOCK_NOT_GRANTED
-    );
+    let mid = b
+        .send_no_wait(Command::Lock, &lock_body(attrs, &[(0, 1, LOCK_EXCLUSIVE)]))
+        .await;
+    let id = b.recv_interim(mid).await;
     let n = a.next_break(WAIT).await.expect("break to none");
     assert_break(&n, KEY_A, RW, 0);
     assert_eq!(
-        b.lock(attrs, &[(0, 1, LOCK_EXCLUSIVE)]).await,
+        b.lock(attrs, &[(0, 1, LOCK_EXCLUSIVE | LOCK_FAIL_IMMEDIATELY)])
+            .await,
         ntstatus::STATUS_LOCK_NOT_GRANTED,
         "still refused during the break"
     );
+    let shared = LOCK_SHARED | LOCK_FAIL_IMMEDIATELY;
+    assert_eq!(
+        b.lock(attrs, &[(1, 1, shared), (2, 1, shared)]).await,
+        ntstatus::STATUS_LOCK_NOT_GRANTED
+    );
+    let second = b
+        .send_no_wait(Command::Lock, &lock_body(attrs, &[(1, 1, LOCK_SHARED)]))
+        .await;
+    let second_id = b.recv_interim(second).await;
+    b.cancel(second, Some(second_id)).await;
+    assert_eq!(
+        b.recv(second, Command::Lock).await.0,
+        ntstatus::STATUS_CANCELLED
+    );
     a.write(held.file_id, 0, b"written back").await.unwrap();
     assert_eq!(ack(&mut a, KEY_A, 0).await, (0, Some(0)));
-    assert_eq!(b.lock(attrs, &[(0, 1, LOCK_EXCLUSIVE)]).await, 0);
+    let frame = b.recv_frame(mid).await;
+    let (hdr, _) = common::parse_response_header(&frame);
+    assert_eq!(hdr.async_id(), Some(id));
+    assert_eq!(hdr.channel_sequence_status, 0);
+    assert_eq!(
+        a.write(held.file_id, 0, b"x").await,
+        Err(ntstatus::STATUS_FILE_LOCK_CONFLICT)
+    );
 }
 
 #[tokio::test]

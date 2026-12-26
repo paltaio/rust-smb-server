@@ -1475,3 +1475,27 @@ async fn an_encrypted_311_session_reconnects_a_version_2_open() {
     assert_eq!(resp.file_id.persistent, held.file_id.persistent);
     assert_eq!(Counters::get(&counters.opens), 2, "the kept handle");
 }
+
+#[tokio::test]
+async fn a_lock_through_an_attribute_open_purges_a_kept_lock() {
+    for flags in [LOCK_EXCLUSIVE, LOCK_EXCLUSIVE | LOCK_FAIL_IMMEDIATELY] {
+        let k = kept(RWH, SHARE_ALL, true).await;
+        let mut b = k.bob().await;
+        let file = b
+            .open("f.txt", FILE_READ_ATTRIBUTES, SHARE_ALL)
+            .await
+            .unwrap();
+        assert_eq!(handles(&k.counters), 2);
+        let status = tokio::time::timeout(Duration::from_secs(2), b.lock(file, &[(0, 10, flags)]))
+            .await
+            .expect("lock waited for the durable timeout");
+        if flags & LOCK_FAIL_IMMEDIATELY != 0 {
+            assert_eq!(status, ntstatus::STATUS_LOCK_NOT_GRANTED);
+        } else {
+            assert_eq!(status, 0);
+        }
+        assert!(eventually(|| handles(&k.counters) == 1).await);
+        let (_, result) = k.reclaim(SignIn::default(), lease_v1(KEY_A, RWH)).await;
+        assert_eq!(result.unwrap_err(), ntstatus::STATUS_OBJECT_NAME_NOT_FOUND);
+    }
+}

@@ -22,6 +22,22 @@ use tracing::{debug, info};
 use crate::server::ServerState;
 use state::Connection;
 
+// Dropping the driver skips the normal drain. Pending tasks hold the
+// connection that owns their JoinSet, and the writer owns half the socket.
+struct ConnectionTasks<'a> {
+    conn: &'a Connection,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ConnectionTasks<'_> {
+    fn drop(&mut self) {
+        self.conn.mark_closing();
+        self.conn.pending.abort();
+        self.conn.outbound.close();
+        self.writer.abort();
+    }
+}
+
 /// Runs the reader and writer tasks for a single connection accepted from
 /// `peer` until either side hangs up. Returns once both halves are done.
 pub async fn connection_loop(
@@ -41,11 +57,14 @@ pub async fn connection_loop(
     let (tx, rx) = writer::response_queue();
     conn.outbound.attach(tx.clone());
 
-    let writer_handle = tokio::spawn(writer::writer_task(
-        write_half,
-        rx,
-        server.config.limits.io_timeout,
-    ));
+    let mut tasks = ConnectionTasks {
+        conn: &conn,
+        writer: tokio::spawn(writer::writer_task(
+            write_half,
+            rx,
+            server.config.limits.io_timeout,
+        )),
+    };
 
     info!("connection accepted");
     let reader_result = reader::reader_task(read_half, server.clone(), conn.clone(), tx).await;
@@ -56,7 +75,7 @@ pub async fn connection_loop(
     // from now on are not sent.
     conn.pending.shutdown(server.config.limits.io_timeout).await;
     conn.outbound.close();
-    let _ = writer_handle.await;
+    let _ = (&mut tasks.writer).await;
     // Durable opens outlive a lost connection, but not a shutdown.
     let keep = (!server.shutting_down.load(Ordering::Acquire)).then_some(&server.durable);
     conn.close_all(keep).await;
