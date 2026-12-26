@@ -7,7 +7,6 @@
 //! inside the share. NTFS keeps names in uppercase, compares them without
 //! regard to case and applies a set as a whole or not at all.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::windows::io::AsRawHandle as _;
@@ -217,28 +216,6 @@ pub(super) fn set(file: &File, eas: &[Ea]) -> Result<(), SmbError> {
         return Err(to_smb(nt_error(status)));
     }
     Ok(())
-}
-
-/// The names of the entries of the directory `dir` is open on that match
-/// `pattern`, every entry for `None`, that have extended attributes, each
-/// with [`FileInfo::ea_size`](crate::FileInfo::ea_size) as NTFS lists it,
-/// or `None` for a reparse point, whose listing carries its reparse tag
-/// there.
-pub(super) fn listing_sizes(
-    dir: &Dir,
-    pattern: Option<&str>,
-) -> io::Result<HashMap<String, Option<u32>>> {
-    let mut out = HashMap::new();
-    for entry in dir.entries_matching(pattern)? {
-        let entry = entry?;
-        let size = entry.ea_size();
-        if size != Some(0)
-            && let Ok(name) = entry.file_name().into_string()
-        {
-            out.insert(name, size);
-        }
-    }
-    Ok(out)
 }
 
 /// [`FileInfo::ea_size`](crate::FileInfo::ea_size) of the entry `name` of

@@ -498,6 +498,111 @@ fn listed_links_recover_ancestors_without_normalized_names() {
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListingFault {
+    InvalidClass,
+    ZeroId,
+}
+
+#[derive(Default)]
+pub(super) struct ListingProbe {
+    pub(super) fault: Mutex<Option<ListingFault>>,
+    pub(super) opens: Mutex<Vec<PathBuf>>,
+}
+
+#[tokio::test]
+async fn file_id_dir_listing_skips_per_entry_opens() {
+    on_each_root_async(|root| async move {
+        let td = scratch_dir();
+        fs::write(td.path().join("Data.txt"), b"contents").unwrap();
+        fs::write(td.path().join("empty"), b"").unwrap();
+        fs::create_dir(td.path().join("sub")).unwrap();
+        fs::create_dir(td.path().join("other")).unwrap();
+        symlink(&td.path().join("link"), "Data.txt");
+
+        let backend = LocalFsBackend::new(reach(td.path(), root)).unwrap();
+        let (file, _) = backend
+            .open(&path("Data.txt"), opts(OpenIntent::Open))
+            .await
+            .unwrap();
+        file.set_eas(&[crate::Ea::new("TAG", b"value".to_vec())])
+            .await
+            .unwrap();
+        file.close().await.unwrap();
+        let (dir, _) = backend
+            .open(&path(""), dir_opts(OpenIntent::Open))
+            .await
+            .unwrap();
+        let probe = backend.root_volume().listing.get_or_init(Default::default);
+        for fault in [
+            None,
+            Some(ListingFault::InvalidClass),
+            Some(ListingFault::ZeroId),
+        ] {
+            *probe.fault.lock().unwrap() = fault;
+            let mut entries = dir.list_dir(None).await.unwrap();
+            let mut opens = std::mem::take(&mut *probe.opens.lock().unwrap());
+            opens.sort();
+            entries.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+            let names = ["Data.txt", "empty", "link", "other", "sub"];
+            let expected = if fault.is_some() {
+                names.map(PathBuf::from).to_vec()
+            } else {
+                vec![PathBuf::from("link")]
+            };
+            assert_eq!(opens, expected, "{root:?} {fault:?}");
+            assert_eq!(entries.len(), names.len());
+            for (entry, name) in entries.iter().zip(names) {
+                let info = &entry.info;
+                assert_eq!(info.name, name);
+                let options = match name {
+                    "other" | "sub" => dir_opts(OpenIntent::Open),
+                    _ => reading(),
+                };
+                let (handle, _) = backend.open(&path(name), options).await.unwrap();
+                let stat = handle.stat().await.unwrap();
+                handle.close().await.unwrap();
+                assert_ne!(info.file_index, 0, "{name}");
+                assert_eq!(info.file_index, stat.file_index, "{name}");
+                assert_eq!(info.end_of_file, stat.end_of_file, "{name}");
+                assert_eq!(info.allocation_size, stat.allocation_size, "{name}");
+                assert_eq!(info.file_attributes, stat.file_attributes, "{name}");
+                assert_eq!(info.is_directory, stat.is_directory, "{name}");
+                assert_eq!(info.read_only, stat.read_only, "{name}");
+                assert_eq!(info.ea_size, stat.ea_size, "{name}");
+                assert_eq!(info.ea_size > 0, matches!(name, "Data.txt" | "link"));
+                assert_eq!(info.creation_time, stat.creation_time, "{name}");
+                assert_eq!(info.last_access_time, stat.last_access_time, "{name}");
+                assert_eq!(info.last_write_time, stat.last_write_time, "{name}");
+                assert_eq!(info.change_time, stat.change_time, "{name}");
+            }
+        }
+        dir.close().await.unwrap();
+    })
+    .await;
+}
+
+#[test]
+fn zero_file_ids_keep_the_listing_position_across_batches() {
+    on_each_root(|root| {
+        let td = scratch_dir();
+        let expected: Vec<_> = (0..160)
+            .map(|i| format!("{i:03}{}", "x".repeat(200)))
+            .collect();
+        for name in &expected {
+            fs::write(td.path().join(name), b"").unwrap();
+        }
+        let dir = open_dir(&reach(td.path(), root));
+        let mut entries = dir.entries().unwrap();
+        entries.fault = Some(ListingFault::ZeroId);
+        let mut actual: Vec<_> = entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        actual.sort();
+        assert_eq!(actual, expected);
+    });
+}
+
 #[test]
 fn listings_of_one_open_directory_each_have_their_own_position() {
     on_each_root(|root| {
@@ -1038,6 +1143,83 @@ fn rename_source() -> Create<'static> {
     Create::new("d")
         .access(DELETE, SHARE_ALL)
         .options(FILE_DIRECTORY_FILE)
+}
+
+#[tokio::test]
+async fn alias_83_open_blocks_rename_and_rebases() {
+    use crate::ntstatus::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_DELETE_ON_CLOSE, FileAlternateNameInformation,
+    };
+
+    fn short_name(path: &Path) -> String {
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        let name = query_name(&file, FileAlternateNameInformation)
+            .unwrap_or_else(|e| panic!("cannot query 8.3 name for {path:?}: {e}"))
+            .expect("the test volume must provide 8.3 names");
+        let short = String::from_utf16(&name).unwrap();
+        assert!(!short.eq_ignore_ascii_case(path.file_name().unwrap().to_str().unwrap()));
+        short
+    }
+
+    let td = scratch_dir();
+    let dir = td.path().join("longdirectoryname");
+    let target = dir.join("longfilename.txt");
+    fs::create_dir(&dir).unwrap();
+    fs::write(&target, b"original").unwrap();
+    fs::write(td.path().join("other.txt"), b"other").unwrap();
+    let alias = format!(r"{}\{}", short_name(&dir), short_name(&target));
+    let long = r"longdirectoryname\longfilename.txt";
+
+    let backend = Gated::new(LocalFsBackend::new(td.path()).unwrap());
+    let rename = backend.arm(Op::Rename);
+    let state = server_on(crate::Share::new("home", backend).public());
+    let mut owner = Client::new(&state).await;
+    let mut other = Client::new(&state).await;
+    let held = owner
+        .open(
+            Create::new(&alias)
+                .access(DELETE | FILE_READ_DATA, SHARE_ALL)
+                .options(FILE_DELETE_ON_CLOSE),
+        )
+        .await;
+
+    // Windows can refuse a directory rename itself. Both denials must come from SMB.
+    let parent = Create::new("longdirectoryname").options(FILE_DIRECTORY_FILE);
+    for (from, to, replace) in [
+        (Create::new("other.txt"), long, true),
+        (parent, "renameddir", false),
+    ] {
+        let source = other.open(from.access(DELETE, SHARE_ALL)).await;
+        let status = tokio::select! {
+            _ = rename.reached() => panic!("rename to {to} reached the host with {alias} open"),
+            status = other.rename(source, to, replace) => status,
+        };
+        assert_eq!(status, STATUS_ACCESS_DENIED, "{to}");
+        other.close(source).await;
+    }
+    rename.release();
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+    assert_eq!(fs::read(td.path().join("other.txt")).unwrap(), b"other");
+    assert!(!td.path().join("renameddir").try_exists().unwrap());
+
+    let file = other
+        .open(Create::new(long).access(DELETE, SHARE_ALL))
+        .await;
+    assert_eq!(
+        other.rename(file, "renamed.txt", false).await,
+        STATUS_SUCCESS
+    );
+    other.close(file).await;
+    let renamed = td.path().join("renamed.txt");
+    assert!(!target.try_exists().unwrap());
+    assert_eq!(fs::read(&renamed).unwrap(), b"original");
+    owner.close(held).await;
+    assert!(!renamed.try_exists().unwrap());
 }
 
 #[tokio::test]

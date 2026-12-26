@@ -66,11 +66,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, error, warn};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_INFORMATION_CLASS, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
-    FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT,
-    FileBasicInformation, FileDispositionInformation, FileFsDeviceInformation,
-    FileFullDirectoryInformation, FileNameInformation, FileNormalizedNameInformation,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_FULL_DIR_INFORMATION, FILE_ID_FULL_DIR_INFORMATION,
+    FILE_INFORMATION_CLASS, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT,
+    FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_RENAME_POSIX_SEMANTICS,
+    FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT, FileBasicInformation,
+    FileDispositionInformation, FileFsDeviceInformation, FileFullDirectoryInformation,
+    FileIdFullDirectoryInformation, FileNameInformation, FileNormalizedNameInformation,
     FileRenameInformation, FileRenameInformationEx, NtCreateFile, NtQueryDirectoryFile,
     NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetInformationFile,
 };
@@ -132,7 +133,7 @@ const MAX_REPARSE: usize = 16 << 10;
 /// Bytes one call of a listing reads.
 const LISTING: usize = 64 << 10;
 
-/// Offsets in a FILE_FULL_DIR_INFORMATION entry (MS-FSCC 2.4.17).
+/// FILE_FULL_DIR_INFORMATION and FILE_ID_FULL_DIR_INFORMATION agree through EaSize.
 const DIR_CREATION_TIME: usize = 8;
 const DIR_LAST_ACCESS_TIME: usize = 16;
 const DIR_LAST_WRITE_TIME: usize = 24;
@@ -140,7 +141,9 @@ const DIR_END_OF_FILE: usize = 40;
 const DIR_ATTRIBUTES: usize = 56;
 const DIR_NAME_LENGTH: usize = 60;
 const DIR_EA_SIZE: usize = 64;
-const DIR_NAME: usize = 68;
+const DIR_NAME: usize = std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName);
+const DIR_FILE_ID: usize = std::mem::offset_of!(FILE_ID_FULL_DIR_INFORMATION, FileId);
+const DIR_ID_NAME: usize = std::mem::offset_of!(FILE_ID_FULL_DIR_INFORMATION, FileName);
 
 /// The attributes FileBasicInformation sets (MS-FSCC 2.6).
 const SETTABLE_ATTRIBUTES: u32 = 0x31A7;
@@ -762,6 +765,8 @@ pub(crate) struct RootVolume {
     /// Runs before each rename on a remote root.
     #[cfg(test)]
     before_rename: std::sync::OnceLock<RenameHook>,
+    #[cfg(test)]
+    listing: std::sync::OnceLock<tests::ListingProbe>,
 }
 
 /// What runs before a rename on a remote root opens its source, with the
@@ -784,6 +789,8 @@ impl RootVolume {
             corrections: AtomicUsize::new(0),
             #[cfg(test)]
             before_rename: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            listing: std::sync::OnceLock::new(),
         })
     }
 
@@ -1512,6 +1519,12 @@ impl Dir {
     }
 
     fn stat(&self, path: &Path, follow: bool) -> io::Result<Metadata> {
+        #[cfg(test)]
+        if self.listing_root.is_some()
+            && let Some(probe) = self.volume.listing.get()
+        {
+            probe.opens.lock().unwrap().push(path.to_owned());
+        }
         let (file, _) = Walk::new(self, path)?.open(
             FILE_READ_ATTRIBUTES,
             FILE_OPEN,
@@ -1730,17 +1743,16 @@ impl Dir {
 
     /// The entries of this directory, without `.` and `..`.
     pub(crate) fn entries(&self) -> io::Result<Entries> {
-        self.entries_matching(None)
-    }
-
-    /// The entries of this directory whose names match the NT wildcard
-    /// `pattern`, every entry for `None` or an empty pattern, without `.`
-    /// and `..`.
-    pub(crate) fn entries_matching(&self, pattern: Option<&str>) -> io::Result<Entries> {
-        Ok(Entries::new(
-            reopen(&self.file, FILE_LIST_DIRECTORY)?,
-            pattern.unwrap_or("").encode_utf16().collect(),
-        ))
+        let mut entries = Entries::new(reopen(&self.file, FILE_LIST_DIRECTORY)?, Vec::new());
+        entries.volume_serial_number = self
+            .dir_metadata()
+            .ok()
+            .and_then(|md| md.volume_serial_number());
+        #[cfg(test)]
+        if let Some(probe) = self.volume.listing.get() {
+            entries.fault = *probe.fault.lock().unwrap();
+        }
+        Ok(entries)
     }
 }
 
@@ -1948,9 +1960,7 @@ impl Permissions {
     }
 }
 
-/// Metadata of a file or directory. The volume serial number, file index
-/// and link count are those of an open handle, and missing from the
-/// metadata of a listing.
+/// Metadata of a file or directory. Only an open handle reports the link count.
 pub(crate) struct Metadata {
     attributes: u32,
     reparse_tag: u32,
@@ -2063,6 +2073,7 @@ fn time(ft: u64) -> io::Result<SystemTime> {
 /// An entry of a directory listing.
 pub(crate) struct DirEntry {
     name: OsString,
+    key: Option<(u32, u64)>,
     attributes: u32,
     /// The size of the entry's extended attributes, or its reparse tag
     /// when it is a reparse point.
@@ -2088,6 +2099,7 @@ impl DirEntry {
 
     /// Metadata of the entry as the listing reports it, a link itself.
     pub(crate) fn metadata(&self) -> io::Result<Metadata> {
+        let (volume_serial_number, file_index) = self.key.unzip();
         Ok(Metadata {
             attributes: self.attributes,
             reparse_tag: self.reparse_tag(),
@@ -2095,8 +2107,8 @@ impl DirEntry {
             created: self.created,
             accessed: self.accessed,
             written: self.written,
-            volume_serial_number: None,
-            file_index: None,
+            volume_serial_number,
+            file_index,
             number_of_links: None,
         })
     }
@@ -2122,8 +2134,8 @@ impl DirEntry {
 enum Listing {
     /// No call has been made.
     Unstarted,
-    /// Calls have read entries.
-    Reading,
+    /// The current batch has file IDs if it has a volume serial number.
+    Reading(Option<u32>),
     /// The listing reached its end or failed.
     Finished,
 }
@@ -2131,6 +2143,10 @@ enum Listing {
 /// The entries of a directory, read from a handle of its own.
 pub(crate) struct Entries {
     handle: fs::File,
+    /// The volume for the next query, or None to request entries without IDs.
+    volume_serial_number: Option<u32>,
+    #[cfg(test)]
+    fault: Option<tests::ListingFault>,
     /// The NT wildcard the names match, every name when empty.
     filter: Vec<u16>,
     buf: Vec<u64>,
@@ -2147,6 +2163,9 @@ impl Entries {
     fn new(handle: fs::File, filter: Vec<u16>) -> Self {
         Self {
             handle,
+            volume_serial_number: None,
+            #[cfg(test)]
+            fault: None,
             filter,
             buf: aligned(LISTING),
             listed: Vec::new(),
@@ -2166,6 +2185,19 @@ impl Entries {
         };
         let mut status_block = IO_STATUS_BLOCK::default();
         let first = self.state == Listing::Unstarted;
+        let class = if self.volume_serial_number.is_some() {
+            FileIdFullDirectoryInformation
+        } else {
+            FileFullDirectoryInformation
+        };
+        #[cfg(test)]
+        let class = if self.fault == Some(tests::ListingFault::InvalidClass)
+            && self.volume_serial_number.is_some()
+        {
+            -1
+        } else {
+            class
+        };
         // SAFETY: `buf` is a live buffer of `LISTING` bytes, aligned to 8
         // as a `u64` buffer is; `status_block` and `filter`, whose buffer
         // is `self.filter` of `bytes` bytes, are live for the call, which
@@ -2179,7 +2211,7 @@ impl Entries {
                 &mut status_block,
                 self.buf.as_mut_ptr().cast(),
                 LISTING as u32,
-                FileFullDirectoryInformation,
+                class,
                 false,
                 if first && bytes != 0 {
                     &filter
@@ -2189,7 +2221,16 @@ impl Entries {
                 first,
             )
         };
-        self.state = Listing::Reading;
+        if self.volume_serial_number.is_some()
+            && matches!(
+                status,
+                STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
+            )
+        {
+            self.volume_serial_number = None;
+            return self.fill();
+        }
+        self.state = Listing::Reading(self.volume_serial_number);
         match status {
             STATUS_NO_MORE_FILES | STATUS_NO_SUCH_FILE => Ok(false),
             s if s < 0 => Err(nt_error(s)),
@@ -2208,13 +2249,29 @@ impl Entries {
         let field = |offset: usize| u32_at(listed, at.checked_add(offset)?);
         let quad = |offset: usize| u64_at(listed, at.checked_add(offset)?);
         let next = field(0)? as usize;
-        let name_at = at.checked_add(DIR_NAME)?;
+        let attributes = field(DIR_ATTRIBUTES)?;
+        let (name_offset, key) = if let Listing::Reading(Some(volume)) = self.state {
+            let id = quad(DIR_FILE_ID)?;
+            #[cfg(test)]
+            let id = if self.fault == Some(tests::ListingFault::ZeroId) {
+                0
+            } else {
+                id
+            };
+            let key =
+                (id != 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some((volume, id));
+            (DIR_ID_NAME, key)
+        } else {
+            (DIR_NAME, None)
+        };
+        let name_at = at.checked_add(name_offset)?;
         let name_len = field(DIR_NAME_LENGTH)? as usize;
         let name = listed.get(name_at..name_at.checked_add(name_len)?)?;
         let units = utf16le_to_units(name)?;
         let entry = DirEntry {
             name: OsString::from_wide(&units),
-            attributes: field(DIR_ATTRIBUTES)?,
+            key,
+            attributes,
             ea_size: field(DIR_EA_SIZE)?,
             len: quad(DIR_END_OF_FILE)?,
             created: quad(DIR_CREATION_TIME)?,
@@ -2240,6 +2297,13 @@ impl Iterator for Entries {
                 self.at = parsed.as_ref().and_then(|(_, after)| *after);
                 match parsed {
                     Some((entry, _)) if entry.name != "." && entry.name != ".." => {
+                        // A zero ID leaves the current batch intact. Request the
+                        // shorter records from the next query onward.
+                        if entry.key.is_none()
+                            && entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                        {
+                            self.volume_serial_number = None;
+                        }
                         return Some(Ok(entry));
                     }
                     _ => continue,

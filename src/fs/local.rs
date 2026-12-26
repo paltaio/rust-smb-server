@@ -355,6 +355,11 @@ impl LocalFsBackend {
         self.root.volume().corrections()
     }
 
+    #[cfg(all(test, windows))]
+    pub(super) fn root_volume(&self) -> &super::windows_dir::RootVolume {
+        self.root.volume()
+    }
+
     /// Mark the backend as read-only. All write-class opens and writes return
     /// an access-denied SMB error.
     #[must_use]
@@ -1469,10 +1474,8 @@ fn is_dir_entry(md: &Metadata) -> bool {
     }
 }
 
-/// Metadata for a directory listing entry, carrying the host file id. On
-/// Windows, `DirEntry::metadata` comes from the directory scan and has no
-/// file index, so the entry is opened for it, falling back to the scan data
-/// when the open fails.
+/// Windows opens reparse points and entries without a file ID. If the open
+/// fails, the entry still has the metadata from the directory scan.
 #[cfg_attr(unix, expect(unused_variables, reason = "dir is used on Windows only"))]
 fn entry_metadata(dir: &Dir, entry: &super::dir::DirEntry) -> io::Result<Metadata> {
     #[cfg(unix)]
@@ -1481,8 +1484,11 @@ fn entry_metadata(dir: &Dir, entry: &super::dir::DirEntry) -> io::Result<Metadat
     }
     #[cfg(windows)]
     {
-        dir.symlink_metadata(entry.file_name())
-            .or_else(|_| entry.metadata())
+        let md = entry.metadata()?;
+        if md.file_index().is_some() {
+            return Ok(md);
+        }
+        Ok(dir.symlink_metadata(entry.file_name()).unwrap_or(md))
     }
 }
 
@@ -1869,8 +1875,7 @@ impl<'a> ListedDir<'a> {
 /// Names a client could not open again are left out, entries that resolve
 /// to the object with the host identity `hidden`, and the name of
 /// `hidden_name` under its case rule. With `eas`, each entry carries the
-/// size of its extended attributes. On Windows, `dir` is held for the whole
-/// listing, and every entry is looked up from that hold.
+/// size of its extended attributes. Windows holds `dir` for the whole listing.
 #[cfg_attr(
     not(any(target_os = "linux", windows)),
     expect(
@@ -1891,16 +1896,10 @@ fn list_entries(
     #[cfg(windows)]
     let dir = &held;
     let pattern = pattern.filter(|p| !matches!(*p, "" | "*" | "*.*"));
-    #[cfg(windows)]
-    let ea_sizes = if eas {
-        super::windows_eas::listing_sizes(dir, pattern).unwrap_or_else(|e| {
-            debug!(error = %e, "extended attribute sizes not listed");
-            Default::default()
-        })
-    } else {
-        Default::default()
-    };
-    let make_entry = |name: &str, md: Metadata, _target: Option<std::fs::File>| {
+    let make_entry = |name: &str,
+                      md: Metadata,
+                      _target: Option<std::fs::File>,
+                      #[cfg(windows)] ea_size: Option<u32>| {
         if listed.hidden.is_some() && file_key(&md) == listed.hidden {
             return None;
         }
@@ -1915,14 +1914,12 @@ fn list_entries(
         }
         #[cfg(windows)]
         if eas {
-            info.ea_size = match ea_sizes.get(name) {
-                Some(Some(size)) => *size,
-                Some(None) => super::windows_eas::entry_size(dir, name).unwrap_or_else(|e| {
+            info.ea_size = ea_size.unwrap_or_else(|| {
+                super::windows_eas::entry_size(dir, name).unwrap_or_else(|e| {
                     debug!(error = %e, name, "extended attribute size not read");
                     0
-                }),
-                None => 0,
-            };
+                })
+            });
         }
         Some(SmbDirEntry { info })
     };
@@ -2030,7 +2027,13 @@ fn list_entries(
             }
             Err(e) => return Err(e),
         };
-        if let Some(entry) = make_entry(name, md, target) {
+        if let Some(entry) = make_entry(
+            name,
+            md,
+            target,
+            #[cfg(windows)]
+            entry.ea_size(),
+        ) {
             out.push(entry);
         }
     }
