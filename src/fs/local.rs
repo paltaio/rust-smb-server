@@ -975,13 +975,18 @@ fn local_files(
     Ok((Arc::clone(src), Arc::clone(dst)))
 }
 
+/// The current size of the destination if both descriptors name one file.
+#[cfg(target_os = "linux")]
+fn same_file_size(src: &std::fs::File, dst: &std::fs::File) -> rustix::io::Result<Option<u64>> {
+    let src = rustix::fs::fstat(src)?;
+    let dst = rustix::fs::fstat(dst)?;
+    let same = (src.st_dev, src.st_ino) == (dst.st_dev, dst.st_ino);
+    Ok(same.then_some(dst.st_size as u64))
+}
+
 /// Copies `len` bytes at `src_offset` of `src` to `dst_offset` of `dst` with
 /// copy_file_range(2) until they are copied or `src` ends. Returns the
 /// bytes copied and the error that ended the copy early, if any.
-///
-/// Overlapping ranges of one file fail with EINVAL before anything is
-/// copied. The kernel checks the overlap after it cuts the range at the end
-/// of `src`, so a range cut short can pass its check.
 #[cfg(target_os = "linux")]
 fn copy_file_range_loop(
     src: &std::fs::File,
@@ -992,11 +997,9 @@ fn copy_file_range_loop(
 ) -> (u64, Option<rustix::io::Errno>) {
     use rustix::io::Errno;
 
-    let overlap =
-        src_offset.saturating_add(len) > dst_offset && dst_offset.saturating_add(len) > src_offset;
-    // If the files cannot be compared, they count as the same file.
-    if overlap && same_file(src, dst).unwrap_or(true) {
-        return (0, Some(Errno::INVAL));
+    // Filesystem range locks can conflict even for disjoint ranges of one file.
+    if !matches!(same_file_size(src, dst), Ok(None)) {
+        return (0, Some(Errno::OPNOTSUPP));
     }
     let mut copied = 0;
     while copied < len {
@@ -1015,13 +1018,6 @@ fn copy_file_range_loop(
         }
     }
     (copied, None)
-}
-
-/// True if `a` and `b` are open on one file.
-#[cfg(target_os = "linux")]
-fn same_file(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
-    let key = |file| Metadata::from_file(file).map(|md| file_key(&md));
-    Ok(key(a)? == key(b)?)
 }
 
 /// The error of a copy_file_range(2) call that copied nothing. A copy the
@@ -2473,11 +2469,18 @@ impl ShareBackend for LocalFsBackend {
         if len == 0 {
             return Ok(());
         }
-        spawn_blocking(move || super::reflink::clone_range(&src, src_offset, &dst, dst_offset, len))
-            .await
-            .map_err(join_to_io)
-            .map_err(io_to_smb)?
-            .map_err(clone_error)
+        spawn_blocking(move || {
+            if let Some(size) = same_file_size(&src, &dst)?
+                && dst_offset.saturating_add(len) > size
+            {
+                return Err(rustix::io::Errno::OPNOTSUPP);
+            }
+            super::reflink::clone_range(&src, src_offset, &dst, dst_offset, len)
+        })
+        .await
+        .map_err(join_to_io)
+        .map_err(io_to_smb)?
+        .map_err(clone_error)
     }
 
     #[cfg(windows)]
@@ -4426,7 +4429,7 @@ pub(super) mod tests {
         }
 
         #[tokio::test]
-        async fn a_range_of_one_file_that_does_not_overlap_its_target_is_copied() {
+        async fn non_overlapping_ranges_of_one_file_are_left_to_the_server() {
             let td = tempdir().unwrap();
             let bytes = pattern(10_000, 0);
             std::fs::write(td.path().join("f"), &bytes).unwrap();
@@ -4435,11 +4438,132 @@ pub(super) mod tests {
                 LocalFsBackend::new(td.path()).unwrap(),
             );
             let (f, g) = (open(&a, "f").await, open(&b, "f").await);
-            assert_eq!(a.copy_range(&*f, 0, &*g, 20_000, 1000).await.unwrap(), 1000);
-            let mut expected = bytes.clone();
-            expected.resize(20_000, 0);
-            expected.extend_from_slice(&bytes[..1000]);
-            assert_eq!(std::fs::read(td.path().join("f")).unwrap(), expected);
+            let copied = a.copy_range(&*f, 0, &*g, 20_000, 1000).await;
+            assert!(matches!(copied, Err(SmbError::NotSupported)));
+            assert_eq!(std::fs::read(td.path().join("f")).unwrap(), bytes);
+        }
+
+        #[tokio::test]
+        async fn same_file_copy_and_extending_clone_skip_kernel_fastpath() {
+            let td = tempdir().unwrap();
+            let path = td.path().join("f");
+            let mut bytes = pattern(8192, 0x23);
+            std::fs::write(&path, &bytes).unwrap();
+            std::fs::hard_link(&path, td.path().join("link")).unwrap();
+            let backend = LocalFsBackend::new(td.path()).unwrap();
+            let source = open(&backend, "f").await;
+            let target = open(&backend, "link").await;
+
+            let copied = backend.copy_range(&*source, 0, &*target, 4096, 4096).await;
+            let cloned = backend.clone_range(&*source, 0, &*target, 8192, 4096).await;
+            assert!(
+                matches!(copied, Err(SmbError::NotSupported))
+                    && matches!(cloned, Err(SmbError::NotSupported)),
+                "copy_range: {copied:?}, clone_range: {cloned:?}"
+            );
+            let overflow = backend
+                .clone_range(&*source, 0, &*target, u64::MAX, 1)
+                .await;
+            assert!(matches!(overflow, Err(SmbError::NotSupported)));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+            copy_chunk_within_file(backend, "f", 0, 8192, 4096).await;
+            bytes.extend_from_within(..4096);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        async fn copy_chunk_within_file(
+            backend: LocalFsBackend,
+            name: &str,
+            from: u64,
+            to: u64,
+            len: u32,
+        ) {
+            use crate::access_mask::{FILE_READ_DATA, FILE_WRITE_DATA};
+            use crate::proto::header::{Command, SMB2_HEADER_LEN};
+            use crate::proto::messages::copychunk::{CopychunkResponse, RESUME_KEY_LEN};
+            use crate::proto::messages::{
+                CreateRequest, CreateResponse, Fsctl, IoctlRequest, IoctlResponse,
+            };
+            use crate::tests::peer::{Peer, status};
+            use crate::{Share, SmbServer, ntstatus};
+
+            let state = SmbServer::builder()
+                .listen("127.0.0.1:0".parse().unwrap())
+                .share(Share::new("home", backend).public())
+                .build()
+                .unwrap()
+                .state();
+            let mut peer = Peer::new(&state, false).await;
+            let name = crate::utils::utf16le(name);
+            let mut body = Vec::new();
+            CreateRequest {
+                structure_size: 57,
+                security_flags: 0,
+                requested_oplock_level: 0,
+                impersonation_level: 2,
+                smb_create_flags: 0,
+                reserved: 0,
+                desired_access: FILE_READ_DATA | FILE_WRITE_DATA,
+                file_attributes: 0,
+                share_access: 7,
+                create_disposition: 1,
+                create_options: 0,
+                name_offset: 0x78,
+                name_length: name.len() as u16,
+                create_contexts_offset: 0,
+                create_contexts_length: 0,
+                name,
+                create_contexts: Vec::new(),
+            }
+            .write_to(&mut body)
+            .unwrap();
+            let (_, reply) = peer.request(&state, Command::Create, &body).await;
+            assert_eq!(status(&reply), ntstatus::STATUS_SUCCESS);
+            let file_id = CreateResponse::parse(&reply[SMB2_HEADER_LEN..])
+                .unwrap()
+                .file_id;
+
+            let mut ioctl = async |ctl_code, input: Vec<u8>| {
+                let mut body = Vec::new();
+                IoctlRequest {
+                    structure_size: 57,
+                    reserved: 0,
+                    ctl_code,
+                    file_id,
+                    input_offset: 0x78,
+                    input_count: input.len() as u32,
+                    max_input_response: 0,
+                    output_offset: 0,
+                    output_count: 0,
+                    max_output_response: 32,
+                    flags: IoctlRequest::FLAG_IS_FSCTL,
+                    reserved2: 0,
+                    input,
+                }
+                .write_to(&mut body)
+                .unwrap();
+                let (_, reply) = peer.request(&state, Command::Ioctl, &body).await;
+                assert_eq!(status(&reply), ntstatus::STATUS_SUCCESS);
+                IoctlResponse::parse(&reply[SMB2_HEADER_LEN..])
+                    .unwrap()
+                    .output
+            };
+            let key = ioctl(Fsctl::SRV_REQUEST_RESUME_KEY, Vec::new()).await;
+            let mut input = key[..RESUME_KEY_LEN].to_vec();
+            input.extend_from_slice(&1u32.to_le_bytes());
+            input.extend_from_slice(&[0; 4]);
+            input.extend_from_slice(&from.to_le_bytes());
+            input.extend_from_slice(&to.to_le_bytes());
+            input.extend_from_slice(&len.to_le_bytes());
+            input.extend_from_slice(&[0; 4]);
+            let expected = CopychunkResponse {
+                chunks_written: 1,
+                chunk_bytes_written: 0,
+                total_bytes_written: len,
+            };
+            assert_eq!(ioctl(Fsctl::SRV_COPYCHUNK, input).await, expected.encode());
+            peer.drop_connection(&state).await;
         }
 
         /// Some kernels copy across filesystems; others refuse.
