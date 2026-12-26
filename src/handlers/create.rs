@@ -21,8 +21,8 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::access_mask::{
-    DELETE, FILE_APPEND_DATA, FILE_EXECUTE, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    granted_access, maximal_access,
+    DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_READ_DATA,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, MAXIMUM_ALLOWED, granted_access, maximal_access,
 };
 use crate::backend::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
@@ -38,7 +38,7 @@ use crate::files::{
     AfterSend, BreakWait, CONTENT_CHANGED, Change, Closing, Durability, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileRef, Granted, LeaseId, LeaseRef, LeaseRequest,
     LeaseState, LeaseVersion, MAX_BREAK_WAIT, OpenRequest, OpenSlot, Refused, STREAM_BASE_CHANGED,
-    STREAM_CHANGED, Sharing, Trigger, finish_close, v2_timeout,
+    STREAM_CHANGED, Sharing, finish_close, v2_timeout,
 };
 use crate::handlers::aapl;
 use crate::handlers::reconnect::{self, Reconnect};
@@ -240,6 +240,8 @@ impl ContextQueries {
         if let Some(timestamp) = self.maximal_access {
             let (status, access) = if timestamp == Some(info.change_time) {
                 (ntstatus::STATUS_NONE_MAPPED, 0)
+            } else if info.read_only && !info.is_directory {
+                (ntstatus::STATUS_SUCCESS, maximal & !READ_ONLY_DENIED)
             } else {
                 (ntstatus::STATUS_SUCCESS, maximal)
             };
@@ -342,7 +344,9 @@ struct CreateArgs {
     intent: OpenIntent,
     options: u32,
     create_disposition: u32,
-    open_access: u32,
+    /// The grant if the existing file is read-only and write access
+    /// came only from MAXIMUM_ALLOWED.
+    read_only_access: Option<u32>,
     maximal: u32,
     delete_on_close: bool,
     /// Attributes for a file this CREATE makes or overwrites.
@@ -574,6 +578,15 @@ impl CreateArgs {
         }
 
         let write = open_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
+        let read_only_access = if write
+            && !delete_on_close
+            && matches!(req.create_disposition, FILE_OPEN | FILE_OPEN_IF)
+            && req.desired_access & MAXIMUM_ALLOWED != 0
+        {
+            granted_access(req.desired_access, maximal & !READ_ONLY_DENIED)
+        } else {
+            None
+        };
         let opts = OpenOptions {
             read: open_access & FILE_READ_DATA != 0 || !write,
             write,
@@ -589,7 +602,7 @@ impl CreateArgs {
             intent,
             options,
             create_disposition: req.create_disposition,
-            open_access,
+            read_only_access,
             maximal,
             delete_on_close,
             new_attributes,
@@ -621,7 +634,7 @@ impl CreateArgs {
             intent,
             options: 0,
             create_disposition,
-            open_access,
+            read_only_access: None,
             maximal: 0,
             delete_on_close: false,
             new_attributes: 0,
@@ -680,18 +693,24 @@ struct Reserved {
 impl Reserved {
     /// A rename during the break can leave another file at the name.
     /// Check it before replacing attributes or truncating by name.
-    async fn matches_path(&self, share: &ShareBindings, args: &CreateArgs) -> Result<bool, Failed> {
+    async fn matches_path(
+        &self,
+        share: &ShareBindings,
+        args: &CreateArgs,
+        checks: Checks,
+    ) -> Result<bool, Failed> {
         let handle = probe_existing(share, &args.path, args.stream.as_ref(), args.opts).await?;
-        let result = handle.stat().await;
+        let result = match handle.stat().await {
+            Ok(info) if self.file.is_for(&info, &args.path) => checks
+                .validate(handle.as_ref(), &info, args.opts, args.sharing.access)
+                .await
+                .map(|()| true)
+                .map_err(Failed::Refused),
+            Ok(_) => Ok(false),
+            Err(e) => Err(e.into()),
+        };
         let _ = handle.close().await;
-        let info = result?;
-        if !self.file.is_for(&info, &args.path) {
-            return Ok(false);
-        }
-        if let Some(status) = read_only_refusal(&info, args.opts) {
-            return Err(Failed::Refused(status));
-        }
-        Ok(true)
+        result
     }
 }
 
@@ -1030,7 +1049,56 @@ async fn attempt(
     // file table under `path`, so the open, and the change it reports,
     // carry the name the file had.
     let mut names = share.files.names_lock().await;
-    if let Stage::Reserved(reserved) = &stage {
+    let stream = args.stream.as_ref();
+    let checks = Checks {
+        no_ea_knowledge: args.no_ea_knowledge,
+        attributes: stream.is_none().then_some(args.new_attributes),
+    };
+    if let Stage::Reserved(reserved) = &stage
+        && reserved.opened.is_none()
+    {
+        let check = if !reserved.file.has_name(path, stream) {
+            Ok(false)
+        } else if let Some(wait) = reserved.file.write_break_wait() {
+            return Step::Wait(wait, stage);
+        } else {
+            reserved.matches_path(&share, args, checks).await
+        };
+        if !matches!(check, Ok(true)) {
+            drop(names);
+            stage.release().await;
+            if let Err(e) = check
+                && !e.is_missing()
+            {
+                return fail(e.status());
+            }
+            stage = Stage::Start;
+            names = share.files.names_lock().await;
+        }
+    }
+    let mut observed = None;
+    if let Stage::Reserved(reserved) = &mut stage {
+        // The writer can set READONLY before acknowledging the break.
+        // Recheck the grant before testing it against intervening opens.
+        if let Some(access) = args.read_only_access
+            && let Some((HeldHandle(Some(handle)), OpenAction::Opened)) = &reserved.opened
+        {
+            if let Some(wait) = reserved.file.write_break_wait() {
+                return Step::Wait(wait, stage);
+            }
+            let info = match handle.stat().await {
+                Ok(info) => info,
+                Err(e) => {
+                    drop(names);
+                    stage.release().await;
+                    return fail(e.to_nt_status());
+                }
+            };
+            if info.read_only && !info.is_directory {
+                reserved.file.downgrade_access(access);
+            }
+            observed = Some(info);
+        }
         match reserved.file.end_wait() {
             Ok(Some(wait)) => return Step::Wait(wait, stage),
             Ok(None) => {}
@@ -1038,20 +1106,6 @@ async fn attempt(
                 drop(names);
                 stage.release().await;
                 return fail(status);
-            }
-        }
-        if reserved.opened.is_none() {
-            let check = reserved.matches_path(&share, args).await;
-            if !matches!(check, Ok(true)) {
-                drop(names);
-                stage.release().await;
-                if let Err(e) = check
-                    && !e.is_missing()
-                {
-                    return fail(e.status());
-                }
-                stage = Stage::Start;
-                names = share.files.names_lock().await;
             }
         }
     }
@@ -1062,9 +1116,9 @@ async fn attempt(
         return fail(status);
     }
 
-    let stream = args.stream.as_ref();
-    let open_request = |overwrite, break_handles| OpenRequest {
-        sharing: args.sharing,
+    let break_handles = stage.break_handles();
+    let open_request = |sharing, overwrite| OpenRequest {
+        sharing,
         stream: args.stream.clone(),
         owner: Arc::downgrade(&conn.outbound),
         lease: args.lease.map(|l| l.id),
@@ -1072,7 +1126,6 @@ async fn attempt(
         supersede: args.create_disposition == FILE_SUPERSEDE,
         break_handles,
     };
-    let break_handles = stage.break_handles();
     let refused = |refused: Refused, stage: Stage| match refused.wait {
         Some(wait) => Step::Wait(wait, stage),
         None => fail(refused.status),
@@ -1089,6 +1142,10 @@ async fn attempt(
         fail(e.status())
     };
 
+    let truncating = matches!(
+        args.intent,
+        OpenIntent::Truncate | OpenIntent::OverwriteOrCreate
+    );
     let (slot, lease_ref, reserved, opened, registered) = match stage {
         Stage::Reserved(reserved) => {
             let Reserved {
@@ -1099,6 +1156,9 @@ async fn attempt(
                 ..
             } = *reserved;
             let opened = opened.map(|(handle, action)| (handle.take(), action));
+            if let Some((_, OpenAction::Overwritten)) = &opened {
+                file.finish_overwrite();
+            }
             let registered = opened.is_some();
             (slot, lease_ref, Some(file), opened, registered)
         }
@@ -1115,10 +1175,6 @@ async fn attempt(
                 },
                 None => None,
             };
-            let truncating = matches!(
-                args.intent,
-                OpenIntent::Truncate | OpenIntent::OverwriteOrCreate
-            );
             // An open that truncates checks the file and takes its place
             // in the table first, so a refused open leaves the file as it
             // was, no other open slips in while the backend truncates, and
@@ -1130,11 +1186,7 @@ async fn attempt(
                 if !truncating {
                     break (None, None);
                 }
-                let request = open_request(true, break_handles);
-                let checks = Checks {
-                    no_ea_knowledge: args.no_ea_knowledge,
-                    attributes: stream.is_none().then_some(args.new_attributes),
-                };
+                let request = open_request(args.sharing, true);
                 match reserve_existing(&share, path, stream, args.opts, checks, request).await {
                     Ok(Probe::Reserved(file, Some(wait))) => {
                         let reserved = Reserved {
@@ -1160,7 +1212,7 @@ async fn attempt(
                             intent: OpenIntent::Create,
                             ..args.opts
                         };
-                        match open_reported(&share, path, stream, create, false).await {
+                        match open_reported(&share, path, stream, create, false, None).await {
                             Ok(opened) => break (None, Some(opened)),
                             Err(Failed::Backend(SmbError::Exists)) if tries < 2 => tries += 1,
                             Err(e) => return open_failed(e),
@@ -1201,8 +1253,30 @@ async fn attempt(
     // The open this attempt made, or the one a waiting CREATE kept.
     let (handle, action) = match opened {
         Some(opened) => opened,
-        None => match open_reported(&share, path, stream, args.opts, replaced.is_some()).await {
+        None => match open_reported(
+            &share,
+            path,
+            stream,
+            args.opts,
+            replaced.is_some(),
+            reserved.as_ref(),
+        )
+        .await
+        {
             Ok(opened) => opened,
+            Err(e)
+                if e.status() == ntstatus::STATUS_ACCESS_DENIED
+                    && args.read_only_access.is_some() =>
+            {
+                match open_if_read_only(&share, args).await {
+                    Ok(Some((handle, info))) => {
+                        observed = Some(info);
+                        (handle, OpenAction::Opened)
+                    }
+                    Ok(None) => return open_failed(e),
+                    Err(e) => return open_failed(e),
+                }
+            }
             Err(e) => {
                 // The file stays as it was, its extended attributes too.
                 if let (Some(old), Some(file)) = (&replaced, &reserved)
@@ -1216,15 +1290,32 @@ async fn attempt(
     };
 
     // Stat for the response.
-    let mut info = match handle.stat().await {
-        Ok(i) => i,
-        Err(e) => {
-            let _ = handle.close().await;
-            return fail(e.to_nt_status());
-        }
+    let mut info = match observed {
+        Some(info) => info,
+        None => match handle.stat().await {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = handle.close().await;
+                return fail(e.to_nt_status());
+            }
+        },
+    };
+    let mut sharing = args.sharing;
+    if let Some(file) = &reserved {
+        sharing.access = file.granted_access();
+    } else if action == OpenAction::Opened
+        && info.read_only
+        && !info.is_directory
+        && let Some(access) = args.read_only_access
+    {
+        sharing.access = access;
+    }
+    let opts = OpenOptions {
+        write: sharing.access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0,
+        ..args.opts
     };
     if action == OpenAction::Opened
-        && let Some(status) = read_only_refusal(&info, args.opts)
+        && let Some(status) = read_only_refusal(&info, opts, sharing.access)
     {
         let _ = handle.close().await;
         return fail(status);
@@ -1242,8 +1333,13 @@ async fn attempt(
         reserved => {
             drop(reserved);
             let overwrite = action == OpenAction::Overwritten;
-            match FileRef::register(&share, &info, path, open_request(overwrite, break_handles)) {
-                Ok((file, None)) => file,
+            match FileRef::register(&share, &info, path, open_request(sharing, overwrite)) {
+                Ok((file, None)) => {
+                    if overwrite {
+                        file.finish_overwrite();
+                    }
+                    file
+                }
                 Ok((file, Some(wait))) => {
                     let reserved = Reserved {
                         file,
@@ -1337,7 +1433,7 @@ async fn attempt(
         DurableAsk::V2(request) => Some(Durability {
             create_guid: Some(request.create_guid),
             timeout: v2_timeout(request.timeout_ms, server.durable.timeout),
-            replay_eligible: args.open_access & REPLAYABLE_ACCESS != 0,
+            replay_eligible: file.granted_access() & REPLAYABLE_ACCESS != 0,
         }),
         _ => None,
     };
@@ -1357,12 +1453,6 @@ async fn attempt(
     };
     if let Some((reg, _)) = &durable {
         file.mark_durable(&server.durable, reg.id());
-    }
-    // An overwrite that took the file's place in the table before the
-    // backend truncated it broke the leases then; one granted since breaks
-    // now, so it does not keep the old contents cached.
-    if action == OpenAction::Overwritten {
-        file.break_leases(Trigger::Open { overwrite: true });
     }
 
     // A stream created on a file leaves the file's attributes alone.
@@ -1407,7 +1497,7 @@ async fn attempt(
     let open = Open {
         file_id,
         handle: Some(handle),
-        granted_access: args.open_access,
+        granted_access: file.granted_access(),
         is_directory: info.is_directory && stream.is_none(),
         on_stream: stream.is_some(),
         delete_on_close: args.delete_on_close,
@@ -1457,6 +1547,7 @@ async fn open_reported(
     stream: Option<&StreamName>,
     opts: OpenOptions,
     eas_replaced: bool,
+    reserved: Option<&FileRef>,
 ) -> Result<(Box<dyn Handle>, OpenAction), Failed> {
     let names = if opts.directory {
         FILE_NOTIFY_CHANGE_DIR_NAME
@@ -1474,6 +1565,11 @@ async fn open_reported(
     let expected = may_create.then(|| share.watches.expect(&added, None));
     let (created, opened) = backend_open(share, path, stream, opts).await;
     let action = opened.as_ref().ok().map(|(_, action)| *action);
+    if opened.is_ok()
+        && let Some(file) = reserved
+    {
+        file.finish_overwrite();
+    }
     let heard = share.named_streams && !share.watches.is_empty();
     // An overwrite of the file reports the removal of each of its named
     // streams first, but for those whose deletion was reported already.
@@ -1713,7 +1809,38 @@ async fn backend_open(
     }
 }
 
-fn read_only_refusal(info: &FileInfo, opts: OpenOptions) -> Option<u32> {
+const READ_ONLY_DENIED: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD;
+
+/// Keep the read handle when the file cannot grant data writes. Only the
+/// full grant can create a missing file or open a writable one.
+async fn open_if_read_only(
+    share: &ShareBindings,
+    args: &CreateArgs,
+) -> Result<Option<(Box<dyn Handle>, FileInfo)>, Failed> {
+    let opts = OpenOptions {
+        intent: OpenIntent::Open,
+        write: false,
+        ..args.opts
+    };
+    let (handle, _) = match backend_open(share, &args.path, args.stream.as_ref(), opts)
+        .await
+        .1
+    {
+        Ok(opened) => opened,
+        Err(e) if e.is_missing() && args.intent == OpenIntent::OpenOrCreate => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match handle.stat().await {
+        Ok(info) if info.read_only && !info.is_directory => Ok(Some((handle, info))),
+        result => {
+            let _ = handle.close().await;
+            result?;
+            Ok(None)
+        }
+    }
+}
+
+fn read_only_refusal(info: &FileInfo, opts: OpenOptions, access: u32) -> Option<u32> {
     if !info.read_only {
         return None;
     }
@@ -1724,7 +1851,8 @@ fn read_only_refusal(info: &FileInfo, opts: OpenOptions) -> Option<u32> {
         opts.intent,
         OpenIntent::Truncate | OpenIntent::OverwriteOrCreate
     );
-    (!info.is_directory && (opts.write || overwrite)).then_some(ntstatus::STATUS_ACCESS_DENIED)
+    (!info.is_directory && (opts.write || overwrite || access & READ_ONLY_DENIED != 0))
+        .then_some(ntstatus::STATUS_ACCESS_DENIED)
 }
 
 /// Why the share refuses to open the named stream `stream` of the file
@@ -1746,9 +1874,13 @@ fn stream_refusal(
     {
         return Some(Failed::Refused(ntstatus::STATUS_DELETE_PENDING));
     }
-    let writes = opts.write || !matches!(opts.intent, OpenIntent::Open | OpenIntent::OpenOrCreate);
-    if info.read_only && !info.is_directory && writes {
-        return Some(Failed::Refused(ntstatus::STATUS_ACCESS_DENIED));
+    if info.read_only && !info.is_directory {
+        if opts.delete_on_close {
+            return Some(Failed::Refused(ntstatus::STATUS_CANNOT_DELETE));
+        }
+        if opts.write || !matches!(opts.intent, OpenIntent::Open | OpenIntent::OpenOrCreate) {
+            return Some(Failed::Refused(ntstatus::STATUS_ACCESS_DENIED));
+        }
     }
     None
 }
@@ -1858,25 +1990,13 @@ async fn reserve_existing(
         Err(e) if e.is_missing() => return Ok(Probe::Missing(e)),
         Err(e) => return Err(e.status().into()),
     };
-    let dropped = |info: &FileInfo, asked: u32| {
-        info.attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) & !asked != 0
-    };
     let result = match handle.stat().await {
-        Ok(info) if checks.attributes.is_some_and(|asked| dropped(&info, asked)) => {
-            Err(ntstatus::STATUS_ACCESS_DENIED.into())
-        }
-        Ok(info) if let Some(status) = read_only_refusal(&info, opts) => Err(status.into()),
-        Ok(info) => {
-            let needed = if checks.no_ea_knowledge {
-                refuse_needed_eas(handle.as_ref()).await
-            } else {
-                Ok(())
-            };
-            needed
-                .map_err(Refused::from)
-                .and_then(|()| FileRef::register(share, &info, path, req))
-                .map(|(file, wait)| Probe::Reserved(file, wait))
-        }
+        Ok(info) => checks
+            .validate(handle.as_ref(), &info, opts, req.sharing.access)
+            .await
+            .map_err(Refused::from)
+            .and_then(|()| FileRef::register(share, &info, path, req))
+            .map(|(file, wait)| Probe::Reserved(file, wait)),
         Err(e) => Err(e.to_nt_status().into()),
     };
     let _ = handle.close().await;
@@ -1893,6 +2013,28 @@ struct Checks {
     /// itself, which has to ask for HIDDEN and SYSTEM again where the file
     /// has them (MS-FSA 2.1.5.1.2).
     attributes: Option<u32>,
+}
+
+impl Checks {
+    async fn validate(
+        self,
+        handle: &dyn Handle,
+        info: &FileInfo,
+        opts: OpenOptions,
+        access: u32,
+    ) -> Result<(), u32> {
+        let protected = info.attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        if self.attributes.is_some_and(|asked| protected & !asked != 0) {
+            return Err(ntstatus::STATUS_ACCESS_DENIED);
+        }
+        if let Some(status) = read_only_refusal(info, opts, access) {
+            return Err(status);
+        }
+        if self.no_ea_knowledge {
+            refuse_needed_eas(handle).await?;
+        }
+        Ok(())
+    }
 }
 
 /// STATUS_ACCESS_DENIED for a file that has an extended attribute with
@@ -2164,22 +2306,20 @@ async fn apply_attributes(handle: &dyn Handle, attributes: u32, path: &SmbPath) 
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
-    use tokio::sync::{Notify, RwLock, Semaphore};
+    use tokio::sync::{Notify, Semaphore};
 
     use super::*;
     use crate::backend::{BackendCapabilities, ShareBackend};
-    use crate::builder::Access;
-    use crate::conn::state::{Session, TreeConnect};
     use crate::error::SmbResult;
-    use crate::proto::auth::ntlm::Identity;
     use crate::proto::header::{Command, HeaderTail};
+    use crate::tests::faulty::Faulty;
     use crate::tests::memfs::MemFsBackend;
     use crate::{Share, SmbServer};
 
     /// Memory backend whose truncating opens tell `waiting` they have
     /// arrived and then wait for a permit from `go`.
     struct HoldTruncate {
-        inner: MemFsBackend,
+        inner: Faulty<MemFsBackend>,
         waiting: Arc<Notify>,
         go: Arc<Semaphore>,
     }
@@ -2191,7 +2331,10 @@ mod tests {
             path: &SmbPath,
             opts: OpenOptions,
         ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-            if opts.intent == OpenIntent::Truncate {
+            if matches!(
+                opts.intent,
+                OpenIntent::Truncate | OpenIntent::OverwriteOrCreate
+            ) {
                 self.waiting.notify_one();
                 self.go.acquire().await.expect("gate").forget();
             }
@@ -2236,6 +2379,33 @@ mod tests {
         req.write_to(&mut body)
             .expect("encoding into a Vec cannot fail");
         body
+    }
+
+    #[tokio::test]
+    async fn maximum_allowed_opens_a_writable_file_once() {
+        use crate::tests::peer::{Peer, status};
+
+        let files = MemFsBackend::new().with_file("f.txt", b"keep");
+        let backend = Faulty::new(files.clone());
+        let state = SmbServer::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .share(Share::new("home", backend.clone()).public())
+            .build()
+            .unwrap()
+            .state();
+        let mut peer = Peer::new(&state, false).await;
+        let mut body = create_body("f.txt", FILE_OPEN);
+        body[24..28].copy_from_slice(&MAXIMUM_ALLOWED.to_le_bytes());
+        let (_, reply) = peer.request(&state, Command::Create, &body).await;
+        assert_eq!(status(&reply), 0);
+        assert_eq!(backend.opens(), 1);
+        peer.drop_connection(&state).await;
+
+        backend.fail_open(1, |_, opts| opts.write, SmbError::AccessDenied);
+        let mut peer = Peer::new(&state, false).await;
+        let (_, reply) = peer.request(&state, Command::Create, &body).await;
+        assert_eq!(status(&reply), ntstatus::STATUS_ACCESS_DENIED);
+        assert_eq!(files.open_handles(), 0);
     }
 
     #[tokio::test]
@@ -2399,84 +2569,167 @@ mod tests {
 
     #[tokio::test]
     async fn a_truncating_create_holds_the_file_while_the_backend_truncates() {
+        use crate::access_mask::FILE_READ_ATTRIBUTES;
+        use std::time::Duration;
+
+        for (disposition, access, lease) in [
+            (FILE_OVERWRITE, FILE_READ_DATA | FILE_WRITE_DATA, false),
+            (FILE_OVERWRITE, FILE_READ_ATTRIBUTES, false),
+            (FILE_OVERWRITE, FILE_READ_ATTRIBUTES, true),
+            (FILE_SUPERSEDE, FILE_READ_ATTRIBUTES, false),
+            (FILE_SUPERSEDE, FILE_READ_ATTRIBUTES, true),
+        ] {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                check_truncate(disposition, access, lease, false),
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            check_truncate(FILE_OVERWRITE, FILE_WRITE_DATA, false, true),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn check_truncate(disposition: u32, access: u32, lease: bool, fail_stat: bool) {
+        use crate::proto::messages::LeaseBreakNotification;
+        use crate::tests::peer::Peer;
+
         let waiting = Arc::new(Notify::new());
         let go = Arc::new(Semaphore::new(0));
+        let files = MemFsBackend::new().with_file("f.txt", b"precious");
+        let faults = Faulty::new(files.clone());
         let backend = HoldTruncate {
-            inner: MemFsBackend::new().with_file("f.txt", b"precious"),
+            inner: faults.clone(),
             waiting: Arc::clone(&waiting),
             go: Arc::clone(&go),
         };
-        let server = SmbServer::builder()
+        let state = SmbServer::builder()
             .listen("127.0.0.1:0".parse().unwrap())
-            .share(Share::new("s", backend).public())
+            .share(Share::new("home", backend).public())
             .build()
+            .unwrap()
+            .state();
+        let share = state.find_share("home").await.unwrap();
+        let creator = Peer::new(&state, false).await;
+        let mut other = Peer::new(&state, false).await;
+        let path: SmbPath = "f.txt".parse().unwrap();
+        let info = FileInfo::new("f.txt");
+        let reader = |share_mode| {
+            FileRef::register(
+                &share,
+                &info,
+                &path,
+                Sharing {
+                    access: FILE_READ_DATA,
+                    share: share_mode,
+                }
+                .into(),
+            )
+        };
+        let cached = |key| {
+            let req = LeaseRequest {
+                id: LeaseId {
+                    client: Uuid::nil(),
+                    key: [key; 16],
+                },
+                state: LeaseState::RWH,
+                version: LeaseVersion::V1,
+                epoch: 0,
+                parent: None,
+            };
+            let binding = state.leases.acquire(req.id, &share, &path, None).unwrap();
+            let (mut file, wait) = FileRef::register(
+                &share,
+                &info,
+                &path,
+                OpenRequest {
+                    sharing: Sharing {
+                        access: FILE_READ_DATA,
+                        share: 7,
+                    },
+                    lease: Some(req.id),
+                    owner: Arc::downgrade(&other.conn.outbound),
+                    ..OpenRequest::default()
+                },
+            )
             .unwrap();
-        let state = server.state();
-        let share = state.find_share("s").await.unwrap();
-        let conn = Arc::new(Connection::new(
-            state.config.server_guid,
-            state.config.max_read_size,
-            state.config.max_write_size,
-        ));
-        let session = Session::new(Identity::Anonymous, [0; 16], [0; 16], false, None);
-        let tree = TreeConnect::new(1, Arc::clone(&share), Access::ReadWrite);
-        session
-            .trees
-            .write()
-            .await
-            .insert(1, Arc::new(RwLock::new(tree)));
-        conn.sessions
-            .write()
-            .await
-            .insert(1, Arc::new(RwLock::new(session)));
-
+            assert!(wait.is_none());
+            let (granted, _) = state
+                .leases
+                .grant(binding, &mut file, &req, LeaseState::RWH)
+                .unwrap();
+            (file, granted.state)
+        };
+        let held = lease.then(|| {
+            let (file, granted) = cached(1);
+            assert_eq!(granted, LeaseState::RWH);
+            file
+        });
         let hdr = Smb2Header {
             command: Command::Create,
             tail: HeaderTail::sync(1),
             session_id: 1,
             ..Smb2Header::default()
         };
-        let body = create_body("f.txt", FILE_OVERWRITE);
-        let truncating = tokio::spawn({
-            let state = Arc::clone(&state);
-            let conn = Arc::clone(&conn);
-            async move {
-                match handle(&state, &conn, &hdr, &body, 0).await {
-                    Outcome::Done(response) => response.status,
-                    Outcome::Pending(_) => panic!("the CREATE waits"),
+        let mut body = create_body("f.txt", disposition);
+        body[24..28].copy_from_slice(&access.to_le_bytes());
+        let truncating = async {
+            match handle(&state, &creator.conn, &hdr, &body, 0).await {
+                Outcome::Done(response) => {
+                    assert!(!lease);
+                    response.status
+                }
+                Outcome::Pending(pending) => {
+                    assert!(lease);
+                    drop(held);
+                    pending.work.await.status
                 }
             }
-        });
-        waiting.notified().await;
-
-        // Another connection's exclusive open arrives while the backend
-        // truncates.
-        let path: SmbPath = "f.txt".parse().unwrap();
-        let (probe, _) = share
-            .backend
-            .open(&path, OpenOptions::default())
-            .await
-            .unwrap();
-        let info = probe.stat().await.unwrap();
-        let exclusive = FileRef::register(
-            &share,
-            &info,
-            &path,
-            Sharing {
-                access: FILE_READ_DATA,
-                share: 0,
+        };
+        let during = async {
+            waiting.notified().await;
+            assert_eq!(files.contents("f.txt").unwrap(), b"precious");
+            for mode in [0, FILE_SHARE_READ] {
+                assert_eq!(
+                    reader(mode).err().map(|r| r.status),
+                    Some(ntstatus::STATUS_SHARING_VIOLATION)
+                );
             }
-            .into(),
-        );
-        assert_eq!(
-            exclusive.err().map(|r| r.status),
-            Some(ntstatus::STATUS_SHARING_VIOLATION)
-        );
-
-        go.add_permits(1);
-        assert_eq!(truncating.await.unwrap(), ntstatus::STATUS_SUCCESS);
-        assert_eq!(probe.stat().await.unwrap().end_of_file, 0);
+            let (file, granted) = cached(2);
+            assert_eq!(granted, LeaseState::RH);
+            if fail_stat {
+                faults.fail_stat(1, std::io::Error::other("stat failed").into());
+            }
+            go.add_permits(1);
+            file
+        };
+        let (status, intervening) = tokio::join!(truncating, during);
+        assert_eq!(files.contents("f.txt").unwrap(), b"");
+        if lease {
+            other.rx.try_recv().expect("initial lease break");
+        }
+        let frame = other.rx.try_recv().expect("intervening lease break");
+        let (_, body) = Smb2Header::parse(&frame).unwrap();
+        let notice = LeaseBreakNotification::parse(body).unwrap();
+        assert_eq!((notice.lease_key, notice.new_lease_state), ([2; 16], 0));
+        drop(intervening);
+        if fail_stat {
+            assert_eq!(status, ntstatus::STATUS_UNEXPECTED_IO_ERROR);
+            assert_eq!(files.open_handles(), 0);
+            assert!(reader(0).is_ok());
+            return;
+        }
+        assert_eq!(status, ntstatus::STATUS_SUCCESS);
+        if access == crate::access_mask::FILE_READ_ATTRIBUTES {
+            assert!(reader(FILE_SHARE_READ).is_ok());
+            assert_eq!(cached(3).1, LeaseState::RWH);
+        }
     }
+
     /// A memory backend that claims named streams and opens none.
     struct NoStreams(MemFsBackend);
 

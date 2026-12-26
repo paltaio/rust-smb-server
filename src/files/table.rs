@@ -171,6 +171,7 @@ struct FileState {
 
 struct OpenEntry {
     id: u64,
+    /// Includes access needed to truncate until the backend finishes.
     sharing: Sharing,
     path: SmbPath,
     /// The named stream the open is on; `None` for the default stream or
@@ -180,10 +181,9 @@ struct OpenEntry {
     lease: Option<LeaseId>,
     /// The connection the open belongs to, where breaks of its lease go.
     owner: Weak<Outbound>,
-    /// Sharing to recheck after a write lease break, including any access
-    /// needed only to truncate the file. While waiting, the open blocks
-    /// write caching but takes no part in other opens' sharing checks.
-    waiting: Option<Sharing>,
+    /// A waiting open blocks write caching but takes no part in other
+    /// opens' sharing checks until it passes its own checks again.
+    waiting: bool,
     /// Set on a durable open.
     durable: Option<DurableMark>,
 }
@@ -486,7 +486,7 @@ impl FileState {
         if self
             .opens
             .iter()
-            .any(|e| e.waiting.is_none() && e.conflicts_with(sharing, stream))
+            .any(|e| !e.waiting && e.conflicts_with(sharing, stream))
         {
             return Err(ntstatus::STATUS_SHARING_VIOLATION);
         }
@@ -612,6 +612,15 @@ impl FileState {
             }
         }
         owners
+    }
+
+    fn break_others(&mut self, id: u64, trigger: Trigger) -> Notices {
+        let Some(entry) = self.entry(id) else {
+            return Notices::default();
+        };
+        let (exempt, stream) = (entry.lease, entry.stream.clone());
+        self.break_for(trigger, exempt, On::Stream(stream.as_ref()))
+            .0
     }
 
     /// Breaks every lease `on` reaches but `exempt` that `trigger`
@@ -768,15 +777,16 @@ impl FileState {
         })
     }
 
-    /// Whether a lease `on` reaches other than `exempt` still caches
-    /// writes while a break of it is in progress.
-    fn write_break_pending(&self, exempt: Option<LeaseId>, on: On<'_>) -> bool {
-        self.leases.iter().any(|l| {
-            Some(l.id) != exempt
-                && on.reaches(l.stream.as_ref())
-                && l.breaking.is_some()
-                && l.state.contains(LeaseState::W)
-        })
+    fn write_break_wait(&self, entry: &OpenEntry) -> Option<BreakWait> {
+        self.leases
+            .iter()
+            .any(|l| {
+                Some(l.id) != entry.lease
+                    && same_stream(l.stream.as_ref(), entry.stream.as_ref())
+                    && l.breaking.is_some()
+                    && l.state.contains(LeaseState::W)
+            })
+            .then(|| self.wait())
     }
 
     /// Wakes operations waiting on the file.
@@ -1086,6 +1096,7 @@ pub(crate) struct FileRef {
     share: Arc<ShareBindings>,
     node: Arc<FileNode>,
     id: u64,
+    granted_access: u32,
     /// The binding of this open's lease, released after the entry leaves
     /// the table.
     lease: Option<LeaseRef>,
@@ -1156,12 +1167,12 @@ impl FileRef {
         let id = table.next_open.fetch_add(1, Ordering::Relaxed);
         state.opens.push(OpenEntry {
             id,
-            sharing: req.sharing,
+            sharing: admission,
             path: path.clone(),
             stream: req.stream.clone(),
             lease: req.lease,
             owner: req.owner,
-            waiting: None,
+            waiting: false,
             durable: None,
         });
         let (notices, wait) = if !req.overwrite && stat_only(req.sharing.access) {
@@ -1173,7 +1184,7 @@ impl FileRef {
             let on = On::Stream(req.stream.as_ref());
             let (notices, waits) = state.break_for(trigger, req.lease, on);
             if waits && let Some(entry) = state.opens.last_mut() {
-                entry.waiting = Some(admission);
+                entry.waiting = true;
             }
             (notices, waits.then(|| state.wait()))
         };
@@ -1184,10 +1195,47 @@ impl FileRef {
             share: Arc::clone(share),
             node,
             id,
+            granted_access: req.sharing.access,
             lease: None,
             released: false,
         };
         Ok((file, wait))
+    }
+
+    pub(crate) fn granted_access(&self) -> u32 {
+        self.granted_access
+    }
+
+    pub(crate) fn downgrade_access(&mut self, access: u32) {
+        self.granted_access &= access;
+        if let Some(entry) = self.node.state().opens.iter_mut().find(|e| e.id == self.id) {
+            entry.sharing.access = self.granted_access;
+        }
+    }
+
+    /// A reader can cache the old contents while the backend truncates.
+    pub(crate) fn finish_overwrite(&self) {
+        let notices = {
+            let mut state = self.node.state();
+            if let Some(entry) = state.opens.iter_mut().find(|e| e.id == self.id) {
+                entry.sharing.access = self.granted_access;
+            }
+            state.break_others(self.id, Trigger::Open { overwrite: true })
+        };
+        drop(notices);
+    }
+
+    pub(crate) fn has_name(&self, path: &SmbPath, stream: Option<&StreamName>) -> bool {
+        let state = self.node.state();
+        state.entry(self.id).is_some_and(|entry| {
+            same_path(&entry.path, path, state.case_sensitive)
+                && same_stream(entry.stream.as_ref(), stream)
+        })
+    }
+
+    pub(crate) fn write_break_wait(&self) -> Option<BreakWait> {
+        let state = self.node.state();
+        state.write_break_wait(state.entry(self.id)?)
     }
 
     /// Ends the wait of a CREATE that waited for other clients to give up
@@ -1200,15 +1248,15 @@ impl FileRef {
         let Some(entry) = state.entry(self.id) else {
             return Err(ntstatus::STATUS_FILE_CLOSED);
         };
-        let Some(admission) = entry.waiting else {
+        if !entry.waiting {
             return Ok(None);
-        };
-        if state.write_break_pending(entry.lease, On::Stream(entry.stream.as_ref())) {
-            return Ok(Some(state.wait()));
         }
-        state.admit(&entry.path, admission, entry.stream.as_ref())?;
+        if let Some(wait) = state.write_break_wait(entry) {
+            return Ok(Some(wait));
+        }
+        state.admit(&entry.path, entry.sharing, entry.stream.as_ref())?;
         if let Some(entry) = state.opens.iter_mut().find(|e| e.id == self.id) {
-            entry.waiting = None;
+            entry.waiting = false;
         }
         Ok(None)
     }
@@ -1252,7 +1300,7 @@ impl FileRef {
             .filter(|e| here(&e.stream))
             .map(|e| OpenView {
                 lease: e.lease,
-                stat_only: stat_only(e.waiting.unwrap_or(e.sharing).access),
+                stat_only: stat_only(e.sharing.access),
             })
             .collect();
         let leases: Vec<(LeaseId, LeaseState)> = state
@@ -1420,18 +1468,7 @@ impl FileRef {
     /// it conflicts with: every lease of the stream but the one this open
     /// holds, whichever client holds it.
     pub(crate) fn break_leases(&self, trigger: Trigger) {
-        let notices = {
-            let mut state = self.node.state();
-            match state.entry(self.id) {
-                Some(entry) => {
-                    let (exempt, stream) = (entry.lease, entry.stream.clone());
-                    state
-                        .break_for(trigger, exempt, On::Stream(stream.as_ref()))
-                        .0
-                }
-                None => Notices::default(),
-            }
-        };
+        let notices = self.node.state().break_others(self.id, trigger);
         drop(notices);
     }
 
@@ -1577,7 +1614,7 @@ impl FileRef {
         !state
             .opens
             .iter()
-            .any(|e| e.id != self.id && e.waiting.is_none() && e.conflicts_with(sharing, None))
+            .any(|e| e.id != self.id && !e.waiting && e.conflicts_with(sharing, None))
     }
 
     /// Moves the opens on the stream `from` of the file, their byte-range

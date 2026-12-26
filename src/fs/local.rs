@@ -3885,6 +3885,38 @@ pub(super) mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn finish_file_open_checks_readonly_mode_on_the_open_descriptor() {
+        use rustix::fs::{Mode, OFlags, fchmod, open};
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tempdir().unwrap();
+        let path = td.path().join("f");
+        std::fs::write(&path, b"keep").unwrap();
+        for (action, write, denied) in [
+            (OpenAction::Opened, true, true),
+            (OpenAction::Opened, false, false),
+            (OpenAction::Overwritten, false, true),
+            (OpenAction::Created, true, false),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let fd = open(&path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty()).unwrap();
+            fchmod(&fd, Mode::from_raw_mode(0o444)).unwrap();
+            let opts = OpenOptions {
+                write,
+                ..opts_open_ro()
+            };
+            let result = finish_file_open(&fd, opts, action);
+            if denied {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_opened_file_is_left_in_blocking_mode() {
         let td = tempdir().unwrap();

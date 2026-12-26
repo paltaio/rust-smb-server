@@ -31,7 +31,7 @@ pub(crate) fn check_fsync(fail_next: &std::sync::atomic::AtomicBool) -> std::io:
 
 /// Wraps `inner` and fails chosen opens, unlinks, renames, writes, flushes,
 /// truncates, closes, listings and stats, and cuts reads and writes short. The
-/// unlink, rename, flush, close and stat faults exist with the `encryption`
+/// unlink, rename, flush and close faults exist with the `encryption`
 /// feature.
 ///
 /// A fault hits the nth call from the moment it is set and then clears. A
@@ -259,7 +259,6 @@ impl<B: ShareBackend> Faulty<B> {
 
     /// Fails the `nth` `stat` of a handle from now (1 is the next one) with
     /// `error`.
-    #[cfg(feature = "encryption")]
     pub(crate) fn fail_stat(&self, nth: usize, error: SmbError) {
         self.state.lock().unwrap().stat_fault = Some(Fault::new(nth, error));
     }

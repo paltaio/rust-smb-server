@@ -439,6 +439,94 @@ async fn server(files: &MemFsBackend) -> Arc<ServerState> {
 }
 
 #[tokio::test]
+async fn a_waiting_overwrite_rechecks_a_renamed_stream() {
+    let files = MemFsBackend::new()
+        .with_file("f", b"base")
+        .with_stream("f", "s", b"original");
+    let state = server_on(Share::new("home", files.clone()).public());
+    let mut a = Client::new(&state, 1).await;
+    let mut b = Client::new(&state, 2).await;
+    let held = a
+        .open(
+            Create::new("f:s")
+                .access(RW | DELETE, SHARE_ALL)
+                .lease(1, RWH),
+        )
+        .await;
+    assert_eq!(lease(&held), Some(RWH));
+    let overwrite = Create {
+        disposition: FILE_OVERWRITE_IF,
+        ..Create::new("f:s")
+    };
+    // Resume the pending CREATE only after both stream names are in place.
+    let (_, frame) = b.peer.message(Command::Create, &overwrite.body());
+    let pending = crate::dispatch::dispatch_frame(&state, &b.peer.conn, &frame)
+        .await
+        .unwrap();
+    assert_eq!(status(&pending.bytes), ntstatus::STATUS_PENDING);
+    drop(pending.after_send);
+    a.breaks(1, RWH, 0).await;
+    assert_eq!(a.set_info(held.file_id, RENAME, rename_to(":t")).await, 0);
+    let new = a
+        .open(Create {
+            disposition: FILE_CREATE,
+            share: 0,
+            ..Create::new("f:s")
+        })
+        .await;
+    assert_eq!(a.write(new.file_id, b"replacement").await, 0);
+    a.close(held.file_id).await;
+    pending
+        .continuation
+        .unwrap()
+        .run(state, Arc::clone(&b.peer.conn))
+        .await;
+    assert_eq!(b.finish().await.0, ntstatus::STATUS_SHARING_VIOLATION);
+    assert_eq!(files.stream_contents("f", "s").unwrap(), b"replacement");
+    assert_eq!(files.stream_contents("f", "t").unwrap(), b"original");
+    a.close(new.file_id).await;
+}
+
+#[tokio::test]
+async fn a_waiting_overwrite_rechecks_hidden_system_and_required_eas() {
+    use crate::backend::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+    use crate::ea::Ea;
+
+    const FILE_NO_EA_KNOWLEDGE: u32 = 0x200;
+    for attribute in [
+        Some(FILE_ATTRIBUTE_HIDDEN),
+        Some(FILE_ATTRIBUTE_SYSTEM),
+        None,
+    ] {
+        let files = MemFsBackend::new().with_file("f", b"original");
+        let state = server_on(Share::new("home", files.clone()).public());
+        let mut a = Client::new(&state, 1).await;
+        let mut b = Client::new(&state, 2).await;
+        let held = a.open(Create::new("f").lease(1, RWH)).await;
+        b.create_waiting(Create {
+            disposition: FILE_OVERWRITE_IF,
+            options: FILE_NO_EA_KNOWLEDGE,
+            ..Create::new("f")
+        })
+        .await;
+        a.breaks(1, RWH, 0).await;
+        if let Some(attribute) = attribute {
+            files.clone().with_attributes("f", attribute);
+        } else {
+            let mut ea = Ea::new("required", b"value");
+            ea.needed = true;
+            files.clone().with_ea("f", ea);
+        }
+        a.close(held.file_id).await;
+        assert_eq!(b.finish().await.0, ntstatus::STATUS_ACCESS_DENIED);
+        assert_eq!(files.contents("f").unwrap(), b"original");
+        if attribute.is_none() {
+            assert!(files.eas("f")[0].needed);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_stream_open_gets_a_lease_bound_to_its_stream() {
     let files = MemFsBackend::new();
     let state = server(&files).await;

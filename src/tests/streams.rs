@@ -927,13 +927,15 @@ async fn a_read_only_file_keeps_its_streams() {
         ntstatus::STATUS_CANNOT_DELETE
     );
     a.close(s).await;
-    let doomed = Create::new("f.txt:s")
-        .access(DELETE | READ, SHARE_ALL)
-        .options(FILE_DELETE_ON_CLOSE);
-    assert_eq!(
-        a.create(doomed).await.err(),
-        Some(ntstatus::STATUS_CANNOT_DELETE)
-    );
+    for access in [READ, crate::access_mask::FILE_WRITE_DATA] {
+        let doomed = Create::new("f.txt:s")
+            .access(DELETE | access, SHARE_ALL)
+            .options(FILE_DELETE_ON_CLOSE);
+        assert_eq!(
+            a.create(doomed).await.err(),
+            Some(ntstatus::STATUS_CANNOT_DELETE)
+        );
+    }
 
     // The attribute keeps every stream from being written or made.
     let refused = [

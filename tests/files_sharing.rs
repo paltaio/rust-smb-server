@@ -12,6 +12,8 @@ use smb_server::{ShareBackend, ntstatus};
 use tempfile::tempdir;
 use tokio::sync::Semaphore;
 
+const FILE_DELETE_CHILD: u32 = 0x40;
+
 #[tokio::test]
 async fn exclusive_open_refuses_other_opens() {
     let td = tempdir().unwrap();
@@ -164,6 +166,188 @@ async fn readonly_enforced_under_root_and_new_create() {
     assert_eq!(std::fs::read(td.path().join("new.txt")).unwrap(), b"fresh");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_maximum_allowed_grants_only_available_rights() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    let td = tempdir().unwrap();
+    let path = td.path().join("f.txt");
+    std::fs::write(&path, b"keep").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let server = Server::public(local(td.path())).await;
+    let mut c = server.client().await;
+    let mut request = Create {
+        name: "f.txt",
+        access: MAXIMUM_ALLOWED,
+        ..Create::default()
+    };
+    CreateContext::encode_chain(
+        &[CreateContext {
+            name: CreateContext::NAME_MXAC.to_vec(),
+            data: Vec::new(),
+        }],
+        &mut request.contexts,
+    )
+    .unwrap();
+
+    let expected = FILE_ALL_ACCESS & !(FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD);
+    for disposition in [FILE_OPEN, FILE_OPEN_IF] {
+        let opened = c
+            .create(Create {
+                disposition,
+                ..request.clone()
+            })
+            .await
+            .unwrap();
+        let answers = CreateContext::parse_chain(&opened.create_contexts).unwrap();
+        assert_eq!(answers[0].name, CreateContext::NAME_MXAC);
+        assert_eq!(answers[0].data[4..], expected.to_le_bytes());
+        let id = opened.file_id;
+        assert_eq!(c.read(id, 0, 4).await.unwrap(), b"keep");
+        assert_eq!(
+            c.write(id, 0, b"lost").await,
+            Err(ntstatus::STATUS_ACCESS_DENIED)
+        );
+        assert_eq!(
+            c.query_file_info(id, FILE_ACCESS_INFORMATION)
+                .await
+                .unwrap(),
+            expected.to_le_bytes()
+        );
+        c.close(id).await;
+    }
+    for access in [FILE_DELETE_CHILD, FILE_READ_DATA | FILE_DELETE_CHILD] {
+        assert_eq!(
+            c.open("f.txt", access, SHARE_ALL).await,
+            Err(ntstatus::STATUS_ACCESS_DENIED)
+        );
+    }
+    for access in [
+        FILE_WRITE_DATA,
+        FILE_APPEND_DATA,
+        FILE_DELETE_CHILD,
+        GENERIC_WRITE,
+        GENERIC_ALL,
+    ] {
+        assert_eq!(
+            c.open("f.txt", MAXIMUM_ALLOWED | access, SHARE_ALL).await,
+            Err(ntstatus::STATUS_ACCESS_DENIED)
+        );
+    }
+    for disposition in [FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE] {
+        assert_eq!(
+            c.create(Create {
+                disposition,
+                ..request.clone()
+            })
+            .await
+            .unwrap_err(),
+            ntstatus::STATUS_ACCESS_DENIED
+        );
+    }
+    assert_eq!(std::fs::read(path).unwrap(), b"keep");
+
+    let new = c
+        .create(Create {
+            name: "new.txt",
+            disposition: FILE_OPEN_IF,
+            ..request
+        })
+        .await
+        .unwrap()
+        .file_id;
+    assert_eq!(c.write(new, 0, b"fresh").await, Ok(5));
+    assert_eq!(
+        c.query_file_info(new, FILE_ACCESS_INFORMATION)
+            .await
+            .unwrap(),
+        FILE_ALL_ACCESS.to_le_bytes()
+    );
+    c.close(new).await;
+}
+
+#[tokio::test]
+async fn readonly_during_a_lease_break_reduces_maximum_allowed() {
+    for (disposition, access) in [
+        (FILE_OPEN, MAXIMUM_ALLOWED),
+        (FILE_OPEN_IF, MAXIMUM_ALLOWED),
+        (FILE_OPEN, FILE_WRITE_DATA),
+    ] {
+        let td = tempdir().unwrap();
+        std::fs::write(td.path().join("f.txt"), b"keep").unwrap();
+        let server = Server::public(local(td.path())).await;
+        let mut a = server.client().await;
+        let mut b = server.client().await;
+        let reader = Create {
+            access: FILE_READ_DATA | FILE_WRITE_ATTRIBUTES,
+            ..leased("f.txt", rqls_v1([1; 16], RWH))
+        };
+        let held = a.create(reader.clone()).await.unwrap();
+        assert_eq!(lease_reply(&held).unwrap().state, RWH);
+        let request = Create {
+            name: "f.txt",
+            access,
+            disposition,
+            ..Create::default()
+        };
+        let mid = b.send_no_wait(Command::Create, &request.body()).await;
+        let notice = a.next_break(Duration::from_secs(5)).await.unwrap();
+        let mut basic = vec![0; 40];
+        basic[32..36].copy_from_slice(&FILE_ATTRIBUTE_READONLY.to_le_bytes());
+        assert_eq!(
+            a.set_info(held.file_id, FILE_BASIC_INFORMATION, basic)
+                .await,
+            0
+        );
+        // The sharing check on resume must use the reduced grant.
+        let second = if disposition == FILE_OPEN_IF {
+            Some(
+                a.create(Create {
+                    share: SHARE_READ | SHARE_DELETE,
+                    ..reader
+                })
+                .await
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+        assert_eq!(a.ack(notice.lease_key, 0).await, 0);
+        let (status, body) = b.recv(mid, Command::Create).await;
+        a.close(held.file_id).await;
+        if let Some(second) = second {
+            a.close(second.file_id).await;
+        }
+        if access == FILE_WRITE_DATA {
+            assert_eq!(status, ntstatus::STATUS_ACCESS_DENIED);
+            continue;
+        }
+        assert_eq!(status, 0);
+        let id = CreateResponse::parse(&body).unwrap().file_id;
+        let expected = FILE_ALL_ACCESS & !(FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD);
+        assert_eq!(
+            b.query_file_info(id, FILE_ACCESS_INFORMATION)
+                .await
+                .unwrap(),
+            expected.to_le_bytes()
+        );
+        assert_eq!(b.read(id, 0, 4).await.unwrap(), b"keep");
+        assert_eq!(
+            b.write(id, 0, b"lost").await,
+            Err(ntstatus::STATUS_ACCESS_DENIED)
+        );
+        let other = a
+            .open("f.txt", FILE_READ_DATA, SHARE_READ | SHARE_DELETE)
+            .await
+            .unwrap();
+        a.close(other).await;
+        b.close(id).await;
+    }
+}
+
 #[tokio::test]
 async fn overwrite_implied_access_only_at_admit() {
     let td = tempdir().unwrap();
@@ -277,7 +461,14 @@ async fn overwrite_rechecks_implied_access_after_a_lease_break() {
 
 #[tokio::test]
 async fn overwrite_revalidates_after_wait() {
-    for replace in [false, true] {
+    enum Replacement {
+        Missing,
+        Exclusive,
+        Writable,
+        HardLink,
+    }
+    use Replacement::*;
+    for replacement in [Missing, Exclusive, Writable, HardLink] {
         let td = tempdir().unwrap();
         let path = td.path().join("f.txt");
         std::fs::write(&path, b"original").unwrap();
@@ -300,6 +491,7 @@ async fn overwrite_revalidates_after_wait() {
         let overwrite = Create {
             name: "f.txt",
             disposition: FILE_OVERWRITE,
+            access: RW | DELETE,
             ..Create::default()
         };
         let mid = b.send_no_wait(Command::Create, &overwrite.body()).await;
@@ -308,7 +500,12 @@ async fn overwrite_revalidates_after_wait() {
             .expect("overwrite must wait for the lease break");
         a.close(held.file_id).await;
         assert_eq!(a.rename(mover.file_id, "old.txt", false).await, 0);
-        if replace {
+        if matches!(replacement, Writable) {
+            assert_eq!(a.set_delete(mover.file_id, true).await, 0);
+        }
+        if matches!(replacement, HardLink) {
+            std::fs::hard_link(td.path().join("old.txt"), &path).unwrap();
+        } else if !matches!(replacement, Missing) {
             let new = a
                 .create(Create {
                     name: "f.txt",
@@ -319,12 +516,34 @@ async fn overwrite_revalidates_after_wait() {
                 .unwrap();
             a.write(new.file_id, 0, b"replacement").await.unwrap();
             a.close(new.file_id).await;
-            c.open("f.txt", RW, 0).await.unwrap();
+            if matches!(replacement, Exclusive) {
+                c.open("f.txt", RW, 0).await.unwrap();
+            }
         }
         a.close(mover.file_id).await;
 
-        let (status, _) = b.recv(mid, Command::Create).await;
-        if replace {
+        let (status, body) = b.recv(mid, Command::Create).await;
+        if matches!(replacement, HardLink) {
+            assert_eq!(status, 0);
+            let id = CreateResponse::parse(&body).unwrap().file_id;
+            assert_eq!(b.rename(id, "done.txt", false).await, 0);
+            b.close(id).await;
+            assert!(!path.exists());
+            assert!(td.path().join("old.txt").exists());
+            assert_eq!(std::fs::read(td.path().join("done.txt")).unwrap(), b"");
+            continue;
+        }
+        if matches!(replacement, Writable) {
+            assert_eq!(status, 0);
+            let id = CreateResponse::parse(&body).unwrap().file_id;
+            assert_eq!(std::fs::read(&path).unwrap(), b"");
+            assert_eq!(b.write(id, 0, b"new").await, Ok(3));
+            b.close(id).await;
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert!(eventually(|| !td.path().join("old.txt").exists()).await);
+            continue;
+        }
+        if matches!(replacement, Exclusive) {
             assert_eq!(status, ntstatus::STATUS_SHARING_VIOLATION);
             assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
         } else {
