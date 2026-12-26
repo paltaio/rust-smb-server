@@ -253,7 +253,7 @@ pub struct LocalFsBackend {
     /// Where deleted entries go on a volume without POSIX deletes.
     #[cfg(windows)]
     trash: Arc<super::windows_trash::Trash>,
-    /// Runs between the lookup of a path and its open.
+    /// Runs between a path lookup and the open or rename.
     #[cfg(test)]
     after_locate: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -1090,6 +1090,33 @@ fn same_parent(a: &Dir, from: &Path, b: &Dir, to: &Path) -> io::Result<bool> {
         file_key(&md).ok_or(io::ErrorKind::PermissionDenied.into())
     };
     Ok(parent_key(a, from)? == parent_key(b, to)?)
+}
+
+// Only the leaf may go to renameat2. Resolve any parent below the share
+// through Dir, which confines symlinks to the share.
+#[cfg(target_os = "linux")]
+fn rename_entry<'a>(
+    base: &Arc<Dir>,
+    path: &'a Path,
+) -> io::Result<(Arc<Dir>, &'a std::ffi::OsStr)> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Arc::new(base.open_dir(parent)?),
+        _ => Arc::clone(base),
+    };
+    Ok((dir, name))
+}
+
+#[cfg(target_os = "linux")]
+fn rename_with_fallback(
+    result: rustix::io::Result<()>,
+    fallback: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    match result {
+        Err(Errno::NOSYS | Errno::INVAL) => fallback(),
+        other => other.map_err(Into::into),
+    }
 }
 
 // A relative link can lead above its parent. Follow it from the share
@@ -2442,6 +2469,8 @@ impl ShareBackend for LocalFsBackend {
         // On Windows the target of a case-only rename is the source itself,
         // and a stat of it would open it under the target's spelling.
         let target_checked = !(cfg!(windows) && same_name);
+        #[cfg(all(test, target_os = "linux"))]
+        let after_locate = self.after_locate.clone();
 
         let result = spawn_blocking(move || -> io::Result<()> {
             let from_md = root.symlink_metadata(&from)?;
@@ -2450,6 +2479,7 @@ impl ShareBackend for LocalFsBackend {
             } else {
                 Err(io::ErrorKind::NotFound.into())
             };
+            let rename = || root.rename(&from, &to_root, &to_path);
             match to_md {
                 Ok(to_md) => {
                     let from_key = file_key(&from_md);
@@ -2502,10 +2532,29 @@ impl ShareBackend for LocalFsBackend {
                         return root.remove_file(&from);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    #[cfg(all(test, target_os = "linux"))]
+                    if let Some(f) = after_locate {
+                        f();
+                    }
+                    #[cfg(target_os = "linux")]
+                    if !replace_if_exists {
+                        use rustix::fs::{RenameFlags, renameat_with};
+                        let (src_dir, src_name) = rename_entry(&root, &from)?;
+                        let (dst_dir, dst_name) = rename_entry(&to_root, &to_path)?;
+                        let result = renameat_with(
+                            &*src_dir,
+                            src_name,
+                            &*dst_dir,
+                            dst_name,
+                            RenameFlags::NOREPLACE,
+                        );
+                        return rename_with_fallback(result, rename);
+                    }
+                }
                 Err(e) => return Err(e),
             }
-            root.rename(&from, &to_root, &to_path)
+            rename()
         })
         .await
         .map_err(join_to_io)
@@ -3516,6 +3565,63 @@ pub(super) mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, SmbError::Exists), "got {err:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn noreplace_rename_preserves_concurrent_host_file() {
+        let td = tempdir().unwrap();
+        let from = td.path().join("from");
+        let to = td.path().join("to");
+        std::fs::write(&from, "source").unwrap();
+        let backend = LocalFsBackend::new(td.path())
+            .unwrap()
+            .after_locate(move || {
+                std::fs::write(&to, "host-file").unwrap();
+            });
+
+        let result = backend.rename(&p("from"), &p("to"), false).await;
+        let contents = std::fs::read_to_string(td.path().join("to")).unwrap();
+        assert_eq!(contents, "host-file", "rename returned {result:?}");
+        assert_eq!(std::fs::read_to_string(from).unwrap(), "source");
+        assert!(matches!(result, Err(SmbError::Exists)), "got {result:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn noreplace_rename_between_directories_without_a_stream_store() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::fs::create_dir(root.join("b")).unwrap();
+        std::fs::write(root.join("a/from"), "source").unwrap();
+        let mut backend = LocalFsBackend::new(root).unwrap();
+        backend.store = None;
+
+        backend
+            .rename(&p(r"a\from"), &p(r"b\to"), false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(root.join("b/to")).unwrap(), b"source");
+        assert!(!root.join("a/from").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn noreplace_rename_falls_back_only_when_unsupported() {
+        use rustix::io::Errno;
+
+        for err in [Errno::NOSYS, Errno::INVAL] {
+            let error =
+                rename_with_fallback(Err(err), || Err(io::ErrorKind::PermissionDenied.into()))
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        for err in [Errno::EXIST, Errno::ACCESS, Errno::OPNOTSUPP] {
+            let error = rename_with_fallback(Err(err), || panic!("unexpected fallback for {err}"))
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(err.raw_os_error()));
+        }
     }
 
     #[tokio::test]
