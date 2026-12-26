@@ -2279,13 +2279,17 @@ impl ShareBackend for LocalFsBackend {
         #[cfg(windows)]
         let trash = Arc::clone(&self.trash);
 
-        spawn_blocking(move || -> io::Result<()> {
+        let result = spawn_blocking(move || -> io::Result<_> {
             // Pick the call from the entry itself: the error `remove_file`
             // returns for a directory differs between hosts. Neither call
             // follows a final symlink, so a link is removed as a link.
             let metadata = root.symlink_metadata(&rel)?;
             // Native unlink remains a separate pathname operation.
             if expected_index != 0 && file_index(root_dev, file_key(&metadata)) != expected_index {
+                #[cfg(unix)]
+                if metadata.file_type().is_symlink() {
+                    return Ok(Some((root, rel, file_key(&metadata))));
+                }
                 return Err(io::ErrorKind::NotFound.into());
             }
             let is_dir = is_dir_entry(&metadata);
@@ -2299,13 +2303,50 @@ impl ShareBackend for LocalFsBackend {
                     root.remove_dir(&rel)
                 } else {
                     root.remove_file(&rel)
-                }
+                }?;
+                Ok(None)
             }
         })
         .await
         .map_err(join_to_io)
         .map_err(io_to_smb)?
-        .map_err(io_to_smb)
+        .map_err(io_to_smb);
+
+        #[cfg(windows)]
+        {
+            result
+        }
+        #[cfg(unix)]
+        {
+            let Some((parent, name, link_key)) = result? else {
+                return Ok(());
+            };
+            // An open reports the target's index. Resolve from the share root
+            // since a relative link can lead above its parent.
+            let target = self
+                .locate_again(path, true)
+                .await
+                .map_err(|_| SmbError::NotFound)?;
+            spawn_blocking(move || -> io::Result<()> {
+                let metadata = if target.checked {
+                    target.base.symlink_metadata(&target.rel)
+                } else {
+                    target.base.metadata(&target.rel)
+                };
+                let metadata = metadata.map_err(|_| io::ErrorKind::NotFound)?;
+                if metadata.file_type().is_symlink()
+                    || file_index(root_dev, file_key(&metadata)) != expected_index
+                    || file_key(&parent.symlink_metadata(&name)?) != link_key
+                {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                parent.remove_file(&name)
+            })
+            .await
+            .map_err(join_to_io)
+            .map_err(io_to_smb)?
+            .map_err(io_to_smb)
+        }
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
@@ -3708,6 +3749,73 @@ pub(super) mod tests {
             ids.push(id);
         }
         assert_ne!(ids[0], ids[1], "{a} and {b}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unlink_open_removes_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let link = root.join("sub/up");
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("t"), b"data").unwrap();
+        std::fs::write(root.join("other"), b"other").unwrap();
+        symlink("../t", &link).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        let path = p("sub\\up");
+        let (handle, _) = backend.open(&path, opts_open_ro()).await.unwrap();
+        let target_info = handle.stat().await.unwrap();
+        let target = backend.resolve_path(&p("t")).await.unwrap();
+        assert_eq!(target_info.file_index, target.entry_index);
+
+        backend
+            .unlink_open(&path, target_info.file_index)
+            .await
+            .unwrap();
+        assert!(!link.is_symlink());
+        assert_eq!(std::fs::read(root.join("t")).unwrap(), b"data");
+
+        symlink("../t", &link).unwrap();
+        let original = backend.resolve_path(&path).await.unwrap();
+        symlink("../other", root.join("replacement")).unwrap();
+        std::fs::rename(root.join("replacement"), &link).unwrap();
+        for index in [target_info.file_index, original.entry_index] {
+            assert!(matches!(
+                backend.unlink_open(&path, index).await,
+                Err(SmbError::NotFound)
+            ));
+            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../other"));
+        }
+        assert_eq!(std::fs::read(&link).unwrap(), b"other");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unlink_open_requires_the_entry_index_for_unreachable_targets() {
+        use std::os::unix::fs::symlink;
+
+        let td = tempdir().unwrap();
+        let root = td.path().join("share");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("t"), b"data").unwrap();
+        std::fs::hard_link(root.join("t"), td.path().join("outside")).unwrap();
+        let backend = LocalFsBackend::new(&root).unwrap();
+        let index = backend.resolve_path(&p("t")).await.unwrap().entry_index;
+        let path = p("link");
+        for target in ["missing", "../outside"] {
+            symlink(target, root.join("link")).unwrap();
+            let entry = backend.resolve_path(&path).await.unwrap();
+            assert!(matches!(
+                backend.unlink_open(&path, index).await,
+                Err(SmbError::NotFound)
+            ));
+            assert!(root.join("link").is_symlink());
+            backend.unlink_open(&path, entry.entry_index).await.unwrap();
+            assert!(!root.join("link").is_symlink());
+        }
+        assert_eq!(std::fs::read(td.path().join("outside")).unwrap(), b"data");
     }
 
     #[cfg(unix)]

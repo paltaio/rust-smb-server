@@ -253,6 +253,32 @@ async fn hard_links_keep_separate_dispositions() {
     assert_eq!(std::fs::read(root.join("b")).unwrap(), b"data");
 }
 
+#[cfg(unix)]
+async fn deleting_a_symlink_leaves_its_target_intact() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    let link = root.join("sub/up");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("t"), b"data").unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+
+    for options in [0, FILE_DELETE_ON_CLOSE] {
+        std::os::unix::fs::symlink("../t", &link).unwrap();
+        let file = c
+            .open_with_options("sub\\up", ACCESS, options)
+            .await
+            .unwrap();
+        if options == 0 {
+            assert_eq!(c.set_delete(file, true).await, 0);
+        }
+        assert!(link.is_symlink());
+        c.close(file).await;
+        assert!(!link.is_symlink());
+        assert_eq!(std::fs::read(root.join("t")).unwrap(), b"data");
+    }
+}
+
 async fn delete_on_close_waits_only_for_opens_of_the_same_link() {
     let td = tempdir().unwrap();
     let root = td.path();
@@ -515,6 +541,7 @@ instances! {
     plain_only: [
         hard_links_keep_separate_dispositions,
         hard_link_rename_merges_a_disposition_set_during_replacement,
+        #[cfg(unix)] deleting_a_symlink_leaves_its_target_intact,
         delete_on_close_waits_only_for_opens_of_the_same_link,
         file_stays_until_the_last_open_closes,
         single_share_rename_vs_closing_delete,
