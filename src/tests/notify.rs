@@ -770,6 +770,10 @@ impl crate::ShareBackend for ClaimsCreated {
         ))
     }
 
+    async fn can_delete(&self, path: &crate::SmbPath) -> crate::SmbResult<()> {
+        self.0.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &crate::SmbPath) -> crate::SmbResult<()> {
         self.0.unlink(path).await
     }
@@ -1051,6 +1055,10 @@ impl crate::ShareBackend for Gated {
             drop_creation: self.drop_creation,
         };
         Ok((Box::new(handle), action))
+    }
+
+    async fn can_delete(&self, path: &crate::SmbPath) -> crate::SmbResult<()> {
+        self.inner.can_delete(path).await
     }
 
     async fn unlink(&self, path: &crate::SmbPath) -> crate::SmbResult<()> {

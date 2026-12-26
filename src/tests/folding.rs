@@ -58,6 +58,10 @@ impl<B: ShareBackend> ShareBackend for Folding<B> {
         Ok((Self::wrap(handle), action))
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.inner.can_delete(&fold(path)?).await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.inner.unlink(&fold(path)?).await
     }

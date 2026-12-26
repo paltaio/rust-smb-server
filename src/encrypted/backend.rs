@@ -15,7 +15,7 @@ use super::scan::Hold;
 use crate::backend::{
     BackendCapabilities, Handle, OpenAction, OpenOptions, PathResolution, ShareBackend, VolumeInfo,
 };
-use crate::error::SmbResult;
+use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
 
 /// Longest name a client can give, in characters.
@@ -219,6 +219,39 @@ impl<B: ShareBackend> ShareBackend for EncryptedBackend<B> {
         .await
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(SmbError::AccessDenied);
+        };
+        let _tree = self.shared.locks.tree.read().await;
+        if !self.shared.settings.encrypt_names {
+            if parent.is_root() && super::clear::is_marker_name(name, self.shared.name_match()) {
+                return Err(SmbError::NotFound);
+            }
+            return self.shared.inner.can_delete(path).await;
+        }
+        self.in_parent(&parent, &|dir| {
+            Box::pin(async move {
+                let lock = self
+                    .shared
+                    .locks
+                    .directory(path_key(&dir.stored, NameMatch::Exact));
+                let _held = lock.acquire(false).await;
+                let mut stored = self.stored_name(name)?;
+                if self.shared.settings.case_insensitive {
+                    match self.find_entry(&dir.stored, name, &stored).await {
+                        Ok(entry) => stored = entry.stored,
+                        Err(SmbError::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                let at = dir.stored.join(&stored)?;
+                self.shared.inner.can_delete(&at).await
+            })
+        })
+        .await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.unlink_path(path).await
     }
@@ -259,12 +292,84 @@ mod tests {
     };
     use super::*;
     use crate::backend::OpenIntent;
-    use crate::error::SmbError;
     use crate::tests::memfs::MemFsBackend;
     use crate::tests::util::{dir_opts, opts, path};
 
     async fn built(files: &MemFsBackend) -> EncryptedBackend<MemFsBackend> {
         build(files, |builder| builder).await.unwrap()
+    }
+
+    #[cfg(all(unix, feature = "localfs"))]
+    #[tokio::test]
+    async fn can_delete_forwarded_for_both_name_modes() {
+        use crate::ntstatus::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+        use crate::tests::streams::delete_pair;
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let mut denied = Vec::new();
+        for encrypted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let inner = crate::LocalFsBackend::new(root.path()).unwrap();
+            let backend = EncryptedBackend::builder(inner, key())
+                .encrypt_names(encrypted)
+                .build()
+                .await
+                .unwrap();
+            let (dir, _) = backend
+                .open(&path("dir"), dir_opts(OpenIntent::Create))
+                .await
+                .unwrap();
+            dir.close().await.unwrap();
+            let parent = root.path().join(if encrypted {
+                backend.stored_name("dir").unwrap()
+            } else {
+                "dir".to_owned()
+            });
+            let first = r"dir\one";
+            let second = format!("dir\\{}", "a".repeat(200));
+            for name in [first, &second] {
+                let (file, _) = backend
+                    .open(&path(name), opts(OpenIntent::Create))
+                    .await
+                    .unwrap();
+                file.write(0, b"keep").await.unwrap();
+                file.close().await.unwrap();
+            }
+
+            set_permissions(&parent, Permissions::from_mode(0o555)).unwrap();
+            let lookup = if encrypted { r"DIR\ONE" } else { first };
+            let check = backend.can_delete(&path(lookup)).await;
+            denied.push(delete_pair(backend.clone(), first, &second).await);
+            set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(check, Err(SmbError::AccessDenied)));
+            backend.can_delete(&path(lookup)).await.unwrap();
+            for name in [first, &second] {
+                let (file, _) = backend
+                    .open(&path(name), opts(OpenIntent::Open))
+                    .await
+                    .unwrap();
+                assert_eq!(&file.read(0, 4).await.unwrap()[..], b"keep");
+                file.close().await.unwrap();
+            }
+            assert_eq!(
+                delete_pair(backend.clone(), first, &second).await,
+                [STATUS_SUCCESS; 2]
+            );
+            for name in [first, &second] {
+                assert!(matches!(
+                    backend.open(&path(name), opts(OpenIntent::Open)).await,
+                    Err(SmbError::NotFound)
+                ));
+            }
+        }
+        assert_eq!(
+            denied, [[STATUS_ACCESS_DENIED; 2]; 2],
+            "[CREATE, SET_INFO] by name mode"
+        );
     }
 
     #[cfg(feature = "localfs")]

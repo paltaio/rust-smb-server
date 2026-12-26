@@ -1267,6 +1267,17 @@ async fn attempt(
         }
     };
 
+    // The probe checked the read-only attribute. Check deletion before
+    // replacing extended attributes or truncating an existing file.
+    let check_delete = args.delete_on_close && stream.is_none();
+    if check_delete
+        && reserved.is_some()
+        && opened.is_none()
+        && let Err(e) = backend.can_delete(path).await
+    {
+        return fail(e.to_nt_status());
+    }
+
     // An overwrite or supersede replaces the file's extended attributes
     // before it truncates the file, so a set that fails leaves the file
     // as it was.
@@ -1362,6 +1373,18 @@ async fn attempt(
     {
         let _ = handle.close().await;
         return fail(status);
+    }
+    if check_delete
+        && reserved.is_none()
+        && let Err(e) = backend.can_delete(path).await
+    {
+        let _ = handle.close().await;
+        if action == OpenAction::Created
+            && let Some(claim) = &claim
+        {
+            undo_create(&share, stream, created_base, info.file_index, claim).await;
+        }
+        return fail(e.to_nt_status());
     }
     if action == OpenAction::Opened
         && args.no_ea_knowledge
@@ -2403,6 +2426,10 @@ mod tests {
             self.inner.open(path, opts).await
         }
 
+        async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+            self.inner.can_delete(path).await
+        }
+
         async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
             self.inner.unlink(path).await
         }
@@ -2803,6 +2830,10 @@ mod tests {
             opts: OpenOptions,
         ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
             self.0.open(path, opts).await
+        }
+
+        async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+            self.0.can_delete(path).await
         }
 
         async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {

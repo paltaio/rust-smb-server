@@ -340,6 +340,17 @@ pub trait ShareBackend: Send + Sync + 'static {
         Ok(PathResolution::default())
     }
 
+    /// Best-effort check before CREATE with `FILE_DELETE_ON_CLOSE` or SET_INFO
+    /// with `FileDispositionInformation` or `FileDispositionInformationEx`
+    /// marks a file or directory for deletion. The default allows the request.
+    ///
+    /// Return [`SmbError::AccessDenied`] (STATUS_ACCESS_DENIED) when the backend
+    /// already knows it cannot unlink the entry. Permissions can change before
+    /// the last close, so [`ShareBackend::unlink_open`] still checks them.
+    async fn can_delete(&self, _path: &SmbPath) -> SmbResult<()> {
+        Ok(())
+    }
+
     /// Delete a file or an empty directory.
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()>;
 

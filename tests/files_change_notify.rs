@@ -1192,6 +1192,10 @@ impl smb_server::ShareBackend for Slow {
         opened
     }
 
+    async fn can_delete(&self, path: &smb_server::SmbPath) -> smb_server::SmbResult<()> {
+        self.inner.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &smb_server::SmbPath) -> smb_server::SmbResult<()> {
         let unlinked = self.inner.unlink(path).await;
         tokio::time::sleep(self.delay).await;
@@ -1270,6 +1274,10 @@ impl smb_server::ShareBackend for Racing {
         // Longer than the backend's reports wait.
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         Err(smb_server::SmbError::Exists)
+    }
+
+    async fn can_delete(&self, path: &smb_server::SmbPath) -> smb_server::SmbResult<()> {
+        self.inner.can_delete(path).await
     }
 
     async fn unlink(&self, path: &smb_server::SmbPath) -> smb_server::SmbResult<()> {

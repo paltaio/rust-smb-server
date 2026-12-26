@@ -2361,6 +2361,10 @@ impl ShareBackend for SpyFs {
         Ok((self.wrap(handle), action))
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.files.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.files.unlink(path).await
     }

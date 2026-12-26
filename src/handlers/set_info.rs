@@ -95,7 +95,9 @@ async fn set(
         None => return Ok(HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED)),
     };
     let share = Arc::clone(&tree_arc.read().await.share);
-    if req.buffer_length == 0 {
+    let is_disposition = req.info_type == InfoType::File as u8
+        && req.file_information_class == ic::FILE_DISPOSITION_INFORMATION;
+    if req.buffer_length == 0 && !is_disposition {
         return Ok(HandlerResponse::err(ntstatus::STATUS_INVALID_PARAMETER));
     }
     let info_type = match InfoType::from_u8(req.info_type) {
@@ -115,7 +117,9 @@ async fn set(
     let (class, required) = match req.file_information_class {
         ic::FILE_BASIC_INFORMATION => (Class::Basic, FILE_WRITE_ATTRIBUTES),
         ic::FILE_MODE_INFORMATION => (Class::Mode, 0),
-        ic::FILE_DISPOSITION_INFORMATION => (Class::Disposition, DELETE),
+        ic::FILE_DISPOSITION_INFORMATION | ic::FILE_DISPOSITION_INFORMATION_EX => {
+            (Class::Disposition, DELETE)
+        }
         ic::FILE_RENAME_INFORMATION => (Class::Rename, DELETE),
         ic::FILE_END_OF_FILE_INFORMATION => (Class::EndOfFile, FILE_WRITE_DATA),
         ic::FILE_ALLOCATION_INFORMATION => (Class::Allocation, FILE_WRITE_DATA),
@@ -156,10 +160,21 @@ async fn set(
         }
         Class::FullEa => set_eas(&share, &*open_arc.read().await, &buffer).await,
         Class::Disposition => {
-            if buffer.is_empty() {
-                return Ok(HandlerResponse::err(ntstatus::STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let delete = buffer[0] != 0;
+            let delete = if req.file_information_class == ic::FILE_DISPOSITION_INFORMATION_EX {
+                let Some(flags) = buffer.first_chunk::<4>() else {
+                    return Ok(HandlerResponse::err(ntstatus::STATUS_INFO_LENGTH_MISMATCH));
+                };
+                match u32::from_le_bytes(*flags) {
+                    0 => false,
+                    1 => true,
+                    _ => return Ok(HandlerResponse::err(unsupported)),
+                }
+            } else {
+                let Some(&flag) = buffer.first() else {
+                    return Ok(HandlerResponse::err(ntstatus::STATUS_INFO_LENGTH_MISMATCH));
+                };
+                flag != 0
+            };
             // A directory is marked and its watches ended under one name,
             // with no rename in between.
             let is_directory = open_arc.read().await.is_directory;
@@ -170,7 +185,7 @@ async fn set(
             };
             let open = open_arc.read().await;
             let marks_stream = delete && open.on_stream && !open.delete_pending();
-            let result = set_disposition(&open, delete).await;
+            let result = set_disposition(&share, &open, delete).await;
             if result.is_ok() && names.is_some() {
                 end_watches_of_deleted(&share, &open);
             }
@@ -1249,7 +1264,7 @@ async fn truncate(
 }
 
 /// Any open on the same link or named stream can clear its disposition.
-async fn set_disposition(open: &Open, delete: bool) -> Result<(), u32> {
+async fn set_disposition(share: &ShareBindings, open: &Open, delete: bool) -> Result<(), u32> {
     let file = open.file.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
     if delete {
         let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
@@ -1266,6 +1281,14 @@ async fn set_disposition(open: &Open, delete: bool) -> Result<(), u32> {
                 .map_err(|e| e.to_nt_status())?
         {
             return Err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
+        }
+        if !open.on_stream {
+            let path = file.path();
+            share
+                .backend
+                .can_delete(&path)
+                .await
+                .map_err(|e| e.to_nt_status())?;
         }
     }
     file.set_delete_pending(delete);
@@ -1326,6 +1349,10 @@ mod tests {
             opts: OpenOptions,
         ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
             self.inner.open(path, opts).await
+        }
+
+        async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+            self.inner.can_delete(path).await
         }
 
         async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {

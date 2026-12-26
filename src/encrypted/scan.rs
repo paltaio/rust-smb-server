@@ -584,6 +584,10 @@ mod tests {
             opened
         }
 
+        async fn can_delete(&self, at: &SmbPath) -> SmbResult<()> {
+            self.inner.can_delete(at).await
+        }
+
         async fn unlink(&self, at: &SmbPath) -> SmbResult<()> {
             self.inner.unlink(at).await
         }

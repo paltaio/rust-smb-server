@@ -493,6 +493,32 @@ fn server_on(share: Share) -> Arc<ServerState> {
         .state()
 }
 
+#[cfg(all(
+    unix,
+    feature = "localfs",
+    any(feature = "encryption", target_os = "linux", target_os = "macos")
+))]
+pub(crate) async fn delete_pair(backend: impl ShareBackend, first: &str, second: &str) -> [u32; 2] {
+    let state = server_on(Share::new("home", backend).public());
+    let mut client = Client::new(&state).await;
+    let request = Create::new(first)
+        .access(READ | DELETE, SHARE_ALL)
+        .options(FILE_DELETE_ON_CLOSE);
+    let create = match client.create(request).await {
+        Ok(opened) => {
+            client.close(opened.file_id).await;
+            ntstatus::STATUS_SUCCESS
+        }
+        Err(status) => status,
+    };
+    let id = client
+        .open(Create::new(second).access(READ | DELETE, SHARE_ALL))
+        .await;
+    let disposition = client.set_info(id, DISPOSITION, vec![1]).await;
+    client.close(id).await;
+    [create, disposition]
+}
+
 /// A server whose public share `home` is `files`, holding `f.txt` with
 /// "data" and the directory `d`.
 async fn server(files: &MemFsBackend) -> Arc<ServerState> {
@@ -1407,6 +1433,10 @@ impl ShareBackend for Picky {
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         self.check(&opts)?;
         self.inner.open(path, opts).await
+    }
+
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.inner.can_delete(path).await
     }
 
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
@@ -2780,6 +2810,10 @@ impl ShareBackend for Unfinished {
         self.0.open(path, opts).await
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.0.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.0.unlink(path).await
     }
@@ -2805,6 +2839,10 @@ impl ShareBackend for Unrenamed {
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         self.0.open(path, opts).await
+    }
+
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.0.can_delete(path).await
     }
 
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {

@@ -468,6 +468,25 @@ impl LocalFsBackend {
         }
     }
 
+    async fn locate_for_unlink(&self, path: &SmbPath) -> SmbResult<Located> {
+        if self.read_only || path.is_root() {
+            return Err(SmbError::AccessDenied);
+        }
+        if self.reserves(path) {
+            return Err(SmbError::NotFound);
+        }
+        self.prepare_store().await;
+        let located = match self.locate_again(path, false).await {
+            Ok(located) => located,
+            Err(e) if is_in_store(&e) => return Err(SmbError::NotFound),
+            Err(e) => return Err(io_to_smb(e)),
+        };
+        if located.checked && located.rel == Path::new(".") {
+            return Err(SmbError::AccessDenied);
+        }
+        Ok(located)
+    }
+
     /// [`LocalFsBackend::locate`], once more when a directory on the way
     /// moved during the lookup; moved again, the path is not found.
     async fn locate_again(&self, path: &SmbPath, follow_last: bool) -> io::Result<Located> {
@@ -1124,10 +1143,9 @@ fn same_parent(a: &Dir, from: &Path, b: &Dir, to: &Path) -> io::Result<bool> {
     Ok(parent_key(a, from)? == parent_key(b, to)?)
 }
 
-// Only the leaf may go to renameat2. Resolve any parent below the share
-// through Dir, which confines symlinks to the share.
-#[cfg(target_os = "linux")]
-fn rename_entry<'a>(
+// Resolve the parent through Dir to confine symlinks to the share.
+#[cfg(unix)]
+fn parent_and_name<'a>(
     base: &Arc<Dir>,
     path: &'a Path,
 ) -> io::Result<(Arc<Dir>, &'a std::ffi::OsStr)> {
@@ -1137,6 +1155,37 @@ fn rename_entry<'a>(
         _ => Arc::clone(base),
     };
     Ok((dir, name))
+}
+
+#[cfg(unix)]
+fn sticky_allows_delete(euid: u32, parent_uid: u32, entry_uid: Option<u32>) -> bool {
+    euid == 0 || euid == parent_uid || entry_uid.is_none_or(|uid| uid == euid)
+}
+
+#[cfg(unix)]
+fn check_delete(located: Located) -> io::Result<()> {
+    use rustix::fs::{Access, AtFlags, Mode, accessat, fstat, statat};
+    use rustix::io::Errno;
+
+    let (parent, name) = parent_and_name(&located.base, &located.rel)?;
+    let access = Access::WRITE_OK | Access::EXEC_OK;
+    match accessat(&*parent, ".", access, AtFlags::EACCESS) {
+        Err(Errno::ROFS) => return Err(io::ErrorKind::PermissionDenied.into()),
+        result => result?,
+    }
+    let dir = fstat(&*parent)?;
+    if Mode::from_raw_mode(dir.st_mode).contains(Mode::SVTX) {
+        let euid = rustix::process::geteuid().as_raw();
+        let owner = match statat(&*parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(entry) => Some(entry.st_uid),
+            Err(Errno::NOENT) => None,
+            Err(e) => return Err(e.into()),
+        };
+        if !sticky_allows_delete(euid, dir.st_uid, owner) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2445,30 +2494,22 @@ impl ShareBackend for LocalFsBackend {
         result
     }
 
+    #[cfg(unix)]
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        let located = self.locate_for_unlink(path).await?;
+        spawn_blocking(move || check_delete(located))
+            .await
+            .map_err(join_to_io)
+            .map_err(io_to_smb)?
+            .map_err(io_to_smb)
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.unlink_open(path, 0).await
     }
 
     async fn unlink_open(&self, path: &SmbPath, expected_index: u64) -> SmbResult<()> {
-        if self.read_only {
-            return Err(SmbError::AccessDenied);
-        }
-        if path.is_root() {
-            // Refusing to delete the share root itself.
-            return Err(SmbError::AccessDenied);
-        }
-        if self.reserves(path) {
-            return Err(SmbError::NotFound);
-        }
-        self.prepare_store().await;
-        let located = match self.locate_again(path, false).await {
-            Ok(located) => located,
-            Err(e) if is_in_store(&e) => return Err(SmbError::NotFound),
-            Err(e) => return Err(io_to_smb(e)),
-        };
-        if located.checked && located.rel == Path::new(".") {
-            return Err(SmbError::AccessDenied);
-        }
+        let located = self.locate_for_unlink(path).await?;
         let Located {
             base: root, rel, ..
         } = located;
@@ -2666,8 +2707,8 @@ impl ShareBackend for LocalFsBackend {
                     #[cfg(target_os = "linux")]
                     if !replace_if_exists {
                         use rustix::fs::{RenameFlags, renameat_with};
-                        let (src_dir, src_name) = rename_entry(&root, &from)?;
-                        let (dst_dir, dst_name) = rename_entry(&to_root, &to_path)?;
+                        let (src_dir, src_name) = parent_and_name(&root, &from)?;
+                        let (dst_dir, dst_name) = parent_and_name(&to_root, &to_path)?;
                         let result = renameat_with(
                             &*src_dir,
                             src_name,
@@ -3663,6 +3704,87 @@ pub(super) mod tests {
         // unlink rejected.
         let err = backend.unlink(&p("x.txt")).await.err().unwrap();
         assert!(matches!(err, SmbError::AccessDenied));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sticky_directories_allow_root_and_either_owner() {
+        assert!(sticky_allows_delete(0, 1, Some(2)));
+        assert!(sticky_allows_delete(1, 1, Some(2)));
+        assert!(sticky_allows_delete(2, 1, Some(2)));
+        assert!(!sticky_allows_delete(3, 1, Some(2)));
+        assert!(sticky_allows_delete(3, 1, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn can_delete_checks_the_parent_of_the_link() {
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let td = tempdir().unwrap();
+        let dir = td.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"keep").unwrap();
+        symlink("dir/file", td.path().join("outside")).unwrap();
+        symlink("../outside", dir.join("inside")).unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        assert!(matches!(
+            backend.can_delete(&SmbPath::root()).await,
+            Err(SmbError::AccessDenied)
+        ));
+        for mode in [0o555, 0o666] {
+            set_permissions(&dir, Permissions::from_mode(mode)).unwrap();
+            for name in ["dir/file", "dir/inside", "dir/new"] {
+                let result = backend.can_delete(&p(name)).await;
+                assert!(matches!(result, Err(SmbError::AccessDenied)), "{name}");
+            }
+            backend.can_delete(&p("outside")).await.unwrap();
+        }
+        set_permissions(&dir, Permissions::from_mode(0o1777)).unwrap();
+        for name in ["dir/file", "dir/inside", "dir/new"] {
+            backend.can_delete(&p(name)).await.unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn can_delete_of_the_base_file_does_not_gate_stream_deletion() {
+        use crate::tests::streams::delete_pair;
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tempdir().unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        if rustix::process::geteuid().is_root() || !backend.capabilities().named_streams {
+            return;
+        }
+        let dir = td.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"keep").unwrap();
+        let path = p("dir/file");
+        for name in ["one", "two"] {
+            let (base, _) = backend.open(&path, opts_open_rw()).await.unwrap();
+            let (stream, _) = backend
+                .open_stream(base, &path, &name.parse().unwrap(), opts_create())
+                .await
+                .unwrap();
+            stream.close().await.unwrap();
+        }
+        let (base, _) = backend.open(&path, opts_open_ro()).await.unwrap();
+        assert_eq!(base.streams().await.unwrap().len(), 2);
+        set_permissions(&dir, Permissions::from_mode(0o555)).unwrap();
+        let check = backend.can_delete(&path).await;
+        let statuses = delete_pair(backend, r"dir\file:one", r"dir\file:two").await;
+        set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(check, Err(SmbError::AccessDenied)));
+        assert_eq!(statuses, [0, 0]);
+        assert!(base.streams().await.unwrap().is_empty());
+        base.close().await.unwrap();
+        assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"keep");
     }
 
     #[tokio::test]

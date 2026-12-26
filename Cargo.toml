@@ -85,7 +85,7 @@ windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 
 [target.'cfg(unix)'.dependencies]
 cap-std = { workspace = true, optional = true }
-rustix = { version = "1", features = ["fs"], optional = true }
+rustix = { version = "1", features = ["fs", "process"], optional = true }
 libc = "0.2.173"
 
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]

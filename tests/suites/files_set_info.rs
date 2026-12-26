@@ -115,6 +115,10 @@ async fn set_info_checks_the_open_first_then_the_request() {
         ntstatus::STATUS_INVALID_PARAMETER
     );
     assert_eq!(
+        c.set_info(f, FILE_DISPOSITION_INFORMATION, vec![]).await,
+        ntstatus::STATUS_INFO_LENGTH_MISMATCH
+    );
+    assert_eq!(
         c.set_info(f, FILE_STANDARD_INFORMATION, vec![0; 24]).await,
         ntstatus::STATUS_INVALID_INFO_CLASS
     );

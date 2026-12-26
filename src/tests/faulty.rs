@@ -387,6 +387,10 @@ impl<B: ShareBackend> ShareBackend for Faulty<B> {
         Ok((self.wrap(handle), action))
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.inner.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         let fault = self.state.lock().unwrap().next_unlink();
         if let Some(error) = fault {

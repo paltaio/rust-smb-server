@@ -489,6 +489,10 @@ impl ShareBackend for NoWriteOpens {
         self.0.open(path, opts).await
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.0.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.0.unlink(path).await
     }

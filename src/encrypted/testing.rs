@@ -768,6 +768,10 @@ impl<B: ShareBackend> ShareBackend for Reporting<B> {
         self.inner.open(path, opts).await
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.inner.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.inner.unlink(path).await
     }
@@ -809,6 +813,10 @@ impl<B: ShareBackend> ShareBackend for Strict<B> {
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         self.inner.open(path, opts).await
+    }
+
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.inner.can_delete(path).await
     }
 
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
@@ -1043,6 +1051,10 @@ impl ShareBackend for Hidden {
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         self.refusal(at)?;
         self.inner.open(at, opts).await
+    }
+
+    async fn can_delete(&self, at: &SmbPath) -> SmbResult<()> {
+        self.inner.can_delete(at).await
     }
 
     async fn unlink(&self, at: &SmbPath) -> SmbResult<()> {

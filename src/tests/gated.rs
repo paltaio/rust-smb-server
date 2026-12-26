@@ -196,6 +196,10 @@ impl<B: ShareBackend> ShareBackend for Gated<B> {
         Ok((self.wrap(handle, path), action))
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.inner.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.gates
             .around(Op::Unlink, path, self.inner.unlink(path))

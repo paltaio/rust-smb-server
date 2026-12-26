@@ -731,6 +731,10 @@ impl crate::ShareBackend for LateFile {
         self.inner.open(path, opts).await
     }
 
+    async fn can_delete(&self, path: &crate::SmbPath) -> crate::SmbResult<()> {
+        self.inner.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &crate::SmbPath) -> crate::SmbResult<()> {
         self.inner.unlink(path).await
     }

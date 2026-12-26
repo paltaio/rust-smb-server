@@ -146,6 +146,10 @@ impl<B: ShareBackend> ShareBackend for FileIds<B> {
         Ok((self.wrap(handle, path, id), action))
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.inner.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.inner.unlink(path).await?;
         self.ids.lock().unwrap().forget(&path.display_backslash());

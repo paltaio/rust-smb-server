@@ -935,6 +935,10 @@ impl ShareBackend for Probe {
         Ok((Box::new(handle), action))
     }
 
+    async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        self.inner.can_delete(path).await
+    }
+
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
         self.inner.unlink(path).await
     }

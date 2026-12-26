@@ -476,6 +476,66 @@ async fn delete_on_close_of_a_read_only_file_leaves_it_whole() {
     assert_eq!(std::fs::read(&path).unwrap(), b"keep");
 }
 
+#[cfg(unix)]
+async fn deletion_rechecks_the_parent_after_open() {
+    use std::fs::{Permissions, set_permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    const DISPOSITION_EX: u8 = 0x40;
+    let td = tempdir().unwrap();
+    let path = td.path().join("file");
+    std::fs::write(&path, b"keep").unwrap();
+    let server = Server::public(local(td.path())).await;
+    let mut c = server.client().await;
+    let id = c.open("file", ACCESS, SHARE_ALL).await.unwrap();
+    let request = Create {
+        name: "file",
+        access: ACCESS,
+        disposition: FILE_OVERWRITE_IF,
+        options: FILE_DELETE_ON_CLOSE,
+        ..Create::default()
+    };
+    let delete = 1u32.to_le_bytes().to_vec();
+    set_permissions(td.path(), Permissions::from_mode(0o555)).unwrap();
+    let overwrite = c.create(request).await;
+    let mark = c.set_info(id, DISPOSITION_EX, delete.clone()).await;
+    let pending = reported_delete_pending(&mut c, id).await;
+    set_permissions(td.path(), Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(overwrite.unwrap_err(), ntstatus::STATUS_ACCESS_DENIED);
+    assert_eq!(mark, ntstatus::STATUS_ACCESS_DENIED);
+    assert_eq!(pending, (false, false));
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    assert_eq!(
+        c.set_info(id, DISPOSITION_EX, vec![1]).await,
+        ntstatus::STATUS_INFO_LENGTH_MISMATCH
+    );
+    assert_eq!(
+        c.set_info(id, DISPOSITION_EX, vec![3, 0, 0, 0]).await,
+        ntstatus::STATUS_NOT_SUPPORTED
+    );
+    assert_eq!(c.set_info(id, DISPOSITION_EX, delete).await, 0);
+    assert_eq!(reported_delete_pending(&mut c, id).await, (true, true));
+    assert_eq!(c.set_info(id, DISPOSITION_EX, vec![0; 4]).await, 0);
+    c.close(id).await;
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+
+    let created = c
+        .create(Create {
+            name: "new",
+            access: ACCESS,
+            disposition: FILE_CREATE,
+            options: FILE_DELETE_ON_CLOSE,
+            ..Create::default()
+        })
+        .await
+        .unwrap();
+    c.close(created.file_id).await;
+    assert!(!td.path().join("new").exists());
+}
+
 /// DeletePending as FileStandardInformation and FileAllInformation report it.
 async fn reported_delete_pending(c: &mut Client, file_id: FileId) -> (bool, bool) {
     let standard = c
@@ -551,6 +611,7 @@ instances! {
         delete_on_close_waits_for_the_other_opens,
         delete_on_close_breaks_handle_lease,
         delete_on_close_of_a_read_only_file_leaves_it_whole,
+        #[cfg(unix)] deletion_rechecks_the_parent_after_open,
         #[cfg(target_os = "linux")] delete_on_close_keeps_a_directory_with_hidden_entries,
     ],
 }
