@@ -96,6 +96,7 @@ pub(crate) fn volume_info(st: &rustix::fs::StatVfs, fsid: u64) -> VolumeInfo {
         .into_iter()
         .find(|&u| u > 0)
         .unwrap_or(512);
+    let (sectors_per_allocation_unit, bytes_per_sector) = crate::info_class::sector_geometry(unit);
     let max_name_length = u32::try_from(st.f_namemax)
         .ok()
         .filter(|&n| n > 0)
@@ -104,8 +105,8 @@ pub(crate) fn volume_info(st: &rustix::fs::StatVfs, fsid: u64) -> VolumeInfo {
         total_allocation_units: st.f_blocks,
         caller_available_allocation_units: st.f_bavail,
         actual_available_allocation_units: st.f_bfree,
-        sectors_per_allocation_unit: 1,
-        bytes_per_sector: u32::try_from(unit).unwrap_or(u32::MAX),
+        sectors_per_allocation_unit,
+        bytes_per_sector,
         serial_number: (fsid ^ (fsid >> 32)) as u32,
         label: None,
         max_name_length,
@@ -217,4 +218,52 @@ pub(crate) fn control<T>(file: &File, code: u32, input: &T) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_sectors_preserve_volume_capacity() {
+        let mut st = rustix::fs::StatVfs {
+            f_bsize: 65536,
+            f_frsize: 0,
+            f_blocks: 1001,
+            f_bfree: 333,
+            f_bavail: 222,
+            f_files: 0,
+            f_ffree: 0,
+            f_favail: 0,
+            f_fsid: 0,
+            f_flag: rustix::fs::StatVfsMountFlags::empty(),
+            f_namemax: 255,
+        };
+        for (unit, expected) in [
+            (131072, 4096),
+            (65536, 4096),
+            (6144, 512),
+            (4096, 4096),
+            (1536, 512),
+            (1024, 512),
+            (512, 512),
+        ] {
+            st.f_frsize = unit;
+            let info = volume_info(&st, 0);
+            assert_eq!(info.bytes_per_sector, expected, "unit {unit}");
+            for (reported, blocks) in [
+                (info.total_allocation_units, st.f_blocks),
+                (info.actual_available_allocation_units, st.f_bfree),
+                (info.caller_available_allocation_units, st.f_bavail),
+            ] {
+                assert_eq!(reported * info.allocation_unit(), blocks * unit);
+            }
+        }
+        st.f_frsize = 0;
+        assert_eq!(volume_info(&st, 0).allocation_unit(), st.f_bsize);
+        st.f_bsize = 0;
+        assert_eq!(volume_info(&st, 0).allocation_unit(), 512);
+        st.f_frsize = u64::MAX;
+        assert_eq!(volume_info(&st, 0).sectors_per_allocation_unit, u32::MAX);
+    }
 }

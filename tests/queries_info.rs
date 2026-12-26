@@ -7,6 +7,46 @@ use common::client::*;
 use smb_server::{LocalFsBackend, ShareBackend, ntstatus};
 use tempfile::tempdir;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_sector_size_capped_at_4096() {
+    let td = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let st = rustix::fs::statvfs(td.path()).unwrap();
+    let unit = match (st.f_frsize, st.f_bsize) {
+        (0, 0) => 512,
+        (0, block) => block,
+        (fragment, _) => fragment,
+    };
+    let expected = if unit >= 4096 && unit.is_multiple_of(4096) {
+        4096
+    } else {
+        512
+    };
+    let server = Server::public(local(td.path())).await;
+    let mut c = server.client().await;
+    let root = c.open_dir("").await;
+
+    for (class, offset) in [(FS_SIZE_INFORMATION, 16), (FS_FULL_SIZE_INFORMATION, 24)] {
+        let (status, buf) = c.query_info(root, INFO_FILESYSTEM, class, 4096).await;
+        assert_eq!(status, ntstatus::STATUS_SUCCESS);
+        let sectors = u32_at(&buf, offset);
+        let bytes = u32_at(&buf, offset + 4);
+        assert_eq!(bytes, expected, "class {class:#x}, unit {unit}");
+        assert_eq!(
+            u128::from(u64_at(&buf, 0)) * u128::from(sectors) * u128::from(bytes),
+            u128::from(st.f_blocks) * u128::from(unit)
+        );
+    }
+    let (status, buf) = c
+        .query_info(root, INFO_FILESYSTEM, FS_SECTOR_SIZE_INFORMATION, 4096)
+        .await;
+    assert_eq!(status, ntstatus::STATUS_SUCCESS);
+    for offset in [0, 4, 8, 12] {
+        assert_eq!(u32_at(&buf, offset), expected);
+    }
+    c.close(root).await;
+}
+
 #[tokio::test]
 async fn volume_size_and_identity_come_from_the_backend() {
     let td = tempdir().expect("tempdir");

@@ -282,6 +282,25 @@ pub fn encode_fs_volume_information(creation_time: u64, serial: u32, label: &str
     out
 }
 
+/// Split an allocation unit into whole 4 KiB sectors where possible.
+pub(crate) fn sector_geometry(unit: u64) -> (u32, u32) {
+    let bytes = if unit >= 4096 && unit.is_multiple_of(4096) {
+        4096
+    } else {
+        512
+    };
+    let sectors = (unit / u64::from(bytes)).max(1);
+    (u32::try_from(sectors).unwrap_or(u32::MAX), bytes)
+}
+
+fn wire_geometry(sectors_per_unit: u32, bytes_per_sector: u32) -> (u32, u32) {
+    if bytes_per_sector <= 4096 {
+        return (sectors_per_unit, bytes_per_sector);
+    }
+    let (factor, bytes) = sector_geometry(u64::from(bytes_per_sector));
+    (sectors_per_unit.saturating_mul(factor), bytes)
+}
+
 /// FileFsSizeInformation (MS-FSCC §2.5.7) - 24 bytes.
 pub fn encode_fs_size_information(
     total_alloc_units: u64,
@@ -289,6 +308,7 @@ pub fn encode_fs_size_information(
     sectors_per_unit: u32,
     bytes_per_sector: u32,
 ) -> Vec<u8> {
+    let (sectors_per_unit, bytes_per_sector) = wire_geometry(sectors_per_unit, bytes_per_sector);
     let mut out = Vec::with_capacity(24);
     out.extend_from_slice(&total_alloc_units.to_le_bytes());
     out.extend_from_slice(&avail_alloc_units.to_le_bytes());
@@ -328,6 +348,7 @@ pub fn encode_fs_full_size_information(
     sectors_per_unit: u32,
     bytes_per_sector: u32,
 ) -> Vec<u8> {
+    let (sectors_per_unit, bytes_per_sector) = wire_geometry(sectors_per_unit, bytes_per_sector);
     let mut out = Vec::with_capacity(32);
     out.extend_from_slice(&total_alloc_units.to_le_bytes());
     out.extend_from_slice(&caller_avail_alloc_units.to_le_bytes());
@@ -337,12 +358,12 @@ pub fn encode_fs_full_size_information(
     out
 }
 
-/// FileFsSectorSizeInformation (MS-FSCC §2.5.8) - 28 bytes. Every sector
-/// size is `bytes_per_sector`, and the device and partition are reported
-/// aligned.
+/// FileFsSectorSizeInformation - 28 bytes. Logical and physical sectors
+/// have the same size, capped at 4096 bytes.
 pub fn encode_fs_sector_size_information(bytes_per_sector: u32) -> Vec<u8> {
     const SSINFO_FLAGS_ALIGNED_DEVICE: u32 = 0x0000_0001;
     const SSINFO_FLAGS_PARTITION_ALIGNED_ON_DEVICE: u32 = 0x0000_0002;
+    let (_, bytes_per_sector) = wire_geometry(1, bytes_per_sector);
     let mut out = Vec::with_capacity(28);
     for _ in 0..4 {
         out.extend_from_slice(&bytes_per_sector.to_le_bytes());
@@ -570,10 +591,25 @@ mod tests {
     }
 
     #[test]
-    fn sector_size_information_is_28_bytes() {
-        let bytes = encode_fs_sector_size_information(4096);
-        assert_eq!(bytes.len(), 28);
-        assert_eq!(bytes[0..4], 4096u32.to_le_bytes());
+    fn sector_sizes_are_capped_for_custom_backends() {
+        for (bytes, expected) in [(512, 512u32), (4096, 4096), (6144, 512), (131072, 4096)] {
+            let sector = encode_fs_sector_size_information(bytes);
+            assert_eq!(sector.len(), 28);
+            for field in sector[..16].chunks_exact(4) {
+                assert_eq!(field, expected.to_le_bytes());
+            }
+            for size in [
+                encode_fs_size_information(10, 5, 3, bytes),
+                encode_fs_full_size_information(10, 5, 6, 3, bytes),
+            ] {
+                let offset = size.len() - 8;
+                assert_eq!(
+                    size[offset..offset + 4],
+                    (3 * bytes / expected).to_le_bytes()
+                );
+                assert_eq!(size[offset + 4..], expected.to_le_bytes());
+            }
+        }
     }
 
     #[test]
