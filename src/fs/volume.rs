@@ -56,25 +56,136 @@ pub(super) fn volume_of(file: &impl AsHandle) -> Option<(u32, String)> {
     (ok != 0).then(|| (flags, String::from_utf16_lossy(&name[..len])))
 }
 
-/// Whether names in `dir` are looked up case-sensitively. On Linux, FAT
-/// and exFAT volumes and directories with the casefold flag are
-/// case-insensitive.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NameLookup {
+    /// The kernel matches only the stored bytes. All other cases need a scan.
+    Exact,
+    CaseSensitive,
+    CaseInsensitive,
+}
+
+#[cfg(target_os = "linux")]
+enum FlagsProbe {
+    Flags(u32),
+    Unsupported,
+    Unavailable,
+}
+
+#[cfg(target_os = "linux")]
+impl FlagsProbe {
+    fn read(dir: &Dir) -> Self {
+        use rustix::io::Errno;
+
+        // The flags ioctl needs a descriptor opened for reading.
+        let Ok(file) = dir.open(".") else {
+            return Self::Unavailable;
+        };
+        match rustix::fs::ioctl_getflags(&file) {
+            Ok(flags) => Self::Flags(flags.bits()),
+            Err(Errno::NOTTY | Errno::OPNOTSUPP) => Self::Unsupported,
+            Err(_) => Self::Unavailable,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const FS_ENCRYPT_FL: u32 = 0x0000_0800;
+#[cfg(target_os = "linux")]
+const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+
+#[cfg(target_os = "linux")]
+impl NameLookup {
+    pub(super) fn case_sensitive(self) -> bool {
+        self != Self::CaseInsensitive
+    }
+
+    // A case-sensitive lookup can still normalize the spelling of a name.
+    fn from_probes(magic: Option<u32>, flags: FlagsProbe) -> Self {
+        use FlagsProbe::{Flags, Unsupported};
+
+        const TMPFS_MAGIC: u32 = 0x0102_1994;
+        const RAMFS_MAGIC: u32 = 0x8584_58f6;
+        const BTRFS_SUPER_MAGIC: u32 = 0x9123_683e;
+        const EXT4_SUPER_MAGIC: u32 = 0xef53;
+        const F2FS_SUPER_MAGIC: u32 = 0xf2f5_2010;
+        const MSDOS_SUPER_MAGIC: u32 = 0x4d44;
+        const EXFAT_SUPER_MAGIC: u32 = 0x2011_bab0;
+
+        match (magic, flags) {
+            (_, Flags(bits)) if bits & FS_CASEFOLD_FL != 0 => Self::CaseInsensitive,
+            (Some(MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC), _) => Self::CaseInsensitive,
+            (Some(RAMFS_MAGIC | BTRFS_SUPER_MAGIC), _) => Self::Exact,
+            (Some(TMPFS_MAGIC | EXT4_SUPER_MAGIC | F2FS_SUPER_MAGIC), Flags(bits))
+                if bits & FS_ENCRYPT_FL == 0 =>
+            {
+                Self::Exact
+            }
+            // tmpfs needs inode flag support to enable casefolding.
+            (Some(TMPFS_MAGIC), Unsupported) => Self::Exact,
+            _ => Self::CaseSensitive,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn encrypted_ext4() -> Self {
+        Self::from_probes(
+            Some(libc::EXT4_SUPER_MAGIC as u32),
+            FlagsProbe::Flags(FS_ENCRYPT_FL),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn name_lookup(dir: &Dir) -> NameLookup {
+    let magic = rustix::fs::fstatfs(dir)
+        .ok()
+        .and_then(|st| u32::try_from(st.f_type).ok());
+    NameLookup::from_probes(magic, FlagsProbe::read(dir))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn is_case_sensitive(dir: &Dir) -> bool {
-    const MSDOS_SUPER_MAGIC: i128 = 0x4d44;
-    const EXFAT_SUPER_MAGIC: i128 = 0x2011_BAB0;
-    const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+    name_lookup(dir).case_sensitive()
+}
 
-    if let Ok(st) = rustix::fs::fstatfs(dir)
-        && matches!(i128::from(st.f_type), MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC)
-    {
-        return false;
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn direct_lookup_requires_known_byte_exact_names() {
+    use FlagsProbe::{Flags, Unavailable, Unsupported};
+    use NameLookup::{CaseInsensitive, CaseSensitive, Exact};
+
+    let lookup = NameLookup::from_probes;
+    const ZFS_SUPER_MAGIC: u32 = 0x2fc1_2fc1;
+    for magic in [
+        None,
+        Some(0x1234),
+        Some(ZFS_SUPER_MAGIC),
+        Some(libc::XFS_SUPER_MAGIC as u32),
+    ] {
+        assert_eq!(lookup(magic, Flags(0)), CaseSensitive);
+        assert_eq!(lookup(magic, Flags(FS_CASEFOLD_FL)), CaseInsensitive);
+        assert_eq!(lookup(magic, Unavailable), CaseSensitive);
+        assert_eq!(lookup(magic, Unsupported), CaseSensitive);
     }
-    // The flags ioctl needs a descriptor opened for reading.
-    match dir.open(".") {
-        Ok(file) => rustix::fs::ioctl_getflags(&file)
-            .map_or(true, |flags| flags.bits() & FS_CASEFOLD_FL == 0),
-        Err(_) => true,
+    let btrfs = Some(libc::BTRFS_SUPER_MAGIC as u32);
+    assert_eq!(lookup(btrfs, Unavailable), Exact);
+    assert_eq!(lookup(btrfs, Flags(FS_CASEFOLD_FL)), CaseInsensitive);
+    for (magic, unsupported) in [
+        (libc::TMPFS_MAGIC, Exact),
+        (libc::EXT4_SUPER_MAGIC, CaseSensitive),
+        (libc::F2FS_SUPER_MAGIC, CaseSensitive),
+    ] {
+        let magic = Some(magic as u32);
+        assert_eq!(lookup(magic, Unsupported), unsupported);
+        assert_eq!(lookup(magic, Unavailable), CaseSensitive);
+        assert_eq!(lookup(magic, Flags(FS_CASEFOLD_FL)), CaseInsensitive);
+        assert_eq!(lookup(magic, Flags(FS_ENCRYPT_FL)), CaseSensitive);
+        assert_eq!(
+            lookup(magic, Flags(FS_ENCRYPT_FL | FS_CASEFOLD_FL)),
+            CaseInsensitive
+        );
+        assert_eq!(lookup(magic, Flags(0)), Exact);
     }
 }
 

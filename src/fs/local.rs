@@ -1720,12 +1720,32 @@ pub(super) struct ListedDir<'a> {
     pub(super) dir: &'a Arc<Dir>,
     pub(super) root: &'a Arc<Dir>,
     pub(super) hidden: Option<(u64, u64)>,
+    #[cfg(target_os = "linux")]
+    lookup: volume::NameLookup,
     hidden_name: Option<(&'static str, bool)>,
     #[cfg(target_os = "linux")]
     store_name: Option<&'static str>,
 }
 
-impl ListedDir<'_> {
+impl<'a> ListedDir<'a> {
+    #[cfg(target_os = "linux")]
+    fn new(
+        dir: &'a Arc<Dir>,
+        root: &'a Arc<Dir>,
+        store: Option<&super::streams::Store>,
+        hidden_name: Option<&'static str>,
+    ) -> Self {
+        let lookup = volume::name_lookup(dir);
+        Self {
+            dir,
+            root,
+            lookup,
+            hidden: store.and_then(|s| s.key()),
+            store_name: store.and_then(|s| s.hidden_name()),
+            hidden_name: hidden_name.map(|name| (name, lookup.case_sensitive())),
+        }
+    }
+
     pub(super) fn hides(&self, name: &str) -> bool {
         self.hidden_name
             .is_some_and(|(hidden, case_sensitive)| is_hidden(name, hidden, case_sensitive))
@@ -1736,10 +1756,10 @@ impl ListedDir<'_> {
     /// the share.
     fn listed_metadata(
         &self,
-        dir: &Dir,
-        entry: &super::dir::DirEntry,
+        _dir: &Dir,
         name: &str,
         ty: super::dir::FileType,
+        nofollow: impl FnOnce() -> io::Result<Metadata>,
     ) -> io::Result<(Metadata, Option<std::fs::File>)> {
         if ty.is_symlink() {
             #[cfg(target_os = "linux")]
@@ -1753,11 +1773,11 @@ impl ListedDir<'_> {
                 return Ok((md, None));
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            if let Ok(md) = dir.metadata(name) {
+            if let Ok(md) = _dir.metadata(name) {
                 return Ok((md, None));
             }
         }
-        Ok((entry_metadata(dir, entry)?, None))
+        Ok((nofollow()?, None))
     }
 
     #[cfg(target_os = "linux")]
@@ -1857,7 +1877,77 @@ fn list_entries(
     } else {
         Default::default()
     };
-    let pattern = pattern.map(|p| Pattern::new(p, !volume::is_case_sensitive(dir)));
+    let make_entry = |name: &str, md: Metadata, _target: Option<std::fs::File>| {
+        if listed.hidden.is_some() && file_key(&md) == listed.hidden {
+            return None;
+        }
+        #[cfg_attr(
+            not(any(target_os = "linux", windows)),
+            expect(unused_mut, reason = "only Linux and Windows list extended attributes")
+        )]
+        let mut info = file_info_from_metadata(name.to_owned(), &md, root_dev);
+        #[cfg(target_os = "linux")]
+        if eas {
+            info.ea_size = listed_ea_size(dir, name, &md, _target.as_ref());
+        }
+        #[cfg(windows)]
+        if eas {
+            info.ea_size = match ea_sizes.get(name) {
+                Some(Some(size)) => *size,
+                Some(None) => super::windows_eas::entry_size(dir, name).unwrap_or_else(|e| {
+                    debug!(error = %e, name, "extended attribute size not read");
+                    0
+                }),
+                None => 0,
+            };
+        }
+        Some(SmbDirEntry { info })
+    };
+    #[cfg(target_os = "linux")]
+    let case_sensitive = listed.lookup.case_sensitive();
+    #[cfg(not(target_os = "linux"))]
+    let case_sensitive = pattern.is_some() && volume::is_case_sensitive(dir);
+
+    #[cfg(target_os = "linux")]
+    if listed.lookup == volume::NameLookup::Exact
+        && let Some(name) = pattern.filter(|p| is_valid_component(p))
+    {
+        use rustix::fs::{Access, AtFlags, accessat};
+
+        // A searchable directory need not be readable by a listing.
+        if accessat(dir, ".", Access::READ_OK, AtFlags::EACCESS).is_ok() {
+            if listed.hides(name) {
+                return Ok(Vec::new());
+            }
+            let lookup = || {
+                #[cfg(test)]
+                if let Some(hook) = &before_stat {
+                    hook(name)?;
+                }
+                dir.symlink_metadata(name)
+            };
+            match lookup() {
+                Ok(md) if md.file_type().is_symlink() => match listed.link_target(name) {
+                    Ok((file, md)) => {
+                        return Ok(make_entry(name, md, Some(file)).into_iter().collect());
+                    }
+                    Err(e) if is_in_store(&e) => return Ok(Vec::new()),
+                    // Reading the link can update its access time or race with removal.
+                    Err(_) => {}
+                },
+                Ok(md) => return Ok(make_entry(name, md, None).into_iter().collect()),
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ENAMETOOLONG) =>
+                {
+                    return Ok(Vec::new());
+                }
+                // The scan can supply a file type and inode when stat fails.
+                Err(_) => {}
+            }
+        }
+    }
+    let pattern = pattern.map(|p| Pattern::new(p, !case_sensitive));
     let mut out = Vec::new();
     for entry in dir.entries()? {
         let entry = entry?;
@@ -1880,9 +1970,9 @@ fn list_entries(
             if let Some(hook) = &before_stat {
                 hook(name)?;
             }
-            listed.listed_metadata(dir, &entry, name, ty)
+            listed.listed_metadata(dir, name, ty, || entry_metadata(dir, &entry))
         });
-        let (md, _target) = match metadata {
+        let (md, target) = match metadata {
             Ok(found) => found,
             // Removed since the scan, or a link into the stream store.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1917,30 +2007,9 @@ fn list_entries(
             }
             Err(e) => return Err(e),
         };
-        if listed.hidden.is_some() && file_key(&md) == listed.hidden {
-            continue;
+        if let Some(entry) = make_entry(name, md, target) {
+            out.push(entry);
         }
-        #[cfg_attr(
-            not(any(target_os = "linux", windows)),
-            expect(unused_mut, reason = "only Linux and Windows list extended attributes")
-        )]
-        let mut info = file_info_from_metadata(name.to_owned(), &md, root_dev);
-        #[cfg(target_os = "linux")]
-        if eas {
-            info.ea_size = listed_ea_size(dir, name, &md, _target.as_ref());
-        }
-        #[cfg(windows)]
-        if eas {
-            info.ea_size = match ea_sizes.get(name) {
-                Some(Some(size)) => *size,
-                Some(None) => super::windows_eas::entry_size(dir, name).unwrap_or_else(|e| {
-                    debug!(error = %e, name, "extended attribute size not read");
-                    0
-                }),
-                None => 0,
-            };
-        }
-        out.push(SmbDirEntry { info });
     }
     Ok(out)
 }
@@ -2181,12 +2250,28 @@ impl LocalFsBackend {
             return Err(SmbError::SpecialFile);
         }
 
-        if directory {
-            // Directory CREATE intents: Create / OpenOrCreate / OverwriteOrCreate
-            // imply mkdir; Open / Truncate require existing.
-            let intent = opts.intent;
+        let dir_intent = if directory {
+            Some(opts.intent)
+        } else if existing.is_some_and(|ty| ty.is_dir()) {
+            if non_directory {
+                return Err(SmbError::IsDirectory);
+            }
+            match opts.intent {
+                OpenIntent::Open | OpenIntent::OpenOrCreate => Some(OpenIntent::Open),
+                OpenIntent::Create => return Err(SmbError::Exists),
+                OpenIntent::Truncate | OpenIntent::OverwriteOrCreate => {
+                    return Err(SmbError::IsDirectory);
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(intent) = dir_intent {
             let at = located.clone();
-            let made = spawn_blocking(move || -> io::Result<(Dir, OpenAction)> {
+            #[cfg(target_os = "linux")]
+            let store = self.store.clone();
+            let made = spawn_blocking(move || {
                 let action = match intent {
                     OpenIntent::Open => OpenAction::Opened,
                     OpenIntent::Create => {
@@ -2205,6 +2290,15 @@ impl LocalFsBackend {
                 };
                 let dir = open_dir_handle(&root, &rel, write_attributes)?;
                 at.verify(&dir)?;
+                #[cfg(target_os = "linux")]
+                let dir = {
+                    // Both directory descriptors keep their identity across renames.
+                    let hidden = match store {
+                        Some(store) => store.hidden_in(&dir)?,
+                        None => None,
+                    };
+                    (dir, hidden)
+                };
                 Ok((dir, action))
             })
             .await
@@ -2213,12 +2307,16 @@ impl LocalFsBackend {
             #[cfg(windows)]
             let made = self.discard_collided(&located, true, made).await;
             let (dir_handle, action) = made.map_err(io_to_smb)?;
+            #[cfg(target_os = "linux")]
+            let (dir_handle, hidden_name) = dir_handle;
 
             let handle: Box<dyn Handle> = Box::new(LocalHandle::Dir {
                 root: Arc::clone(&self.root),
                 name: file_name_for(path),
                 root_dev: self.root_dev,
                 dir_handle: Arc::new(dir_handle),
+                #[cfg(target_os = "linux")]
+                hidden_name,
                 read_only,
                 eas: self.eas,
                 #[cfg(target_os = "linux")]
@@ -2231,49 +2329,6 @@ impl LocalFsBackend {
                 trash: Arc::clone(&self.trash),
             });
             return Ok((handle, action));
-        }
-
-        if existing.is_some_and(|ty| ty.is_dir()) {
-            if non_directory {
-                return Err(SmbError::IsDirectory);
-            }
-            match opts.intent {
-                OpenIntent::Open | OpenIntent::OpenOrCreate => {
-                    let root = Arc::clone(&root);
-                    let rel = rel.clone();
-                    let located = located.clone();
-                    let dir_handle = spawn_blocking(move || {
-                        let dir = open_dir_handle(&root, &rel, write_attributes)?;
-                        located.verify(&dir)?;
-                        Ok::<_, io::Error>(dir)
-                    })
-                    .await
-                    .map_err(join_to_io)
-                    .map_err(io_to_smb)?
-                    .map_err(io_to_smb)?;
-                    let handle: Box<dyn Handle> = Box::new(LocalHandle::Dir {
-                        root: Arc::clone(&self.root),
-                        name: file_name_for(path),
-                        root_dev: self.root_dev,
-                        dir_handle: Arc::new(dir_handle),
-                        read_only,
-                        eas: self.eas,
-                        #[cfg(target_os = "linux")]
-                        open: self.streams.clone(),
-                        #[cfg(target_os = "linux")]
-                        hub: self.hub.clone(),
-                        #[cfg(target_os = "linux")]
-                        store: self.store.clone(),
-                        #[cfg(windows)]
-                        trash: Arc::clone(&self.trash),
-                    });
-                    return Ok((handle, OpenAction::Opened));
-                }
-                OpenIntent::Create => return Err(SmbError::Exists),
-                OpenIntent::Truncate | OpenIntent::OverwriteOrCreate => {
-                    return Err(SmbError::IsDirectory);
-                }
-            }
         }
 
         // 2. Open the file for the intent.
@@ -3109,6 +3164,8 @@ enum LocalHandle {
         name: String,
         root_dev: Option<u64>,
         dir_handle: Arc<Dir>,
+        #[cfg(target_os = "linux")]
+        hidden_name: Option<&'static str>,
         read_only: bool,
         /// The share stores extended attributes.
         eas: bool,
@@ -3420,6 +3477,8 @@ impl Handle for LocalHandle {
                 eas,
                 #[cfg(windows)]
                 trash,
+                #[cfg(target_os = "linux")]
+                hidden_name,
                 ..
             } => {
                 let dir_handle = Arc::clone(dir_handle);
@@ -3429,32 +3488,24 @@ impl Handle for LocalHandle {
                 #[cfg(all(test, unix))]
                 let before_stat = tests::BEFORE_STAT.try_with(Arc::clone).ok();
                 #[cfg(target_os = "linux")]
-                let store = self.store();
+                let (store, hidden_name) = (self.store(), *hidden_name);
                 #[cfg(windows)]
                 let trash = Arc::clone(trash);
                 spawn_blocking(move || {
                     #[cfg(target_os = "linux")]
-                    let hidden = store.as_ref().and_then(|store| store.key());
-                    #[cfg(target_os = "linux")]
-                    let hidden_name = store
-                        .as_ref()
-                        .and_then(|store| store.hidden_in(&dir_handle))
-                        .map(|name| (name, volume::is_case_sensitive(&dir_handle)));
+                    let listed = ListedDir::new(&dir_handle, &root, store.as_deref(), hidden_name);
                     #[cfg(not(target_os = "linux"))]
-                    let hidden = None;
-                    #[cfg(windows)]
-                    let hidden_name = trash.hidden_in(&dir_handle);
-                    #[cfg(not(any(windows, target_os = "linux")))]
-                    let hidden_name = None;
+                    let listed = ListedDir {
+                        dir: &dir_handle,
+                        root: &root,
+                        hidden: None,
+                        #[cfg(windows)]
+                        hidden_name: trash.hidden_in(&dir_handle),
+                        #[cfg(not(windows))]
+                        hidden_name: None,
+                    };
                     list_entries(
-                        &ListedDir {
-                            dir: &dir_handle,
-                            root: &root,
-                            hidden,
-                            hidden_name,
-                            #[cfg(target_os = "linux")]
-                            store_name: store.as_ref().and_then(|s| s.hidden_name()),
-                        },
+                        &listed,
                         pat.as_deref(),
                         root_dev,
                         eas,
@@ -3476,11 +3527,11 @@ impl Handle for LocalHandle {
             LocalHandle::Dir {
                 dir_handle,
                 hub: Some(hub),
+                hidden_name,
                 ..
             } => {
                 let watch = hub.watch(&**dir_handle);
-                let hidden = self.store().and_then(|store| store.hidden_in(dir_handle));
-                Ok(match (watch, hidden) {
+                Ok(match (watch, *hidden_name) {
                     (Some(watch), Some(hidden)) => Some(Box::new(Hiding {
                         inner: watch,
                         hidden,
@@ -3618,7 +3669,11 @@ impl Handle for LocalHandle {
         entries: &[(&str, &[(StreamName, u32)])],
     ) -> SmbResult<Vec<Vec<Option<(u64, Bytes)>>>> {
         let LocalHandle::Dir {
-            dir_handle, root, ..
+            dir_handle,
+            root,
+            #[cfg(target_os = "linux")]
+            hidden_name,
+            ..
         } = self
         else {
             return Err(SmbError::NotADirectory);
@@ -3635,16 +3690,9 @@ impl Handle for LocalHandle {
                 .open_streams()
                 .zip(self.store())
                 .ok_or(SmbError::NotSupported)?;
+            let hidden_name = *hidden_name;
             move || {
-                let listed = ListedDir {
-                    dir: &dir,
-                    root: &root,
-                    hidden: store.key(),
-                    store_name: store.hidden_name(),
-                    hidden_name: store
-                        .hidden_in(&dir)
-                        .map(|name| (name, volume::is_case_sensitive(&dir))),
-                };
+                let listed = ListedDir::new(&dir, &root, Some(&store), hidden_name);
                 super::streams::peek_entries(&listed, &open, &store, &entries)
             }
         };
@@ -4892,6 +4940,25 @@ pub(super) mod tests {
     }
 
     #[cfg(unix)]
+    fn assert_same_listing(a: &FileInfo, b: &FileInfo) {
+        let fields = |info: &FileInfo| {
+            (
+                info.name.clone(),
+                (info.end_of_file, info.allocation_size),
+                (info.file_attributes, info.read_only, info.is_directory),
+                info.creation_time,
+                info.last_access_time,
+                info.last_write_time,
+                info.change_time,
+                info.file_index,
+                info.ea_size,
+                info.unix_mode,
+            )
+        };
+        assert_eq!(fields(a), fields(b));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn unreadable_entry_stat_does_not_fail_listing() {
         use crate::backend::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
@@ -4913,25 +4980,11 @@ pub(super) mod tests {
             Ok::<_, SmbError>(entries)
         };
         let baseline = list(Arc::new(|_| Ok(()))).await.unwrap();
-        let metadata = |info: &FileInfo| {
-            (
-                info.name.clone(),
-                (info.end_of_file, info.allocation_size),
-                info.attributes(),
-                info.creation_time,
-                info.last_access_time,
-                info.last_write_time,
-                info.change_time,
-                info.file_index,
-                info.ea_size,
-                info.unix_mode,
-            )
-        };
         let check_neighbors = |a: &FileInfo, z: &FileInfo| {
             assert_eq!((a.name.as_str(), a.end_of_file), ("a.txt", 3));
             assert_eq!((z.name.as_str(), z.end_of_file), ("z.txt", 5));
-            assert_eq!(metadata(a), metadata(&baseline[0].info));
-            assert_eq!(metadata(z), metadata(&baseline[2].info));
+            assert_same_listing(a, &baseline[0].info);
+            assert_same_listing(z, &baseline[2].info);
         };
         let fail = |errno| -> StatHook {
             Arc::new(move |name| {
@@ -4947,7 +5000,13 @@ pub(super) mod tests {
             check_neighbors(&entries[0].info, &entries[2].info);
             let bad = &entries[1].info;
             assert_eq!(bad.attributes(), FILE_ATTRIBUTE_NORMAL);
-            assert_eq!(metadata(bad), metadata(&FileInfo::new("bad.txt")));
+            assert_same_listing(bad, &FileInfo::new("bad.txt"));
+            let exact = BEFORE_STAT
+                .scope(fail(errno), dir.list_dir(Some("bad.txt")))
+                .await
+                .unwrap();
+            assert_eq!(exact.len(), 1);
+            assert_same_listing(&exact[0].info, bad);
         }
         assert!(matches!(
             list(fail(libc::EINVAL)).await,
@@ -4972,7 +5031,12 @@ pub(super) mod tests {
         let mut expected = FileInfo::new("bad.txt");
         expected.is_directory = true;
         assert_eq!(entries[1].info.attributes(), FILE_ATTRIBUTE_DIRECTORY);
-        assert_eq!(metadata(&entries[1].info), metadata(&expected));
+        assert_same_listing(&entries[1].info, &expected);
+        let exact = BEFORE_STAT
+            .scope(fail(libc::EIO), dir.list_dir(Some("bad.txt")))
+            .await
+            .unwrap();
+        assert_same_listing(&exact[0].info, &expected);
 
         // Drop search permission after the directory iterator has opened.
         let root = td.path().to_owned();
@@ -4989,8 +5053,325 @@ pub(super) mod tests {
             assert_eq!(entries[1].info.attributes(), FILE_ATTRIBUTE_DIRECTORY);
             assert!(entries.iter().all(|e| e.info.file_index == 0));
         }
+        if !rustix::process::geteuid().is_root() {
+            fs::set_permissions(td.path(), fs::Permissions::from_mode(0o100)).unwrap();
+            let denied = dir.list_dir(Some("bad.txt")).await;
+            fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(matches!(denied, Err(SmbError::AccessDenied)));
+        }
         let recovered = dir.list_dir(Some("bad.txt")).await.unwrap();
         assert_ne!(recovered[0].info.file_index, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exact_name_dangling_link_reports_current_metadata() {
+        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+        use std::os::unix::fs::symlink;
+
+        let td = tempdir().unwrap();
+        let link = td.path().join("link");
+        symlink("missing", &link).unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let (dir, _) = backend
+            .open(&SmbPath::root(), opts_open_dir())
+            .await
+            .unwrap();
+        let old = Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        utimensat(
+            CWD,
+            &link,
+            &Timestamps {
+                last_access: old,
+                last_modification: old,
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+        // Each readlink can advance the timestamp again on a strictatime mount.
+        for pattern in [Some("link"), None] {
+            let entries = dir.list_dir(pattern).await.unwrap();
+            let accessed = link.symlink_metadata().unwrap().accessed().unwrap();
+            assert_eq!(
+                entries[0].info.last_access_time,
+                system_time_to_filetime(accessed)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exact_name_omits_link_removed_during_resolution() {
+        if !crate::tests::util::alone_in_child(
+            module_path!(),
+            "exact_name_omits_link_removed_during_resolution",
+        ) {
+            return;
+        }
+        let td = tempdir().unwrap();
+        let sub = td.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let link = sub.join("link");
+        std::os::unix::fs::symlink("../missing", &link).unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let (dir, _) = backend.open(&p("sub"), opts_open_dir()).await.unwrap();
+        *lock_hook() = Some(Box::new(move || std::fs::remove_file(&link).unwrap()));
+        let exact = dir.list_dir(Some("link")).await.unwrap();
+        *lock_hook() = None;
+        assert!(!sub.join("link").is_symlink());
+        assert!(exact.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn trace_exact_queries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (mode, label) in [(0o700, "cached"), (0o755, "read-only")] {
+            let td = tempdir().unwrap();
+            let store = td.path().join(".smb-streams");
+            std::fs::create_dir(&store).unwrap();
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::write(td.path().join("hit"), b"data").unwrap();
+            let backend = LocalFsBackend::new(td.path()).unwrap();
+            let backend = if mode == 0o755 {
+                backend.read_only()
+            } else {
+                backend
+            };
+            let (dir, _) = backend
+                .open(&SmbPath::root(), opts_open_dir())
+                .await
+                .unwrap();
+            let streams = backend.store.as_ref().unwrap();
+            assert_eq!(streams.key().is_some(), mode == 0o700);
+            let long = "\u{e9}".repeat(128);
+            for (case, name) in [("hit", "hit"), ("miss", "miss"), ("long", long.as_str())] {
+                eprintln!("BEGIN {label} {case}");
+                let result = dir.list_dir(Some(name)).await.unwrap();
+                eprintln!("END");
+                assert_eq!(result.len(), usize::from(name == "hit"));
+            }
+            if mode == 0o755 {
+                std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+                eprintln!("BEGIN recovered hit");
+                let result = dir.list_dir(Some("hit")).await.unwrap();
+                eprintln!("END");
+                assert_eq!(result.len(), 1);
+                assert!(streams.key().is_some());
+            }
+            assert!(dir.list_dir(Some(".smb-streams")).await.unwrap().is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn trace_queries(test: &str, inject: bool) -> Option<String> {
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut cmd = std::process::Command::new("strace");
+        cmd.args([
+            "-f",
+            "-qq",
+            "-e",
+            "signal=none",
+            "-e",
+            "trace=%%stat,%%statfs,?open,openat,openat2,getdents64",
+        ]);
+        if inject {
+            cmd.args(["-e", "inject=fstatfs:error=EIO"]);
+        }
+        let out = cmd
+            .arg(std::env::current_exe().unwrap())
+            .args([&format!("{module}::{test}"), "--exact", "--nocapture"])
+            .env("SMB_TRACE_QUERIES", "1")
+            .output();
+        let out = match out {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            result => result.unwrap(),
+        };
+        let trace = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{trace}");
+        Some(trace)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn query_trace<'a>(trace: &'a str, label: &str) -> &'a str {
+        trace
+            .split_once(&format!("BEGIN {label}\n"))
+            .unwrap()
+            .1
+            .split_once("END\n")
+            .unwrap()
+            .0
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exact_name_enumerates_when_filesystem_probe_fails() {
+        if std::env::var_os("SMB_TRACE_QUERIES").is_none()
+            && let Some(trace) =
+                trace_queries("exact_name_enumerates_when_filesystem_probe_fails", true)
+        {
+            let queries = query_trace(&trace, "unicode");
+            assert!(queries.contains("INJECTED"), "{queries}");
+            assert!(queries.contains("getdents64("), "{queries}");
+            return;
+        }
+        let td = tempdir().unwrap();
+        std::fs::write(td.path().join("caf\u{e9}"), b"data").unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let (dir, _) = backend
+            .open(&SmbPath::root(), opts_open_dir())
+            .await
+            .unwrap();
+        eprintln!("BEGIN unicode");
+        let result = dir.list_dir(Some("cafe\u{301}")).await.unwrap();
+        eprintln!("END");
+        assert!(result.is_empty());
+        assert_eq!(dir.list_dir(Some("caf\u{e9}")).await.unwrap().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exact_name_query_is_constant_time() {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        use std::fs;
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+
+        if std::env::var_os("SMB_TRACE_QUERIES").is_some() {
+            return trace_exact_queries().await;
+        }
+        let td = tempdir().unwrap();
+        let root = td.path().join("share");
+        fs::create_dir(&root).unwrap();
+        for i in 0..10_000 {
+            fs::File::create(root.join(format!("f{i:04}"))).unwrap();
+        }
+        fs::write(root.join("f5000"), b"target").unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join(".smb-streams"))
+            .unwrap();
+        let backend = LocalFsBackend::new(&root).unwrap();
+        let caps = backend.capabilities();
+        if !caps.case_sensitive {
+            return;
+        }
+        let direct = volume::name_lookup(&backend.root) == volume::NameLookup::Exact;
+        if let Ok(st) = rustix::fs::fstatfs(&*backend.root)
+            && st.f_type as u32 == libc::TMPFS_MAGIC as u32
+            && let Ok(file) = backend.root.open(".")
+            && rustix::fs::ioctl_getflags(file).is_ok()
+        {
+            assert!(direct);
+        }
+        if direct
+            && caps.named_streams
+            && let Some(trace) = trace_queries("exact_name_query_is_constant_time", false)
+        {
+            for label in [
+                "cached hit",
+                "cached miss",
+                "read-only hit",
+                "read-only miss",
+                "recovered hit",
+                "cached long",
+                "read-only long",
+            ] {
+                let section = query_trace(&trace, label);
+                let calls = section.lines().count();
+                let scans = section.matches("getdents64(").count();
+                eprintln!("{label}: {calls} calls, {scans} getdents64");
+                if label == "recovered hit" {
+                    assert!(section.contains(".smb-streams"), "{section}");
+                }
+                assert_eq!(scans, 0, "{section}");
+                assert!((1..=5).contains(&calls), "{section}");
+            }
+        }
+        if caps.extended_attributes {
+            open(&backend, "f5000")
+                .await
+                .set_eas(&[crate::Ea::new("tag", "value")])
+                .await
+                .unwrap();
+        }
+        let (dir, _) = backend
+            .open(&SmbPath::root(), opts_open_dir())
+            .await
+            .unwrap();
+        let all = dir.list_dir(None).await.unwrap();
+        let expected = &all.iter().find(|e| e.info.name == "f5000").unwrap().info;
+        assert_eq!(expected.ea_size > 0, caps.extended_attributes);
+
+        // Reading directory entries raises IN_ACCESS even when no names match.
+        let watch = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&watch, &root, WatchFlags::ACCESS).unwrap();
+        let scanned = || match rustix::io::read(&watch, &mut [0u8; 4096][..]) {
+            Ok(_) => true,
+            Err(rustix::io::Errno::AGAIN) => false,
+            Err(e) => panic!("inotify read: {e}"),
+        };
+        let hit = dir.list_dir(Some("f5000")).await.unwrap();
+        let hit_scanned = scanned();
+        let miss = dir.list_dir(Some("missing")).await.unwrap();
+        let miss_scanned = scanned();
+        let long = dir.list_dir(Some(&"\u{e9}".repeat(128))).await.unwrap();
+        assert!(long.is_empty());
+        assert_eq!(scanned(), !direct);
+        assert_eq!(hit.len(), 1);
+        assert_same_listing(&hit[0].info, expected);
+        assert!(miss.is_empty());
+        assert_eq!((hit_scanned, miss_scanned), (!direct, !direct));
+        let unsized_hit = dir.list_dir_sized(Some("f5000"), false).await.unwrap();
+        assert_eq!(unsized_hit[0].info.ea_size, 0);
+        assert_eq!(scanned(), !direct);
+
+        let mut listed =
+            ListedDir::new(&backend.root, &backend.root, backend.store.as_deref(), None);
+        listed.lookup = volume::NameLookup::encrypted_ext4();
+        let encrypted =
+            list_entries(&listed, Some("f5000"), backend.root_dev, backend.eas, None).unwrap();
+        assert!(scanned());
+        assert_eq!(encrypted.len(), 1);
+        assert_same_listing(&encrypted[0].info, expected);
+
+        let wanted: Vec<_> = (5000..5010).map(|i| format!("f{i}")).collect();
+        for pattern in ["f500*", "f500?", "f500<", "f500>"] {
+            let entries = dir.list_dir(Some(pattern)).await.unwrap();
+            assert!(scanned(), "{pattern}");
+            let mut names: Vec<_> = entries.into_iter().map(|e| e.info.name).collect();
+            names.sort();
+            assert_eq!(names, wanted, "{pattern}");
+        }
+        assert_eq!(dir.list_dir(Some("f5000\"")).await.unwrap().len(), 1);
+        assert!(scanned());
+
+        fs::create_dir(root.join("a")).unwrap();
+        fs::write(root.join("a/b"), b"nested").unwrap();
+        fs::write(td.path().join("outside"), b"private").unwrap();
+        symlink("../f5000", root.join("a/link")).unwrap();
+        symlink("../../outside", root.join("a/escape")).unwrap();
+        for name in [".", "..", "a/b", r"a\b", "f5000\0", "F5000"] {
+            assert!(
+                dir.list_dir(Some(name)).await.unwrap().is_empty(),
+                "{name:?}"
+            );
+        }
+        if caps.named_streams {
+            symlink(".smb-streams", root.join("alias")).unwrap();
+            for name in [".smb-streams", "alias"] {
+                assert!(dir.list_dir(Some(name)).await.unwrap().is_empty(), "{name}");
+            }
+        }
+        let (sub, _) = backend.open(&p("a"), opts_open_dir()).await.unwrap();
+        let link = sub.list_dir(Some("link")).await.unwrap();
+        assert_eq!(link[0].info.file_index, expected.file_index);
+        assert_eq!(link[0].info.end_of_file, expected.end_of_file);
+        assert_eq!(link[0].info.ea_size, expected.ea_size);
+        let escape = sub.list_dir(Some("escape")).await.unwrap();
+        assert_eq!(escape[0].info.unix_mode.unwrap() & 0o170_000, 0o120_000);
     }
 
     #[tokio::test]

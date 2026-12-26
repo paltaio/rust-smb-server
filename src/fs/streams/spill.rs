@@ -330,12 +330,12 @@ fn stream_of(file_name: &str) -> Option<StreamName> {
 
 /// Fails unless what `fd` is open on belongs to the server's user and
 /// gives no access to group or others.
-fn check_private(fd: &impl AsFd) -> io::Result<()> {
+fn check_private(fd: &impl AsFd) -> io::Result<(u64, u64)> {
     let st = rustix::fs::fstat(fd)?;
     if st.st_uid != euid() || st.st_mode & 0o077 != 0 {
         return Err(refused());
     }
-    Ok(())
+    Ok((st.st_dev, st.st_ino))
 }
 
 /// Opens the directory `name` in `parent` without following a symlink,
@@ -359,13 +359,26 @@ fn open_dir(parent: &impl AsFd, name: impl AsRef<OsStr>, create: bool) -> io::Re
     Ok(Some(Dir::from_std_file(File::from(fd))))
 }
 
+struct PrivateDir {
+    dir: Dir,
+    key: (u64, u64),
+}
+
 /// Opens the private directory `name` in `parent`, as [`open_dir`] does.
-fn open_private_dir(parent: &impl AsFd, name: &str, create: bool) -> io::Result<Option<Dir>> {
+fn open_private_dir(
+    parent: &impl AsFd,
+    name: &str,
+    create: bool,
+) -> io::Result<Option<PrivateDir>> {
     let Some(dir) = open_dir(parent, name, create)? else {
         return Ok(None);
     };
-    check_private(&dir)?;
-    Ok(Some(dir))
+    let key = check_private(&dir)?;
+    Ok(Some(PrivateDir { dir, key }))
+}
+
+fn open_entry(parent: &Dir, name: &str) -> io::Result<Option<Dir>> {
+    Ok(open_private_dir(parent, name, false)?.map(|entry| entry.dir))
 }
 
 /// Opens the file `name` in the entry `dir` without following a symlink,
@@ -672,7 +685,7 @@ fn id_of_entries(dir: &Dir) -> io::Result<Option<[u8; 16]>> {
         else {
             continue;
         };
-        let Some(entry) = open_private_dir(dir, name, false).map_err(|_| refused())? else {
+        let Some(entry) = open_entry(dir, name).map_err(|_| refused())? else {
             continue;
         };
         let mut stored = Vec::new();
@@ -716,10 +729,10 @@ impl Store {
     /// The store in `dir`, which must be private to the server's user and
     /// lie outside `root`, the share root.
     pub(in crate::fs) fn at(dir: Dir, root: &Dir) -> io::Result<Self> {
-        let dir = open_dir(&dir, ".", false)?.ok_or(io::ErrorKind::NotFound)?;
-        check_private(&dir)?;
+        let PrivateDir { dir, key } =
+            open_private_dir(&dir, ".", false)?.ok_or(io::ErrorKind::NotFound)?;
         let root_key = dir_key(root)?;
-        let mut at = dir_key(&dir)?;
+        let mut at = key;
         let mut up = File::from(dir.as_fd().try_clone_to_owned()?);
         loop {
             if at == root_key {
@@ -740,7 +753,6 @@ impl Store {
             }
             (up, at) = (parent, parent_key);
         }
-        let key = dir_key(&dir)?;
         Ok(Self {
             at: At::Dir(dir),
             key: Mutex::new(Some(key)),
@@ -770,16 +782,16 @@ impl Store {
 
     /// The name the store takes in `dir` when `dir` is the share root it
     /// lies in.
-    pub(in crate::fs) fn hidden_in(&self, dir: &impl AsFd) -> Option<&'static str> {
+    pub(in crate::fs) fn hidden_in(&self, dir: &impl AsFd) -> io::Result<Option<&'static str>> {
         let At::Share(root) = &self.at else {
-            return None;
+            return Ok(None);
         };
-        (dir_key(dir).ok()? == dir_key(&**root).ok()?).then_some(STORE_NAME)
+        Ok((dir_key(dir)? == dir_key(&**root)?).then_some(STORE_NAME))
     }
 
     /// The store directory, made with `create`, checked private. `None`
     /// if it is missing.
-    fn dir(&self, create: bool) -> io::Result<Option<Dir>> {
+    fn dir(&self, create: bool) -> io::Result<Option<PrivateDir>> {
         let dir = match &self.at {
             // Anything but a directory there is no store this server uses.
             At::Share(root) => match self.share_dir(root, create) {
@@ -795,19 +807,19 @@ impl Store {
             },
             At::Dir(dir) => {
                 let dir = dir.try_clone()?;
-                check_private(&dir)?;
-                Some(dir)
+                let key = check_private(&dir)?;
+                Some(PrivateDir { dir, key })
             }
         };
         if let Some(dir) = &dir {
-            *lock(&self.key) = Some(dir_key(dir)?);
+            *lock(&self.key) = Some(dir.key);
         }
         Ok(dir)
     }
 
     /// The store in the share root `root`, made on disk, the root's entry
     /// for it included, with `create`.
-    fn share_dir(&self, root: &Dir, create: bool) -> io::Result<Option<Dir>> {
+    fn share_dir(&self, root: &Dir, create: bool) -> io::Result<Option<PrivateDir>> {
         if let Some(dir) = open_private_dir(root, STORE_NAME, false)? {
             return Ok(Some(dir));
         }
@@ -824,17 +836,16 @@ impl Store {
         if let Some(key) = *lock(&self.key) {
             return Some(key);
         }
-        self.dir(false).ok().flatten()?;
-        *lock(&self.key)
+        self.dir(false).ok().flatten().map(|dir| dir.key)
     }
 
     /// The store directory, made with `create` and held. `None` if it is
     /// missing.
     pub(in crate::fs) fn hold(&self, create: bool) -> io::Result<Option<Held>> {
-        let Some(dir) = self.dir(create)? else {
+        let Some(PrivateDir { dir, key }) = self.dir(create)? else {
             return Ok(None);
         };
-        let shared = Shared::take(sweep_lock(dir_key(&dir)?));
+        let shared = Shared::take(sweep_lock(key));
         let id = store_id(&dir).map_err(|e| {
             if !not_ours(&e) {
                 debug!(error = %e, "stream store id not made");
@@ -856,7 +867,7 @@ impl Store {
             Found::Record(record) if record.store != held.id => return Ok(Standing::Foreign),
             Found::Record(record) => record,
         };
-        let dir = match open_private_dir(&held.dir, &record.dir_name(), false) {
+        let dir = match open_entry(&held.dir, &record.dir_name()) {
             Ok(Some(dir)) => dir,
             Ok(None) => return Ok(Standing::Lost),
             Err(e) if not_ours(&e) => return Ok(Standing::Foreign),
@@ -916,8 +927,7 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
             let made = (|| {
-                let dir =
-                    open_private_dir(&held.dir, &name, false)?.ok_or(io::ErrorKind::NotFound)?;
+                let dir = open_entry(&held.dir, &name)?.ok_or(io::ErrorKind::NotFound)?;
                 let owner = open_file(
                     &dir,
                     OWNER_FILE,
@@ -1024,11 +1034,10 @@ impl Store {
         let Some(store) = self.dir(false)? else {
             return Ok(0);
         };
-        let store_key = dir_key(&store)?;
-        let used = referenced(root, store_key)?;
-        let _all = Exclusive::take(sweep_lock(store_key));
+        let used = referenced(root, store.key)?;
+        let _all = Exclusive::take(sweep_lock(store.key));
         let mut removed = 0;
-        for entry in store.entries()? {
+        for entry in store.dir.entries()? {
             let name = entry?.file_name();
             let Some(name) = name.to_str() else {
                 continue;
@@ -1036,14 +1045,14 @@ impl Store {
             let Some(id) = unhex(name).filter(|id| id.len() == 16) else {
                 continue;
             };
-            let Some(dir) = open_private_dir(&store, name, false)? else {
+            let Some(dir) = open_entry(&store.dir, name)? else {
                 continue;
             };
             if used.contains(id.as_slice()) {
                 remove_if_there(&dir, UNREFERENCED)?;
                 drop_leftovers(&dir)?;
             } else if exists(&dir, UNREFERENCED) {
-                store.remove_dir_all(name)?;
+                store.dir.remove_dir_all(name)?;
                 removed += 1;
             } else {
                 drop(open_file(
