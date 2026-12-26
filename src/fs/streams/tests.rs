@@ -8,6 +8,7 @@ use crate::backend::{FILE_ATTRIBUTE_READONLY, OpenOptions, ShareBackend};
 use crate::fs::LocalFsBackend;
 use crate::fs::local::tests::{mkfifo, release};
 use crate::path::SmbPath;
+use crate::tests::faulty::{BLOCK_RENAME_BACK, FAIL_RENAME_SYNC};
 
 /// A backend on a new directory beside the test binary, on the build's
 /// filesystem, or `None` where that filesystem has no user extended
@@ -942,29 +943,6 @@ async fn check_spilled_stream_under_emfile() {
     assert!(overwrite_failed);
 }
 
-#[test]
-fn a_spill_rename_can_fail_at_the_directory_sync() {
-    if !alone_in_child("a_spill_rename_can_fail_at_the_directory_sync") {
-        return;
-    }
-    let td = tempfile::tempdir().unwrap();
-    let dir = Dir::from_std_file(File::open(td.path()).unwrap());
-    let streams = spill::Spilled {
-        dir,
-        names: Vec::new(),
-    };
-    let (from, to) = (name("a"), name("b"));
-    streams.dir.write(hex(b"a"), b"data").unwrap();
-    spill::FAIL_RENAME_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
-    streams.rename(&from, &to).unwrap();
-    let error = streams.sync_dir().unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::EIO));
-    assert_eq!(streams.dir.read(hex(b"b")).unwrap(), b"data");
-    streams.rename(&to, &from).unwrap();
-    streams.sync_dir().unwrap();
-    assert_eq!(streams.dir.read(hex(b"a")).unwrap(), b"data");
-}
-
 #[tokio::test]
 async fn spill_rename_fsync_eio_preserves_source_data() {
     use std::sync::atomic::Ordering;
@@ -972,7 +950,9 @@ async fn spill_rename_fsync_eio_preserves_source_data() {
     if !alone_in_child("spill_rename_fsync_eio_preserves_source_data") {
         return;
     }
-    let (td, backend) = backend().expect("the test filesystem needs user extended attributes");
+    let Some((td, backend)) = backend() else {
+        return;
+    };
     let source = pattern(80 * 1024);
     let large = vec![0xaa; 70 * 1024];
     for (path, target, blocked) in [
@@ -984,8 +964,8 @@ async fn spill_rename_fsync_eio_preserves_source_data() {
         create(&backend, path, "src", &source).await;
         create(&backend, path, "dst", target).await;
         let (src, _) = open(&backend, path, "src", OpenIntent::Open).await.unwrap();
-        spill::BLOCK_RENAME_BACK.store(blocked, Ordering::SeqCst);
-        spill::FAIL_RENAME_SYNC.store(true, Ordering::SeqCst);
+        BLOCK_RENAME_BACK.store(blocked, Ordering::SeqCst);
+        FAIL_RENAME_SYNC.store(true, Ordering::SeqCst);
         let result = backend
             .rename_stream(
                 &p(path),
@@ -999,7 +979,7 @@ async fn spill_rename_fsync_eio_preserves_source_data() {
             matches!(result, Err(SmbError::Io(ref e)) if e.raw_os_error() == Some(libc::EIO)),
             "{path}: {result:?}"
         );
-        assert!(!spill::FAIL_RENAME_SYNC.load(Ordering::SeqCst));
+        assert!(!FAIL_RENAME_SYNC.load(Ordering::SeqCst));
 
         if blocked {
             std::fs::remove_dir(spilled(&td, path, "src")).unwrap();
@@ -1142,16 +1122,20 @@ async fn sweep_detaches_copied_spilled_streams_safely() {
     copy_file();
     std::fs::hard_link(&copy, td.path().join("alias")).unwrap();
     let record = xattr(&copy, "user.smb-server.streams").unwrap();
-    spill::FAIL_RENAME_SYNC.store(true, Ordering::SeqCst);
+    spill::FAIL_RECORD_UPDATE.store(true, Ordering::SeqCst);
     assert_eq!(backend.sweep_streams().await.unwrap(), 1);
-    assert!(!spill::FAIL_RENAME_SYNC.load(Ordering::SeqCst));
+    assert!(!spill::FAIL_RECORD_UPDATE.load(Ordering::SeqCst));
     assert_eq!(xattr(&copy, "user.smb-server.streams").unwrap(), record);
     let entries: Vec<_> = std::fs::read_dir(td.path().join(".smb-streams"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.is_dir())
         .collect();
-    assert_eq!(entries, [shared]);
+    assert_eq!(entries, std::slice::from_ref(&shared));
+    FAIL_RENAME_SYNC.store(true, Ordering::SeqCst);
+    assert_eq!(backend.sweep_streams().await.unwrap(), 0);
+    assert!(!FAIL_RENAME_SYNC.load(Ordering::SeqCst));
+    assert_eq!(xattr(&copy, "user.smb-server.streams").unwrap(), record);
     for path in ["orig", "copy"] {
         let (h, _) = open(&backend, path, "s", OpenIntent::Open).await.unwrap();
         assert_eq!(h.read(0, data.len() as u32).await.unwrap()[..], data);
@@ -1159,6 +1143,11 @@ async fn sweep_detaches_copied_spilled_streams_safely() {
     }
 
     std::fs::remove_file(td.path().join("alias")).unwrap();
+    assert_eq!(backend.sweep_streams().await.unwrap(), 0);
+    assert_ne!(entry(&td, "copy"), entry(&td, "orig"));
+    assert_eq!(std::fs::read(spilled(&td, "copy", "s")).unwrap(), data);
+
+    copy_file();
     std::fs::remove_file(orig).unwrap();
     assert_eq!(backend.sweep_streams().await.unwrap(), 0);
     assert_eq!(xattr(&copy, "user.smb-server.streams").unwrap(), record);
@@ -1477,14 +1466,19 @@ async fn xattr_name_budget_prevents_e2big_stranding() {
         }
     }
     create(&backend, "f", &long(283), b"283").await;
-    let left = 65512 - rustix::fs::flistxattr_query(&fd).unwrap();
+    let left = 65511 - rustix::fs::flistxattr_query(&fd).unwrap();
+    let too_long = Ea::new("a".repeat(left + 1 - b"user.\0".len()), b"old");
+    assert!(matches!(
+        file.set_eas(&[too_long]).await,
+        Err(SmbError::DiskFull)
+    ));
     let ea = Ea::new("a".repeat(left - b"user.\0".len()), b"old");
     file.set_eas(std::slice::from_ref(&ea)).await.unwrap();
-    assert_eq!(rustix::fs::flistxattr_query(&fd).unwrap(), 65512);
+    assert_eq!(rustix::fs::flistxattr_query(&fd).unwrap(), 65511);
 
     let next = open(&backend, "f", &long(284), OpenIntent::Create).await;
     let mut names = vec![0; 65536];
-    assert_eq!(rustix::fs::flistxattr(&fd, &mut names[..]).unwrap(), 65512);
+    assert_eq!(rustix::fs::flistxattr(&fd, &mut names[..]).unwrap(), 65511);
     assert!(matches!(next, Err(SmbError::DiskFull)));
     assert_eq!(file.streams().await.unwrap().len(), 284);
 
@@ -1503,7 +1497,11 @@ async fn xattr_name_budget_prevents_e2big_stranding() {
     ));
     rustix::fs::fremovexattr(&fd, "user.host").unwrap();
     let (short, _) = open(&backend, "f", "s", OpenIntent::Create).await.unwrap();
-    assert_eq!(rustix::fs::flistxattr_query(&fd).unwrap(), 65536);
+    assert_eq!(rustix::fs::flistxattr_query(&fd).unwrap(), 65535);
+    assert_eq!(
+        check_name_space(&fd, 1).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
     short.write(0, b"spill").await.unwrap();
     assert_eq!(std::fs::read(spilled(&td, "f", "s")).unwrap(), b"spill");
     assert_eq!(short.read(0, 5).await.unwrap(), &b"spill"[..]);
@@ -1534,7 +1532,7 @@ async fn xattr_name_budget_prevents_e2big_stranding() {
         result => panic!("concurrent EA writes: {result:?}"),
     };
     alias.close().await.unwrap();
-    assert_eq!(rustix::fs::flistxattr_query(&fd).unwrap(), 65535);
+    assert_eq!(rustix::fs::flistxattr_query(&fd).unwrap(), 65534);
     assert!(matches!(
         backend
             .rename_stream(
@@ -2354,4 +2352,559 @@ async fn a_peek_reads_files_and_directories_and_nothing_else() {
             vec![None, None],
         ]
     );
+}
+
+#[tokio::test]
+async fn overlapping_shares_keep_open_stream_names_separate() {
+    let Some((td, outer)) = backend() else {
+        return;
+    };
+    std::fs::create_dir(td.path().join("sub")).unwrap();
+    let inner = LocalFsBackend::new(td.path().join("sub")).unwrap();
+    let (a, _) = open(&outer, "sub\\f", "s", OpenIntent::Create)
+        .await
+        .unwrap();
+    let mut data = pattern(70_000);
+    a.write(0, &data).await.unwrap();
+    let peer = LocalFsBackend::new(td.path().join("sub")).unwrap();
+    let (b, _) = open(&inner, "f", "s", OpenIntent::Create).await.unwrap();
+    b.write(0, b"inner").await.unwrap();
+    let (c, _) = open(&peer, "f", "s", OpenIntent::Open).await.unwrap();
+    inner
+        .rename_stream(
+            &p("f"),
+            id(&td, "sub/f"),
+            Some(&name("s")),
+            Some(&name("t")),
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(a.read(0, 5).await.unwrap(), &data[..5]);
+    assert_eq!(b.read(0, 5).await.unwrap(), &b"inner"[..]);
+    a.write(0, b"outer").await.unwrap();
+    b.write(0, b"INNER").await.unwrap();
+    assert!(matches!(c.read(0, 5).await, Err(SmbError::NotFound)));
+    c.close().await.unwrap();
+    data[..5].copy_from_slice(b"outer");
+    assert_eq!(std::fs::read(spilled(&td, "sub/f", "s")).unwrap(), data);
+    assert_eq!(
+        xattr(&td.path().join("sub/f"), "user.DosStream.t:$DATA").unwrap(),
+        b"INNER\0"
+    );
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn inaccessible_store_prevents_overwrite_of_a_spilled_stream() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if is_root() {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let data = pattern(70_000);
+    create(&backend, "f", "s", &data).await;
+    let (h, _) = open(&backend, "f", "s", OpenIntent::Open).await.unwrap();
+    let store = td.path().join(".smb-streams");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let read = h.read(0, 1).await;
+    let overwrite = open(&backend, "f", "s", OpenIntent::OverwriteOrCreate).await;
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(overwrite, Err(SmbError::AccessDenied)));
+    assert!(matches!(read, Err(SmbError::AccessDenied)));
+    assert!(xattr(&td.path().join("f"), "user.DosStream.s:$DATA").is_none());
+    assert_eq!(h.read(0, 70_000).await.unwrap()[..], data);
+    let (writer, action) = open(&backend, "f", "s", OpenIntent::OverwriteOrCreate)
+        .await
+        .unwrap();
+    assert_eq!(action, OpenAction::Overwritten);
+    writer.write(0, b"new").await.unwrap();
+    assert_eq!(h.read(0, 70_000).await.unwrap(), &b"new"[..]);
+    writer.close().await.unwrap();
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_spill_publish_restores_the_inline_target() {
+    if !alone_in_child("failed_spill_publish_restores_the_inline_target") {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let data = pattern(70_000);
+    std::fs::write(td.path().join("f"), &data).unwrap();
+    create(&backend, "f", "s", b"old").await;
+    let path = p("f");
+    let target = name("s");
+    let rename = || backend.rename_stream(&path, id(&td, "f"), None, Some(&target), true);
+    FAIL_RENAME_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(rename().await, Err(SmbError::Io(e)) if e.raw_os_error() == Some(libc::EIO)));
+    assert_eq!(std::fs::read(td.path().join("f")).unwrap(), data);
+    assert_eq!(streams(&backend, "f").await, [("s".into(), 3)]);
+    assert_eq!(
+        xattr(&td.path().join("f"), "user.DosStream.s:$DATA").unwrap(),
+        b"old\0"
+    );
+    rename().await.unwrap();
+    assert_eq!(std::fs::read(spilled(&td, "f", "s")).unwrap(), data);
+    assert!(std::fs::read(td.path().join("f")).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_spill_publish_allows_create_retry() {
+    if !alone_in_child("failed_spill_publish_allows_create_retry") {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    create(&backend, "f", "existing", &pattern(70_000)).await;
+    let fd = File::open(td.path().join("f")).unwrap();
+    let mut left = 65535 - rustix::fs::flistxattr_query(&fd).unwrap();
+    for i in 0.. {
+        if left <= attr_name("s").unwrap().len() {
+            break;
+        }
+        let attr = format!("user.{i:0width$}", width = left.min(256) - 6);
+        match rustix::fs::fsetxattr(&fd, &attr, b"x", XattrFlags::CREATE) {
+            Ok(()) => left -= attr.len() + 1,
+            Err(Errno::NOSPC | Errno::TOOBIG) => {
+                eprintln!("skipping: filesystem holds only {i} long attributes");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    FAIL_RENAME_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        matches!(open(&backend, "f", "s", OpenIntent::Create).await, Err(SmbError::Io(e)) if e.raw_os_error() == Some(libc::EIO))
+    );
+    let (h, action) = open(&backend, "f", "s", OpenIntent::Create).await.unwrap();
+    assert_eq!(action, OpenAction::Created);
+    h.write(0, b"new").await.unwrap();
+    assert_eq!(std::fs::read(spilled(&td, "f", "s")).unwrap(), b"new");
+    h.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_sweeps_preserve_a_copy_moved_after_a_write() {
+    if !alone_in_child("overlapping_sweeps_preserve_a_copy_moved_after_a_write") {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let mut data = pattern(70_000);
+    create(&backend, "orig", "s", &data).await;
+    std::fs::copy(td.path().join("orig"), td.path().join("copy")).unwrap();
+    copy_record(&td, "orig", "copy");
+    let (h, _) = open(&backend, "copy", "s", OpenIntent::Open).await.unwrap();
+    let other = LocalFsBackend::new(td.path()).unwrap();
+    let (pause, paused) = std::sync::mpsc::channel();
+    *lock(&spill::SWEEP_PAUSE) = Some(pause);
+    // Hold the first sweep after its walk and the second at the store lock.
+    let first = tokio::spawn(async move { backend.sweep_streams().await });
+    let resume_first = paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    let second = tokio::spawn(async move { other.sweep_streams().await });
+    let resume_second = paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    *lock(&spill::SWEEP_PAUSE) = None;
+    h.write(0, b"copy").await.unwrap();
+    h.close().await.unwrap();
+    let claimed = entry(&td, "copy");
+    assert_ne!(claimed, entry(&td, "orig"));
+    std::fs::rename(td.path().join("copy"), td.path().join("moved")).unwrap();
+    resume_first.send(()).unwrap();
+    assert_eq!(first.await.unwrap().unwrap(), 0);
+    resume_second.send(()).unwrap();
+    assert_eq!(second.await.unwrap().unwrap(), 0);
+    data[..4].copy_from_slice(b"copy");
+    assert_eq!(entry(&td, "moved"), claimed);
+    assert_eq!(std::fs::read(spilled(&td, "moved", "s")).unwrap(), data);
+    assert!(!claimed.join("unreferenced").exists());
+}
+
+#[tokio::test]
+async fn missing_procfs_stops_a_sweep_before_cleanup() {
+    if !alone_in_child("missing_procfs_stops_a_sweep_before_cleanup") {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let data = pattern(70_000);
+    create(&backend, "f", "s", &data).await;
+    let live = entry(&td, "f");
+    *lock(&spill::PROC_FD_DIR) = Some(td.path().join("missing"));
+    let mut attempts = Vec::new();
+    for _ in 0..2 {
+        let result = backend.sweep_streams().await;
+        attempts.push((
+            result.err().map(|e| e.kind()),
+            live.is_dir(),
+            live.join("unreferenced").exists(),
+        ));
+    }
+    *lock(&spill::PROC_FD_DIR) = None;
+    assert_eq!(attempts, [(Some(io::ErrorKind::NotFound), true, false); 2]);
+    assert_eq!(backend.sweep_streams().await.unwrap(), 0);
+    let (h, _) = open(&backend, "f", "s", OpenIntent::Open).await.unwrap();
+    assert_eq!(h.read(0, 70_000).await.unwrap()[..], data);
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_public_store_blocks_ambiguous_overwrites() {
+    use std::os::unix::fs::PermissionsExt as _;
+    check_refused_store(|store| {
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        move || std::fs::set_permissions(store, std::fs::Permissions::from_mode(0o700)).unwrap()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_public_entry_blocks_ambiguous_overwrites() {
+    check_refused_entry(None, 0o755).await;
+}
+
+#[tokio::test]
+async fn a_public_owner_blocks_ambiguous_overwrites() {
+    check_refused_entry(Some("owner"), 0o644).await;
+}
+
+#[tokio::test]
+async fn an_unreadable_owner_blocks_ambiguous_overwrites() {
+    if !is_root() {
+        check_refused_entry(Some("owner"), 0o000).await;
+    }
+}
+
+async fn check_refused_entry(child: Option<&str>, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    check_refused_store(|store| {
+        let mut path = std::fs::read_dir(store)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir())
+            .unwrap();
+        if let Some(child) = child {
+            path.push(child);
+        }
+        let original = path.metadata().unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        move || std::fs::set_permissions(path, original).unwrap()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_truncated_store_id_blocks_ambiguous_overwrites() {
+    check_refused_store(|store| {
+        let path = store.join("store-id");
+        let id = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &id[..3]).unwrap();
+        move || std::fs::write(path, id).unwrap()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_oversized_store_id_blocks_ambiguous_overwrites() {
+    check_refused_store(|store| {
+        let path = store.join("store-id");
+        let id = std::fs::read(&path).unwrap();
+        std::fs::write(&path, [0; 17]).unwrap();
+        move || std::fs::write(path, id).unwrap()
+    })
+    .await;
+}
+
+async fn check_refused_store<F: FnOnce()>(deny: impl FnOnce(PathBuf) -> F) {
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let data = pattern(70_000);
+    create(&backend, "f", "s", &data).await;
+    create(&backend, "f", "source", b"source").await;
+    let restore = deny(td.path().join(".smb-streams"));
+    let overwrite = open(&backend, "f", "s", OpenIntent::OverwriteOrCreate).await;
+    let truncate = open(&backend, "f", "s", OpenIntent::Truncate).await;
+    let open_if = open(&backend, "f", "s", OpenIntent::OpenOrCreate).await;
+    let rename = backend
+        .rename_stream(
+            &p("f"),
+            id(&td, "f"),
+            Some(&name("source")),
+            Some(&name("s")),
+            true,
+        )
+        .await;
+    restore();
+    assert!(matches!(overwrite, Err(SmbError::AccessDenied)));
+    assert!(matches!(truncate, Err(SmbError::AccessDenied)));
+    assert!(matches!(open_if, Err(SmbError::AccessDenied)));
+    assert!(matches!(rename, Err(SmbError::AccessDenied)));
+    let f = td.path().join("f");
+    assert!(xattr(&f, "user.DosStream.s:$DATA").is_none());
+    assert_eq!(
+        xattr(&f, "user.DosStream.source:$DATA").unwrap(),
+        b"source\0"
+    );
+    assert_eq!(std::fs::read(spilled(&td, "f", "s")).unwrap(), data);
+    let (writer, action) = open(&backend, "f", "s", OpenIntent::OverwriteOrCreate)
+        .await
+        .unwrap();
+    assert_eq!(action, OpenAction::Overwritten);
+    writer.write(0, b"new").await.unwrap();
+    assert_eq!(writer.read(0, 70_000).await.unwrap(), &b"new"[..]);
+    writer.close().await.unwrap();
+}
+
+pub(super) static LIMIT_INLINE_SPACE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) static READ_ONLY_RENAME_SOURCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[tokio::test]
+async fn failed_source_truncation_restores_an_empty_target_after_first_spill() {
+    if !alone_in_child("failed_source_truncation_restores_an_empty_target_after_first_spill") {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    create(&backend, "f", "s", b"").await;
+    LIMIT_INLINE_SPACE.store(true, std::sync::atomic::Ordering::SeqCst);
+    check_failed_source_truncation(&td, &backend).await;
+    let f = td.path().join("f");
+    assert_eq!(
+        rustix::fs::getxattr_query(&f, spill::RECORD_ATTR),
+        Err(Errno::NODATA)
+    );
+    assert_eq!(
+        xattr(&f, "user.DosStream.s:$DATA").as_deref(),
+        Some(&[0][..])
+    );
+    assert!(
+        std::fs::read_dir(td.path().join(".smb-streams"))
+            .unwrap()
+            .all(|e| !e.unwrap().path().is_dir())
+    );
+}
+
+#[tokio::test]
+async fn failed_source_truncation_preserves_an_existing_entry() {
+    if !alone_in_child("failed_source_truncation_preserves_an_existing_entry") {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let other = pattern(70_001);
+    create(&backend, "f", "other", &other).await;
+    let f = td.path().join("f");
+    let record = xattr(&f, spill::RECORD_ATTR).unwrap();
+    check_failed_source_truncation(&td, &backend).await;
+    assert_eq!(xattr(&f, spill::RECORD_ATTR).unwrap(), record);
+    assert_eq!(std::fs::read(spilled(&td, "f", "other")).unwrap(), other);
+    assert!(!spilled(&td, "f", "s").exists());
+}
+
+#[tokio::test]
+async fn failed_source_truncation_restores_a_lost_record() {
+    if !alone_in_child("failed_source_truncation_restores_a_lost_record") {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    create(&backend, "f", "lost", &pattern(70_001)).await;
+    let f = td.path().join("f");
+    let record = xattr(&f, spill::RECORD_ATTR).unwrap();
+    std::fs::remove_dir_all(entry(&td, "f")).unwrap();
+    check_failed_source_truncation(&td, &backend).await;
+    assert_eq!(xattr(&f, spill::RECORD_ATTR).unwrap(), record);
+    assert!(
+        std::fs::read_dir(td.path().join(".smb-streams"))
+            .unwrap()
+            .all(|e| !e.unwrap().path().is_dir())
+    );
+}
+
+async fn check_failed_source_truncation(td: &TempDir, backend: &LocalFsBackend) {
+    use std::sync::atomic::Ordering;
+
+    let f = td.path().join("f");
+    let data = pattern(70_000);
+    std::fs::write(&f, &data).unwrap();
+    // Linux rejects ftruncate on a read-only descriptor with EINVAL.
+    READ_ONLY_RENAME_SOURCE.store(true, Ordering::SeqCst);
+    let result = backend
+        .rename_stream(&p("f"), id(td, "f"), None, Some(&name("s")), true)
+        .await;
+    assert!(matches!(result, Err(SmbError::NameInvalid)), "{result:?}");
+    assert!(!READ_ONLY_RENAME_SOURCE.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read(f).unwrap(), data);
+}
+
+#[tokio::test]
+async fn a_failed_first_spill_frees_space_before_restoring_an_empty_target() {
+    use std::sync::atomic::Ordering;
+
+    if !alone_in_child("a_failed_first_spill_frees_space_before_restoring_an_empty_target") {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let f = td.path().join("f");
+    let data = pattern(70_000);
+    std::fs::write(&f, &data).unwrap();
+    create(&backend, "f", "s", b"").await;
+    LIMIT_INLINE_SPACE.store(true, Ordering::SeqCst);
+    FAIL_RENAME_SYNC.store(true, Ordering::SeqCst);
+    let result = backend
+        .rename_stream(&p("f"), id(&td, "f"), None, Some(&name("s")), true)
+        .await;
+    assert!(matches!(result, Err(SmbError::Io(e)) if e.raw_os_error() == Some(libc::EIO)));
+    assert!(!FAIL_RENAME_SYNC.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read(&f).unwrap(), data);
+    assert_eq!(
+        xattr(&f, "user.DosStream.s:$DATA").as_deref(),
+        Some(&[0][..])
+    );
+    assert_eq!(
+        rustix::fs::getxattr_query(&f, spill::RECORD_ATTR),
+        Err(Errno::NODATA)
+    );
+    assert!(
+        std::fs::read_dir(td.path().join(".smb-streams"))
+            .unwrap()
+            .all(|e| !e.unwrap().path().is_dir())
+    );
+}
+
+#[tokio::test]
+async fn sweep_retries_a_copy_after_the_store_runs_out_of_space() {
+    const NAME: &str = "sweep_retries_a_copy_after_the_store_runs_out_of_space";
+    const STORE: &str = "SMB_SERVER_TEST_TMPFS";
+    if !alone_in_child(NAME) {
+        return;
+    }
+    let Some(store) = std::env::var_os(STORE) else {
+        let mount = tempfile::tempdir().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let out = std::process::Command::new("unshare")
+            .args(["-r", "-m", "sh", "-ec"])
+            .arg(
+                r#"mount -t tmpfs -o size=128k,mode=0700 tmpfs "$1" || exit 77
+                    exec "$2" --exact "$3" --nocapture"#,
+            )
+            .arg("sh")
+            .arg(mount.path())
+            .arg(std::env::current_exe().unwrap())
+            .arg(format!("{module}::{NAME}"))
+            .env(STORE, mount.path())
+            .env("LC_ALL", "C")
+            .output();
+        if matches!(&out, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            eprintln!("skipping: unshare unavailable");
+            return;
+        }
+        let out = out.unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success()
+            && (stderr.starts_with("unshare: unshare failed:") || out.status.code() == Some(77))
+        {
+            eprintln!("skipping: {stderr}");
+            return;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        eprintln!("{stderr}");
+        return;
+    };
+    let store = PathBuf::from(store);
+    let td = tempfile::tempdir().unwrap();
+    let backend = LocalFsBackend::new(td.path())
+        .unwrap()
+        .stream_store(&store)
+        .unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(log.reopen().unwrap())
+        .init();
+
+    // The source is sparse. The copy writes its holes as zeros.
+    let (h, _) = open(&backend, "orig", "s", OpenIntent::Create)
+        .await
+        .unwrap();
+    let mut data = vec![0; 80 * 1024];
+    data[64 * 1024..].copy_from_slice(&pattern(16 * 1024));
+    h.write(64 * 1024, &data[64 * 1024..]).await.unwrap();
+    h.close().await.unwrap();
+    let orig = td.path().join("orig");
+    let copy = td.path().join("copy");
+    let record = xattr(&orig, spill::RECORD_ATTR).unwrap();
+    let shared = store.join(hex(&record[..16]));
+    let (h, _) = open(&backend, "gone", "s", OpenIntent::Create)
+        .await
+        .unwrap();
+    h.write(70_000, b"x").await.unwrap();
+    h.close().await.unwrap();
+    std::fs::remove_file(td.path().join("gone")).unwrap();
+    assert_eq!(backend.sweep_streams().await.unwrap(), 0);
+    std::fs::copy(&orig, &copy).unwrap();
+    copy_record(&td, "orig", "copy");
+    let filler = store.join("filler");
+    std::fs::write(&filler, vec![0; 64 * 1024]).unwrap();
+
+    assert_eq!(backend.sweep_streams().await.unwrap(), 1);
+    let warning = std::fs::read_to_string(log.path()).unwrap();
+    assert!(
+        warning.contains("could not detach copied streams")
+            && warning.contains(&io::Error::from(Errno::NOSPC).to_string()),
+        "{warning}"
+    );
+    eprintln!("{warning}");
+    let entries: Vec<_> = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(entries, [shared]);
+    for file in ["orig", "copy"] {
+        assert_eq!(
+            xattr(&td.path().join(file), spill::RECORD_ATTR).unwrap(),
+            record
+        );
+        let (h, _) = open(&backend, file, "s", OpenIntent::Open).await.unwrap();
+        assert_eq!(h.read(0, 80 * 1024).await.unwrap()[..], data);
+        h.close().await.unwrap();
+    }
+
+    std::fs::remove_file(filler).unwrap();
+    assert_eq!(backend.sweep_streams().await.unwrap(), 0);
+    assert_ne!(xattr(&copy, spill::RECORD_ATTR).unwrap(), record);
+    let (h, _) = open(&backend, "copy", "s", OpenIntent::Open).await.unwrap();
+    assert_eq!(h.read(0, 80 * 1024).await.unwrap()[..], data);
+    h.write(0, b"edit").await.unwrap();
+    assert_eq!(h.read(0, 4).await.unwrap(), &b"edit"[..]);
+    h.close().await.unwrap();
+    let (h, _) = open(&backend, "orig", "s", OpenIntent::Open).await.unwrap();
+    assert_eq!(h.read(0, 80 * 1024).await.unwrap()[..], data);
+    h.close().await.unwrap();
 }

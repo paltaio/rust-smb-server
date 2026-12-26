@@ -484,12 +484,12 @@ mod tests {
 mod utils;
 mod wildcard;
 
-#[doc(hidden)]
-pub use backend::RenameOutcome;
 pub use backend::{
     BackendCapabilities, DirChange, DirChangeKind, DirEntry, DirWatch, FileInfo, FileTimes, Handle,
     OpenAction, OpenIntent, OpenOptions, PathResolution, ShareBackend, VolumeInfo,
 };
+#[doc(hidden)]
+pub use backend::{RenameOutcome, StreamRenameOutcome};
 pub use builder::{Access, BuildError, Share, SmbServerBuilder};
 pub use bytes::Bytes;
 #[cfg(feature = "discovery")]

@@ -315,6 +315,23 @@ pub enum RenameOutcome {
     KeptDestination,
 }
 
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum StreamRenameOutcome {
+    Moved,
+    /// The move survived a failed directory sync and rollback.
+    MovedWithError(SmbError),
+}
+
+impl StreamRenameOutcome {
+    pub(crate) fn into_result(self) -> SmbResult<()> {
+        match self {
+            Self::Moved => Ok(()),
+            Self::MovedWithError(e) => Err(e),
+        }
+    }
+}
+
 /// Pluggable storage backend mounted as a share.
 ///
 /// Implementors must be `Send + Sync + 'static` so the server can spawn
@@ -500,8 +517,8 @@ pub trait ShareBackend: Send + Sync + 'static {
     /// A rename from the default stream moves the file's data into the
     /// named stream and leaves the default stream empty; a rename to it
     /// moves the stream's data into the file and removes the stream. A
-    /// rename that fails leaves both streams as they were, a replaced one
-    /// included.
+    /// failed rename leaves both streams in place unless the backend cannot
+    /// undo a completed move. In that case open handles follow the move.
     ///
     /// Stream handles track their stream itself, not its name: every
     /// handle open on a named stream renamed to another name keeps reading
@@ -522,6 +539,22 @@ pub trait ShareBackend: Send + Sync + 'static {
         _replace_if_exists: bool,
     ) -> SmbResult<()> {
         Err(SmbError::NotSupported)
+    }
+
+    /// An error means the source kept its name. A move that survives an
+    /// error must reach the file table before the client sees the error.
+    #[doc(hidden)]
+    async fn rename_named_stream(
+        &self,
+        path: &SmbPath,
+        file_index: u64,
+        from: &StreamName,
+        to: &StreamName,
+        replace_if_exists: bool,
+    ) -> SmbResult<StreamRenameOutcome> {
+        self.rename_stream(path, file_index, Some(from), Some(to), replace_if_exists)
+            .await?;
+        Ok(StreamRenameOutcome::Moved)
     }
 
     /// Copies `len` bytes from `src_offset` of `src` to `dst_offset` of

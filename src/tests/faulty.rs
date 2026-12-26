@@ -17,6 +17,15 @@ use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
 use crate::stream::{StreamInfo, StreamName};
 
+/// Set only in an isolated child process.
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+pub(crate) static FAIL_RENAME_SYNC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+pub(crate) static BLOCK_RENAME_BACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Fails one directory sync after the rename has taken effect.
 #[cfg(any(
     all(target_os = "linux", feature = "localfs"),
@@ -464,6 +473,19 @@ impl<B: ShareBackend> ShareBackend for Faulty<B> {
     ) -> SmbResult<()> {
         self.inner
             .rename_stream(path, file_index, from, to, replace_if_exists)
+            .await
+    }
+
+    async fn rename_named_stream(
+        &self,
+        path: &SmbPath,
+        file_index: u64,
+        from: &StreamName,
+        to: &StreamName,
+        replace_if_exists: bool,
+    ) -> SmbResult<crate::StreamRenameOutcome> {
+        self.inner
+            .rename_named_stream(path, file_index, from, to, replace_if_exists)
             .await
     }
 

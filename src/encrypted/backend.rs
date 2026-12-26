@@ -732,7 +732,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streams_and_copies_are_never_forwarded() {
+    async fn public_stream_and_copy_operations_are_unsupported() {
         let files = MemFsBackend::new();
         let backend = built(&files).await;
         files.clone().with_file("f", b"abc");
@@ -767,6 +767,12 @@ mod tests {
         assert!(matches!(
             backend
                 .rename_stream(&path("f"), 0, Some(&stream), None, false)
+                .await,
+            Err(SmbError::NotSupported)
+        ));
+        assert!(matches!(
+            backend
+                .rename_named_stream(&path("f"), 0, &stream, &"t".parse().unwrap(), false)
                 .await,
             Err(SmbError::NotSupported)
         ));

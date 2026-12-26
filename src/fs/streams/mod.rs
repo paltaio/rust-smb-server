@@ -34,10 +34,11 @@ use super::local::{
     link_count, set_host_attributes,
 };
 use super::open_streams::{OpenStreams, StreamFile, lock, open_base, open_entry, touch};
+use crate::StreamRenameOutcome;
 use crate::backend::{DirEntry, FileInfo, FileTimes, Handle, OpenAction, OpenIntent, OpenOptions};
 use crate::error::{SmbError, SmbResult};
 use crate::stream::{StreamInfo, StreamName};
-use spill::{MAX_COPY, Spilled, fill};
+use spill::{Created, Lookup, MAX_COPY, Spilled, fill};
 
 const PREFIX: &str = "user.DosStream.";
 const SUFFIX: &str = ":$DATA";
@@ -151,10 +152,10 @@ fn size(fd: &File, attr: &str) -> io::Result<u64> {
 pub(super) fn check_name_space(fd: &File, added: usize) -> io::Result<()> {
     const RECORD_BYTES: usize = spill::RECORD_ATTR.len() + 1;
     let peak = rustix::fs::flistxattr_query(fd)? + added;
-    if peak + RECORD_BYTES <= XATTR_LIST_MAX {
+    if peak + RECORD_BYTES < XATTR_LIST_MAX {
         return Ok(());
     }
-    if peak > XATTR_LIST_MAX {
+    if peak >= XATTR_LIST_MAX {
         return Err(Errno::NOSPC.into());
     }
     match rustix::fs::fgetxattr_query(fd, spill::RECORD_ATTR) {
@@ -180,6 +181,12 @@ fn set(fd: &File, attr: &str, mut data: Vec<u8>, flags: XattrFlags) -> io::Resul
     };
     if flags == XattrFlags::CREATE {
         check_name_space(fd, attr.len() + 1)?;
+    }
+    #[cfg(test)]
+    if tests::LIMIT_INLINE_SPACE.load(std::sync::atomic::Ordering::SeqCst)
+        && rustix::fs::fgetxattr_query(fd, spill::RECORD_ATTR).is_ok()
+    {
+        return Err(Errno::NOSPC.into());
     }
     data.push(0);
     Ok(rustix::fs::fsetxattr(fd, attr, &data, flags)?)
@@ -233,19 +240,19 @@ struct View {
     stored: Vec<Stored>,
     /// Where each stream is in `stored`, by its name in lowercase.
     at: HashMap<String, usize>,
-    spilled: Option<Spilled>,
+    spilled: Lookup,
 }
 
 impl View {
     /// The streams of the file `fd` is open on, its attributes in the
     /// order the filesystem lists them, then the spilled streams of
     /// `spilled`.
-    fn load(fd: &File, spilled: Option<Spilled>) -> io::Result<Self> {
+    fn load(fd: &File, spilled: Lookup) -> io::Result<Self> {
         let attrs = stream_names(fd)?;
-        let spilled_names = spilled
-            .as_ref()
-            .map(|s| s.names.clone())
-            .unwrap_or_default();
+        let spilled_names = match &spilled {
+            Lookup::Entry(s) => s.names.clone(),
+            _ => Vec::new(),
+        };
         let variants = attrs
             .into_iter()
             .map(|name| Variant {
@@ -298,7 +305,10 @@ impl View {
     }
 
     fn spilled(&self) -> io::Result<&Spilled> {
-        self.spilled.as_ref().ok_or(io::ErrorKind::NotFound.into())
+        match &self.spilled {
+            Lookup::Entry(s) => Ok(s),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        }
     }
 
     /// Size and allocation size of the stream kept as `v`.
@@ -457,8 +467,6 @@ impl<'a> Access<'a> {
         }
         let held = match self.store.hold(create) {
             Ok(held) => held,
-            // A store that cannot be used leaves streams in extended
-            // attributes: reads see none spilled, and spills fail.
             Err(e) if spill::not_ours(&e) => {
                 spill::warn_unusable(&e);
                 if create {
@@ -473,10 +481,10 @@ impl<'a> Access<'a> {
 
     /// The spilled streams where the file's record points, also for a copy
     /// without an entry of its own.
-    fn spilled(&self) -> io::Result<Option<Spilled>> {
+    fn spilled(&self) -> io::Result<Lookup> {
         match self.held(false)? {
             Some(held) => held.find(self.fd, MAX_STREAMS),
-            None => Ok(None),
+            None => Ok(Lookup::None),
         }
     }
 
@@ -489,43 +497,58 @@ impl<'a> Access<'a> {
     fn own_view(&self) -> io::Result<View> {
         let spilled = match self.held(false)? {
             Some(held) => held.find_own(self.fd, MAX_STREAMS)?,
-            None => None,
+            None => Lookup::None,
         };
         View::load(self.fd, spilled)
     }
 
-    /// The file's own store entry, made if it has none.
-    fn own(&self, stream: &StreamName) -> io::Result<Spilled> {
+    /// A refused entry or an unavailable store can hide a destination name.
+    fn check_store(&self, view: &View) -> io::Result<()> {
+        if matches!(view.spilled, Lookup::Refused) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if self.held.get().is_none() {
+            match rustix::fs::fgetxattr_query(self.fd, spill::RECORD_ATTR) {
+                Err(Errno::NODATA) => {}
+                Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn put(
+        &self,
+        stream: &StreamName,
+        write: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<(Created<'_>, File)> {
         if !spill::can_spill(stream) {
             return Err(Errno::NOSPC.into());
         }
         let held = self.held(true)?.ok_or(io::ErrorKind::NotFound)?;
-        held.own(self.fd, MAX_STREAMS)
+        held.put(self.fd, stream, write)
     }
 
     /// Moves the stream `stream`, an attribute holding `data`, to the
     /// store, and returns its file there.
     fn spill(&self, stream: &StreamName, data: &[u8]) -> io::Result<File> {
-        let own = self.own(stream)?;
-        let file = own.put(stream, |file| file.write_all_at(data, 0))?;
+        let (entry, file) = self.put(stream, |file| file.write_all_at(data, 0))?;
         if let Err(e) = remove(self.fd, &attr_name(stream.as_str())?) {
-            let _ = own.remove(stream);
+            self.uncreate(stream, Some(entry));
             return Err(e);
         }
         Ok(file)
     }
 
     /// Makes the stream `stream` holding `data`: an attribute where one
-    /// holds it, else a file in the store. True if it went to the store.
-    fn create(&self, stream: &StreamName, data: Vec<u8>) -> io::Result<bool> {
+    /// holds it, else a file in the store. Keep its entry for rollback.
+    fn create(&self, stream: &StreamName, data: Vec<u8>) -> io::Result<Option<Created<'_>>> {
         let attr = attr_name(stream.as_str())?;
         match set(self.fd, &attr, data.clone(), XattrFlags::CREATE) {
-            Ok(()) => Ok(false),
-            Err(e) if is_full(&e) => {
-                self.own(stream)?
-                    .put(stream, |file| file.write_all_at(&data, 0))?;
-                Ok(true)
-            }
+            Ok(()) => Ok(None),
+            Err(e) if is_full(&e) => self
+                .put(stream, |file| file.write_all_at(&data, 0))
+                .map(|(entry, _)| Some(entry)),
             Err(e) => Err(e),
         }
     }
@@ -540,9 +563,9 @@ impl<'a> Access<'a> {
     }
 
     /// Removes the stream `stream` [`Access::create`] made.
-    fn uncreate(&self, stream: &StreamName, spilled: bool) {
-        let removed = if spilled {
-            self.own(stream).and_then(|own| own.remove(stream))
+    fn uncreate(&self, stream: &StreamName, spilled: Option<Created<'_>>) {
+        let removed = if let Some(entry) = spilled {
+            entry.rollback(self.fd, stream)
         } else {
             attr_name(stream.as_str()).and_then(|attr| remove(self.fd, &attr))
         };
@@ -750,6 +773,11 @@ impl Place {
             let access = Access::new(&base, &self.store);
             let view = access.view()?;
             let existing = view.find(&stream).map(|s| s.main.name.clone());
+            match intent {
+                OpenIntent::Create => {}
+                OpenIntent::Open if existing.is_some() => {}
+                _ => access.check_store(&view)?,
+            }
             let action = match (intent, &existing) {
                 (OpenIntent::Open | OpenIntent::Truncate, None) => {
                     return Err(io::ErrorKind::NotFound.into());
@@ -767,7 +795,7 @@ impl Place {
             };
             drop(view);
             drop(access);
-            let handle_id = open.add(existing.unwrap_or(stream));
+            let handle_id = open.add(existing.unwrap_or(stream), Arc::clone(&self.store));
             drop(open);
             let handle: Box<dyn Handle> = Box::new(StreamHandle {
                 file,
@@ -826,15 +854,21 @@ impl Place {
         from: Option<StreamName>,
         to: Option<StreamName>,
         replace: bool,
-    ) -> SmbResult<()> {
-        spawn_blocking(move || -> io::Result<()> {
+    ) -> SmbResult<StreamRenameOutcome> {
+        spawn_blocking(move || -> io::Result<StreamRenameOutcome> {
             let moves_data = from.is_none() || to.is_none();
+            #[cfg(test)]
+            let moves_data = moves_data
+                && !tests::READ_ONLY_RENAME_SOURCE.swap(false, std::sync::atomic::Ordering::SeqCst);
             let (base, md, file) = self.base(&rel, id, moves_data)?;
             let mut open = lock(&file.open);
             let access = Access::new(&base, &self.store);
             // A rename may change any spilled stream of the file, so a copy
             // takes an entry of its own first.
             let view = access.own_view()?;
+            if to.is_some() {
+                access.check_store(&view)?;
+            }
             let source = match &from {
                 Some(from) => Some(view.find(from).ok_or(io::ErrorKind::NotFound)?),
                 None => None,
@@ -866,9 +900,11 @@ impl Place {
                     {
                         if let Err(undo) = spill.rename(&to, &src.name) {
                             // The source still occupies the destination.
-                            open.rename(&src.name, &to);
+                            open.rename(&src.name, &to, &self.store);
                             debug!(error = %undo, "stream rename not undone");
-                            return Err(e);
+                            view.remove_others(&base, source);
+                            touch(&base);
+                            return Ok(StreamRenameOutcome::MovedWithError(to_smb(e)));
                         }
                         aside.put_back(&base, &view);
                         if let Err(sync) = spill.sync_dir() {
@@ -878,7 +914,7 @@ impl Place {
                     }
                     view.remove_others(&base, source);
                     aside.drop_all(&view);
-                    open.rename(&src.name, &to);
+                    open.rename(&src.name, &to, &self.store);
                 }
                 (None, Some(to)) => {
                     if view.find(&to).is_none() && view.stored.len() >= MAX_STREAMS {
@@ -895,11 +931,8 @@ impl Place {
                                 .and_then(|()| access.create(&to, data))
                         }
                         None => access
-                            .own(&to)
-                            .and_then(|own| {
-                                own.put(&to, |file| fill(file, &base, Some(MAX_COPY)).map(drop))
-                            })
-                            .map(|_| true),
+                            .put(&to, |file| fill(file, &base, Some(MAX_COPY)).map(drop))
+                            .map(|(entry, _)| Some(entry)),
                     };
                     let spilled = match made {
                         Ok(spilled) => spilled,
@@ -942,10 +975,10 @@ impl Place {
                     }
                     view.remove_others(&base, source);
                 }
-                (None, None) => return Ok(()),
+                (None, None) => return Ok(StreamRenameOutcome::Moved),
             }
             touch(&base);
-            Ok(())
+            Ok(StreamRenameOutcome::Moved)
         })
         .await
         .map_err(join_to_io)
@@ -994,7 +1027,7 @@ impl StreamHandle {
         spawn_blocking(move || {
             let open = lock(&file.open);
             let stream = open.names.get(&id).ok_or(io::ErrorKind::NotFound)?;
-            f(&Access::new(&base, &store), stream)
+            f(&Access::new(&base, &store), &stream.name)
         })
         .await
         .map_err(join_to_io)

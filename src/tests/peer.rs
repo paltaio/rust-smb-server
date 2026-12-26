@@ -53,7 +53,7 @@ impl Peer {
         Self::on_share(state, signed, Uuid::nil(), ipc, Access::Read).await
     }
 
-    async fn on_share(
+    pub(super) async fn on_share(
         state: &Arc<ServerState>,
         signed: bool,
         client: Uuid,

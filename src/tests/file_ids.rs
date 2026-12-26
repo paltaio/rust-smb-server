@@ -208,6 +208,19 @@ impl<B: ShareBackend> ShareBackend for FileIds<B> {
             .await
     }
 
+    async fn rename_named_stream(
+        &self,
+        path: &SmbPath,
+        _file_index: u64,
+        from: &StreamName,
+        to: &StreamName,
+        replace_if_exists: bool,
+    ) -> SmbResult<crate::StreamRenameOutcome> {
+        self.inner
+            .rename_named_stream(path, 0, from, to, replace_if_exists)
+            .await
+    }
+
     async fn copy_range(
         &self,
         src: &dyn Handle,

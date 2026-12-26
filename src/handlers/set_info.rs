@@ -863,11 +863,11 @@ async fn rename_stream(
         }
     }
     if let (Some(old), Some(new)) = (&from, &to) {
-        let ((), restored) = open
+        let (outcome, restored) = open
             .fixed_times
             .preserve_locked(
                 handle.as_ref(),
-                backend.rename_stream(&path, file_index, Some(old), Some(new), replace),
+                backend.rename_named_stream(&path, file_index, old, new, replace),
             )
             .await
             .map_err(status)?;
@@ -892,7 +892,7 @@ async fn rename_stream(
             },
             of_stream(new),
         ]);
-        return restored.map_err(status);
+        return outcome.into_result().and(restored).map_err(status);
     }
     if file.others_on(from.as_ref()) {
         return Err(ntstatus::STATUS_INVALID_PARAMETER);

@@ -25,7 +25,7 @@ Linux only. Stores streams that outgrow an xattr: larger than 65,535 bytes or be
 - Clients cannot list, open, or create `.smb-streams`.
 - Each file with streams in the store records its entry in the `user.smb-server.streams` xattr.
 - Streams follow renames and hard links, including those made on the host.
-- A host copy that preserves xattrs (for example, `cp -a`) shares the original's stored streams. Changes to the original's stored streams appear in the copy until it gets its own entry. Modifying a stored stream on the copy gives it a separate entry. `LocalFsBackend::sweep_streams` also separates the streams when it finds both files. If copying fails, the sweep logs a warning and leaves the entry shared.
+- Host copies made with xattrs (for example, `cp -a`) share the original's stored streams until a write to those streams on the copy. `LocalFsBackend::sweep_streams` also separates copies it finds alongside the original and logs a warning if they remain shared.
 - Back up and move shares with xattrs and the stream store intact (for example, `rsync -aX`). Copies made without xattrs lose their streams.
 - Samba serving the same directory sees only xattr-held streams and lists `.smb-streams` as a regular folder.
 

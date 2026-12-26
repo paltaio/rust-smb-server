@@ -422,16 +422,15 @@ impl LocalFsBackend {
     ///
     /// When the walk finds both a file and a copy with the same record,
     /// the sweep gives the copy its own entry with the current streams.
-    /// If copying fails, the sweep logs a warning and continues. The copy
-    /// still shares the original's stored streams.
+    /// If copying fails, the sweep logs a warning and leaves the entry shared.
     ///
     /// An entry of the store goes once two sweeps in a row found no file
     /// referring to it and no request used it in between, so a file moved
     /// while one sweep walked the share keeps its streams; space a deleted
     /// file took comes back after the second sweep. The walk reads an
-    /// extended attribute of every file and directory of the share and
-    /// holds nothing; the pass over the store that follows makes stream
-    /// requests that use the store wait until it is done, a pause that
+    /// extended attribute of every file and directory of the share.
+    /// Sweeps of the same store run in sequence. Stream requests can run
+    /// during the walk but wait for the pass over the store, a pause that
     /// grows with the number of entries and with the size of those it
     /// copies or removes. Any `user.smb-server.streams` attribute keeps
     /// the entry it names. If the walk cannot read a file or directory,
@@ -3108,12 +3107,39 @@ impl ShareBackend for LocalFsBackend {
         if self.read_only {
             return Err(SmbError::AccessDenied);
         }
-        self.stream_place()?
+        let result = self
+            .stream_place()?
             .rename_stream(
                 to_rel_path(path),
                 file_index,
                 from.cloned(),
                 to.cloned(),
+                replace_if_exists,
+            )
+            .await;
+        #[cfg(target_os = "linux")]
+        let result = result.and_then(crate::StreamRenameOutcome::into_result);
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn rename_named_stream(
+        &self,
+        path: &SmbPath,
+        file_index: u64,
+        from: &StreamName,
+        to: &StreamName,
+        replace_if_exists: bool,
+    ) -> SmbResult<crate::StreamRenameOutcome> {
+        if self.read_only {
+            return Err(SmbError::AccessDenied);
+        }
+        self.stream_place()?
+            .rename_stream(
+                to_rel_path(path),
+                file_index,
+                Some(from.clone()),
+                Some(to.clone()),
                 replace_if_exists,
             )
             .await

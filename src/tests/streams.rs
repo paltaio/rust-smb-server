@@ -1498,6 +1498,19 @@ impl ShareBackend for Picky {
         }
         Ok(())
     }
+
+    async fn rename_named_stream(
+        &self,
+        path: &SmbPath,
+        file_index: u64,
+        from: &StreamName,
+        to: &StreamName,
+        replace_if_exists: bool,
+    ) -> SmbResult<crate::StreamRenameOutcome> {
+        self.inner
+            .rename_named_stream(path, file_index, from, to, replace_if_exists)
+            .await
+    }
 }
 
 #[tokio::test]
@@ -2969,4 +2982,208 @@ async fn stream_requests_never_answer_not_supported() {
         ntstatus::STATUS_ACCESS_DENIED
     );
     assert_eq!(files.stream_names("f.txt"), ["s"]);
+}
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+#[tokio::test]
+async fn stream_rename_sync_failure_tracks_the_surviving_name() {
+    use crate::tests::faulty::{BLOCK_RENAME_BACK, FAIL_RENAME_SYNC};
+    use std::sync::atomic::Ordering;
+
+    if !crate::tests::util::alone_in_child(
+        module_path!(),
+        "stream_rename_sync_failure_tracks_the_surviving_name",
+    ) {
+        return;
+    }
+    for blocked in [false, true] {
+        let td = tempfile::tempdir().unwrap();
+        let backend = crate::LocalFsBackend::new(td.path()).unwrap();
+        if !backend.capabilities().named_streams {
+            return;
+        }
+        let state = server_on(Share::new("home", backend).public());
+        let mut a = Client::new(&state).await;
+        let mut b = Client::new(&state).await;
+        make(&mut a, "f:s", b"payload").await;
+        make(&mut a, "f:t", b"").await;
+        let s = a
+            .open(Create::new("f:s").access(RW | DELETE, SHARE_READ | SHARE_DELETE))
+            .await;
+        assert_eq!(a.write(s, 70_000, b"end").await, 0);
+        assert_eq!(a.lock(s, 100, 10).await, 0);
+        BLOCK_RENAME_BACK.store(blocked, Ordering::SeqCst);
+        FAIL_RENAME_SYNC.store(true, Ordering::SeqCst);
+        assert_eq!(
+            a.rename(s, ":t", true).await,
+            ntstatus::STATUS_UNEXPECTED_IO_ERROR
+        );
+        assert!(!FAIL_RENAME_SYNC.load(Ordering::SeqCst));
+        let current = if blocked {
+            let entry = std::fs::read_dir(td.path().join(".smb-streams"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.is_dir())
+                .unwrap();
+            std::fs::remove_dir(entry.join(format!("{:02x}", b's'))).unwrap();
+            assert_eq!(
+                b.create(Create::new("f:s")).await.err(),
+                Some(ntstatus::STATUS_OBJECT_NAME_NOT_FOUND)
+            );
+            "f:t"
+        } else {
+            let empty = b.create(Create::new("f:t")).await.unwrap();
+            assert_eq!(empty.end_of_file, 0);
+            b.close(empty.file_id).await;
+            "f:s"
+        };
+        assert_eq!(a.read(s, 0, 7).await.unwrap(), b"payload");
+        assert_eq!(
+            b.create(Create::new(current)).await.err(),
+            Some(ntstatus::STATUS_SHARING_VIOLATION)
+        );
+        let reader = b.open(Create::new(current).access(READ, SHARE_ALL)).await;
+        assert_eq!(b.read(reader, 70_000, 3).await.unwrap(), b"end");
+        assert_eq!(
+            b.lock(reader, 100, 1).await,
+            ntstatus::STATUS_LOCK_NOT_GRANTED
+        );
+        b.close(reader).await;
+        assert_eq!(a.set_info(s, DISPOSITION, vec![1]).await, 0);
+        assert_eq!(
+            b.create(Create::new(current)).await.err(),
+            Some(ntstatus::STATUS_DELETE_PENDING)
+        );
+        a.close(s).await;
+        assert_eq!(
+            b.create(Create::new(current)).await.err(),
+            Some(ntstatus::STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+#[tokio::test]
+async fn stream_rename_moves_only_the_renaming_shares_handles() {
+    let td = tempfile::tempdir().unwrap();
+    let share = |name| Share::new(name, crate::LocalFsBackend::new(td.path()).unwrap()).public();
+    let state = SmbServer::builder()
+        .listen("127.0.0.1:0".parse().unwrap())
+        .share(share("home"))
+        .share(share("other"))
+        .build()
+        .unwrap()
+        .state();
+    let mut a = Client::new(&state).await;
+    let other = state.find_share("other").await.unwrap();
+    if !other.backend.capabilities().named_streams {
+        return;
+    }
+    let mut b = Client {
+        peer: Peer::on_share(&state, false, Uuid::nil(), other, crate::Access::ReadWrite).await,
+        state,
+    };
+    make(&mut a, "f:s", b"old").await;
+    let first = a
+        .open(Create::new("f:s").access(RW | DELETE, SHARE_ALL))
+        .await;
+    let second = b.open(Create::new("f:s").access(READ, SHARE_READ)).await;
+    assert_eq!(a.rename(first, ":t", false).await, 0);
+    make(&mut a, "f:s", b"new").await;
+
+    assert_eq!(a.read(first, 0, 3).await.unwrap(), b"old");
+    assert_eq!(
+        b.create(Create::new("f:s")).await.err(),
+        Some(ntstatus::STATUS_SHARING_VIOLATION)
+    );
+    assert_eq!(b.read(second, 0, 3).await.unwrap(), b"new");
+    b.close(second).await;
+    a.close(first).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+#[tokio::test]
+async fn an_overwrite_probe_cannot_create_over_a_hidden_spill() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let td = tempfile::tempdir().unwrap();
+    let backend = crate::LocalFsBackend::new(td.path()).unwrap();
+    if !backend.capabilities().named_streams {
+        return;
+    }
+    let state = server_on(Share::new("home", backend).public());
+    let mut client = Client::new(&state).await;
+    let stream = client
+        .open(Create::new("f:s").disposition(FILE_CREATE))
+        .await;
+    assert_eq!(client.write(stream, 70_000, b"end").await, 0);
+    client.close(stream).await;
+    let store = td.path().join(".smb-streams");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let result = client
+        .create(Create::new("f:s").disposition(FILE_OVERWRITE_IF))
+        .await;
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.err(), Some(ntstatus::STATUS_ACCESS_DENIED));
+    let stream = client.open(Create::new("f:s")).await;
+    assert_eq!(client.read(stream, 70_000, 3).await.unwrap(), b"end");
+    client.close(stream).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+#[tokio::test]
+async fn a_hidden_spill_blocks_a_non_replacing_rename_from_a_named_stream() {
+    check_hidden_rename_target("f:source").await;
+}
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+#[tokio::test]
+async fn a_hidden_spill_blocks_a_non_replacing_rename_from_the_default_stream() {
+    check_hidden_rename_target("f").await;
+}
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+async fn check_hidden_rename_target(source: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let td = tempfile::tempdir().unwrap();
+    let backend = crate::LocalFsBackend::new(td.path()).unwrap();
+    if !backend.capabilities().named_streams {
+        return;
+    }
+    let state = server_on(Share::new("home", backend).public());
+    let mut client = Client::new(&state).await;
+    make(&mut client, source, b"source").await;
+    let target = client
+        .open(Create::new("f:s").disposition(FILE_CREATE))
+        .await;
+    assert_eq!(client.write(target, 70_000, b"end").await, 0);
+    client.close(target).await;
+
+    let store = td.path().join(".smb-streams");
+    let entry = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    for dir in [store, entry] {
+        let handle = client
+            .open(Create::new(source).access(RW | DELETE, SHARE_ALL))
+            .await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = client.rename(handle, ":s", false).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(status, ntstatus::STATUS_ACCESS_DENIED, "{dir:?}");
+        client.close(handle).await;
+        assert_eq!(
+            rustix::fs::getxattr_query(td.path().join("f"), "user.DosStream.s:$DATA"),
+            Err(rustix::io::Errno::NODATA)
+        );
+        let original = client.open(Create::new(source)).await;
+        assert_eq!(client.read(original, 0, 64).await.unwrap(), b"source");
+        client.close(original).await;
+        let target = client.open(Create::new("f:s")).await;
+        assert_eq!(client.read(target, 70_000, 3).await.unwrap(), b"end");
+        client.close(target).await;
+    }
 }

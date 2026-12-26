@@ -1006,7 +1006,7 @@ impl StreamHandle {
         spawn_blocking(move || {
             let open = lock(&file.open);
             let stream = open.names.get(&id).ok_or(io::ErrorKind::NotFound)?;
-            f(&base, &Attr::of(stream)?)
+            f(&base, &Attr::of(&stream.name)?)
         })
         .await
         .map_err(join_to_io)

@@ -13,6 +13,8 @@ use cap_std::fs::{Dir, Metadata, OpenOptions as CapOpenOptions};
 use tracing::debug;
 
 use super::local::{ListedDir, file_key, special_file};
+#[cfg(target_os = "linux")]
+use super::streams::Store;
 use crate::path::is_valid_component;
 use crate::stream::StreamName;
 
@@ -20,8 +22,7 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The files with named streams open through one backend, by host
-/// identity.
+/// Files with open streams, keyed by device and inode.
 #[derive(Default)]
 pub(super) struct OpenStreams {
     files: Mutex<HashMap<(u64, u64), Weak<StreamFile>>>,
@@ -72,21 +73,47 @@ impl Drop for StreamFile {
 #[derive(Default)]
 pub(super) struct OpenNames {
     next: u64,
-    pub(super) names: HashMap<u64, StreamName>,
+    pub(super) names: HashMap<u64, OpenName>,
+}
+
+pub(super) struct OpenName {
+    pub(super) name: StreamName,
+    #[cfg(target_os = "linux")]
+    store: Arc<Store>,
 }
 
 impl OpenNames {
-    pub(super) fn add(&mut self, name: StreamName) -> u64 {
+    pub(super) fn add(
+        &mut self,
+        name: StreamName,
+        #[cfg(target_os = "linux")] store: Arc<Store>,
+    ) -> u64 {
         self.next += 1;
-        self.names.insert(self.next, name);
+        self.names.insert(
+            self.next,
+            OpenName {
+                name,
+                #[cfg(target_os = "linux")]
+                store,
+            },
+        );
         self.next
     }
 
-    /// Moves the handles on the stream `from` to the stream `to`.
-    pub(super) fn rename(&mut self, from: &StreamName, to: &StreamName) {
-        for name in self.names.values_mut() {
-            if name == from {
-                *name = to.clone();
+    /// Move only this backend's handles. Each share has its own file table.
+    pub(super) fn rename(
+        &mut self,
+        from: &StreamName,
+        to: &StreamName,
+        #[cfg(target_os = "linux")] store: &Store,
+    ) {
+        for handle in self.names.values_mut() {
+            #[cfg(target_os = "linux")]
+            if !std::ptr::eq(handle.store.as_ref(), store) {
+                continue;
+            }
+            if &handle.name == from {
+                handle.name = to.clone();
             }
         }
     }
