@@ -1510,8 +1510,9 @@ impl ListedDir<'_> {
         dir: &Dir,
         entry: &super::dir::DirEntry,
         name: &str,
+        ty: super::dir::FileType,
     ) -> io::Result<(Metadata, Option<std::fs::File>)> {
-        if entry.file_type()?.is_symlink() {
+        if ty.is_symlink() {
             #[cfg(target_os = "linux")]
             match self.link_target(name) {
                 Ok((file, md)) => return Ok((md, Some(file))),
@@ -1593,6 +1594,7 @@ fn list_entries(
     root_dev: Option<u64>,
     hidden_name: Option<(&str, bool)>,
     eas: bool,
+    #[cfg(all(test, unix))] before_stat: Option<tests::StatHook>,
 ) -> io::Result<Vec<SmbDirEntry>> {
     let dir = &**listed.dir;
     #[cfg(windows)]
@@ -1627,10 +1629,44 @@ fn list_entries(
         {
             continue;
         }
-        let (md, _target) = match listed.listed_metadata(dir, &entry, name) {
+        let file_type = entry.file_type();
+        #[cfg(unix)]
+        let scan_type = file_type.as_ref().ok().copied();
+        let metadata = file_type.and_then(|ty| {
+            #[cfg(all(test, unix))]
+            if let Some(hook) = &before_stat {
+                hook(name)?;
+            }
+            listed.listed_metadata(dir, &entry, name, ty)
+        });
+        let (md, _target) = match metadata {
             Ok(found) => found,
-            // Removed since the directory was read.
+            // Removed since the scan, or a link into the stream store.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            #[cfg(unix)]
+            Err(e)
+                if scan_type.is_none()
+                    || e.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(
+                        e.raw_os_error(),
+                        Some(libc::EACCES | libc::ENOTCONN | libc::ESTALE | libc::EIO)
+                    ) =>
+            {
+                #[cfg(target_os = "linux")]
+                use cap_std::fs::MetadataExt as _;
+                // Without stat, identify the store by its inode in the scan.
+                #[cfg(target_os = "linux")]
+                if let Some((dev, ino)) = listed.hidden
+                    && rustix::fs::DirEntryExt::ino(&entry) == ino
+                    && dir.dir_metadata().ok().is_none_or(|md| md.dev() == dev)
+                {
+                    continue;
+                }
+                let mut info = FileInfo::new(name);
+                info.is_directory = scan_type.is_some_and(|ty| ty.is_dir());
+                out.push(SmbDirEntry { info });
+                continue;
+            }
             Err(e) => return Err(e),
         };
         if listed.hidden.is_some() && file_key(&md) == listed.hidden {
@@ -3195,6 +3231,8 @@ impl Handle for LocalHandle {
                 let root = Arc::clone(root);
                 let (root_dev, eas) = (*root_dev, *eas && ea_size);
                 let pat = pattern.map(|s| s.to_owned());
+                #[cfg(all(test, unix))]
+                let before_stat = tests::BEFORE_STAT.try_with(Arc::clone).ok();
                 #[cfg(target_os = "linux")]
                 let store = self.store();
                 #[cfg(windows)]
@@ -3218,6 +3256,8 @@ impl Handle for LocalHandle {
                         root_dev,
                         hidden_name,
                         eas,
+                        #[cfg(all(test, unix))]
+                        before_stat,
                     )
                 })
                 .await
@@ -4254,6 +4294,116 @@ pub(super) mod tests {
             io_to_smb(io::ErrorKind::CrossesDevices.into()),
             SmbError::NotSameDevice
         ));
+    }
+
+    #[cfg(unix)]
+    pub(super) type StatHook = Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
+
+    #[cfg(unix)]
+    tokio::task_local! {
+        pub(super) static BEFORE_STAT: StatHook;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_entry_stat_does_not_fail_listing() {
+        use crate::backend::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tempdir().unwrap();
+        for (name, data) in [("a.txt", "one"), ("bad.txt", "two"), ("z.txt", "three")] {
+            fs::write(td.path().join(name), data).unwrap();
+        }
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let (dir, _) = backend
+            .open(&SmbPath::root(), opts_open_dir())
+            .await
+            .unwrap();
+        let list = async |hook: StatHook| {
+            let mut entries = BEFORE_STAT.scope(hook, dir.list_dir(Some("*"))).await?;
+            entries.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+            Ok::<_, SmbError>(entries)
+        };
+        let baseline = list(Arc::new(|_| Ok(()))).await.unwrap();
+        let metadata = |info: &FileInfo| {
+            (
+                info.name.clone(),
+                (info.end_of_file, info.allocation_size),
+                info.attributes(),
+                info.creation_time,
+                info.last_access_time,
+                info.last_write_time,
+                info.change_time,
+                info.file_index,
+                info.ea_size,
+                info.unix_mode,
+            )
+        };
+        let check_neighbors = |a: &FileInfo, z: &FileInfo| {
+            assert_eq!((a.name.as_str(), a.end_of_file), ("a.txt", 3));
+            assert_eq!((z.name.as_str(), z.end_of_file), ("z.txt", 5));
+            assert_eq!(metadata(a), metadata(&baseline[0].info));
+            assert_eq!(metadata(z), metadata(&baseline[2].info));
+        };
+        let fail = |errno| -> StatHook {
+            Arc::new(move |name| {
+                if name == "bad.txt" {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                Ok(())
+            })
+        };
+        for errno in [libc::ENOTCONN, libc::EACCES, libc::ESTALE, libc::EIO] {
+            let entries = list(fail(errno)).await.unwrap();
+            assert_eq!(entries.len(), 3);
+            check_neighbors(&entries[0].info, &entries[2].info);
+            let bad = &entries[1].info;
+            assert_eq!(bad.attributes(), FILE_ATTRIBUTE_NORMAL);
+            assert_eq!(metadata(bad), metadata(&FileInfo::new("bad.txt")));
+        }
+        assert!(matches!(
+            list(fail(libc::EINVAL)).await,
+            Err(SmbError::NameInvalid)
+        ));
+
+        let bad = td.path().join("bad.txt");
+        let removed = bad.clone();
+        let entries = list(Arc::new(move |name| {
+            if name == "bad.txt" {
+                fs::remove_file(&removed)?;
+            }
+            Ok(())
+        }))
+        .await
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        check_neighbors(&entries[0].info, &entries[1].info);
+
+        fs::create_dir(&bad).unwrap();
+        let entries = list(fail(libc::EIO)).await.unwrap();
+        let mut expected = FileInfo::new("bad.txt");
+        expected.is_directory = true;
+        assert_eq!(entries[1].info.attributes(), FILE_ATTRIBUTE_DIRECTORY);
+        assert_eq!(metadata(&entries[1].info), metadata(&expected));
+
+        // Drop search permission after the directory iterator has opened.
+        let root = td.path().to_owned();
+        let result = list(Arc::new(move |_| {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o400))
+        }))
+        .await;
+        let stat = fs::metadata(&bad);
+        fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let entries = result.unwrap();
+        if let Err(e) = stat {
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[1].info.attributes(), FILE_ATTRIBUTE_DIRECTORY);
+            assert!(entries.iter().all(|e| e.info.file_index == 0));
+        }
+        let recovered = dir.list_dir(Some("bad.txt")).await.unwrap();
+        assert_ne!(recovered[0].info.file_index, 0);
     }
 
     #[tokio::test]
