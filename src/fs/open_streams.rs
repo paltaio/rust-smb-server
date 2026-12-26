@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use cap_std::fs::{Dir, Metadata, OpenOptions as CapOpenOptions};
 use tracing::debug;
 
-use super::local::{file_key, special_file};
+use super::local::{ListedDir, file_key, special_file};
 use crate::path::is_valid_component;
 use crate::stream::StreamName;
 
@@ -108,29 +108,24 @@ pub(super) fn open_base(
     checked(root.open_with(rel, &opts)?.into_std())
 }
 
-/// Opens the entry `name` of `dir` for reading, without following a
-/// symlink there, and returns it with its host identity; a symlink is
-/// followed only to a target below `dir`. Anything but a file or
+/// Opens the entry `name` of `dir` for reading, following symlinks within
+/// the share, and returns it with its host identity. Anything but a file or
 /// directory is refused, as [`open_base`] refuses it. The entry is
 /// opened as a path first and reopened for reading through
 /// `/proc/self/fd` only once it is known to be a file or directory, so
 /// nothing else is opened.
 #[cfg(target_os = "linux")]
-pub(super) fn open_entry(dir: &Dir, name: &str) -> io::Result<(File, (u64, u64))> {
-    use cap_std::fs::OpenOptionsExt as _;
+pub(super) fn open_entry(dir: &ListedDir<'_>, name: &str) -> io::Result<(File, (u64, u64))> {
     use rustix::fs::{Mode, OFlags};
     use std::os::fd::AsRawFd as _;
     if !is_valid_component(name) {
         return Err(io::ErrorKind::InvalidFilename.into());
     }
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut path = File::from(rustix::fs::openat(dir, name, flags, Mode::empty())?);
+    let mut path = File::from(rustix::fs::openat(&**dir.dir, name, flags, Mode::empty())?);
     let mut md = Metadata::from_file(&path)?;
     if md.file_type().is_symlink() {
-        let mut opts = CapOpenOptions::new();
-        opts.read(true).custom_flags(libc::O_PATH);
-        path = dir.open_with(name, &opts)?.into_std();
-        md = Metadata::from_file(&path)?;
+        (path, md) = dir.link_target(name)?;
     }
     if !md.is_file() && !md.is_dir() {
         return Err(special_file());
@@ -147,18 +142,18 @@ pub(super) fn open_entry(dir: &Dir, name: &str) -> io::Result<(File, (u64, u64))
 /// Opens the entry `name` of `dir` for reading, as [`open_base`] does,
 /// without following a symlink there, and returns it with its host
 /// identity; a symlink is opened through [`open_base`], which follows it
-/// only to a target below `dir`.
+/// only to a target within the share.
 #[cfg(target_os = "macos")]
-pub(super) fn open_entry(dir: &Dir, name: &str) -> io::Result<(File, (u64, u64))> {
+pub(super) fn open_entry(dir: &ListedDir<'_>, name: &str) -> io::Result<(File, (u64, u64))> {
     use rustix::fs::{Mode, OFlags};
     if !is_valid_component(name) {
         return Err(io::ErrorKind::InvalidFilename.into());
     }
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::NOFOLLOW;
-    let opened = rustix::fs::openat(dir, name, flags | OFlags::CLOEXEC, Mode::empty());
+    let opened = rustix::fs::openat(&**dir.dir, name, flags | OFlags::CLOEXEC, Mode::empty());
     let (file, _, key) = match opened {
         Ok(fd) => checked(fd.into())?,
-        Err(rustix::io::Errno::LOOP) => open_base(dir, Path::new(name), false)?,
+        Err(rustix::io::Errno::LOOP) => open_base(dir.root, &dir.link_path(name)?, false)?,
         Err(e) => return Err(e.into()),
     };
     Ok((file, key))

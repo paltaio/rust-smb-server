@@ -869,19 +869,15 @@ async fn special_files_and_escaping_links_list_without_finder_data() {
     }
 }
 
-/// A symlink in a subdirectory to a file beside that directory lists as
-/// a link, without Finder data, and a peek from the subdirectory finds
-/// none, while a file in it has its own.
 #[cfg(all(unix, feature = "localfs"))]
 #[tokio::test]
-async fn a_link_out_of_a_listed_subdirectory_has_no_finder_data() {
+async fn links_in_a_subdirectory_have_finder_data_only_within_the_share() {
     use crate::backend::OpenIntent;
     use crate::fs::LocalFsBackend;
 
     let exe = std::env::current_exe().unwrap();
     let td = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-    let root = td.path();
-    std::fs::create_dir_all(root.join("other")).unwrap();
+    let root = &td.path().join("share");
     std::fs::create_dir_all(root.join("sub")).unwrap();
     let backend = LocalFsBackend::new(root).unwrap();
     if !backend.capabilities().named_streams {
@@ -898,7 +894,7 @@ async fn a_link_out_of_a_listed_subdirectory_has_no_finder_data() {
         delete_on_close: false,
     };
     let stream: crate::StreamName = "AFP_AfpInfo".parse().unwrap();
-    for name in ["other\\f", "sub\\g.txt"] {
+    for name in ["target", "sub\\g.txt"] {
         let path: SmbPath = name.parse().unwrap();
         let (file, _) = backend.open(&path, opts).await.unwrap();
         let (h, _) = backend
@@ -908,7 +904,9 @@ async fn a_link_out_of_a_listed_subdirectory_has_no_finder_data() {
         h.write(0, &afp_info(&labelled())).await.unwrap();
         h.close().await.unwrap();
     }
-    std::os::unix::fs::symlink("../other/f", root.join("sub").join("link")).unwrap();
+    std::os::unix::fs::symlink("../target", root.join("sub/link")).unwrap();
+    std::fs::hard_link(root.join("target"), td.path().join("outside")).unwrap();
+    std::os::unix::fs::symlink("../../outside", root.join("sub/out")).unwrap();
 
     let dir_opts = OpenOptions {
         write: false,
@@ -922,12 +920,13 @@ async fn a_link_out_of_a_listed_subdirectory_has_no_finder_data() {
         .unwrap();
     let streams = [(stream, 60)];
     let peeked = sub
-        .peek_streams(&[("link", &streams[..]), ("g.txt", &streams[..])])
+        .peek_streams(&[("link", &streams), ("g.txt", &streams), ("out", &streams)])
         .await
         .unwrap();
     sub.close().await.unwrap();
-    assert!(peeked[0][0].is_none());
+    assert_eq!(peeked[0], peeked[1]);
     assert_eq!(peeked[1][0].as_ref().map(|(size, _)| *size), Some(60));
+    assert!(peeked[2][0].is_none());
 
     let state = server_with(SmbServer::builder(), backend);
     let mut peer = Peer::new(&state, false).await;
@@ -937,7 +936,10 @@ async fn a_link_out_of_a_listed_subdirectory_has_no_finder_data() {
     let (status, listed) = query(&state, &mut peer, 1, dir, ID_BOTH, flags, 65536).await;
     assert_eq!(status, ntstatus::STATUS_SUCCESS);
     let link = entry(&listed, "link");
-    assert_eq!(link.short_name, short_name(0, NO_FINDER_INFO));
-    assert_eq!(u32::from(link.reserved2) & 0o170_000, 0o120_000);
+    assert_eq!(link.short_name[8..16], *b"TEXTttxt");
+    assert_eq!(u32::from(link.reserved2) & 0o170_000, 0o100_000);
+    let out = entry(&listed, "out");
+    assert_eq!(out.short_name, short_name(0, NO_FINDER_INFO));
+    assert_eq!(u32::from(out.reserved2) & 0o170_000, 0o120_000);
     assert_eq!(entry(&listed, "g.txt").short_name[8..16], *b"TEXTttxt");
 }

@@ -3,13 +3,14 @@
 //!
 //! A [`Dir`] holds an open directory handle, and every name below it is
 //! looked up relative to an open handle with `NtCreateFile`, one name at a
-//! time. No handle is turned back into a path.
+//! time. A listing uses the current directory name to recover its ancestors
+//! from the share root and checks the resulting handle before going up.
 //!
-//! A lookup never leaves the directory it starts from, on a local volume
+//! A lookup never leaves the share root, on a local volume
 //! and on an SMB share alike. A path with a prefix or a root is refused. A
 //! name followed by `..` cancels out, as Windows reads paths; any other
 //! `..` goes back to a directory the same lookup opened, and never above
-//! the one it started from. Each name on the way is opened without
+//! the share root. Each name on the way is opened without
 //! following a reparse point, and its reparse tag decides what it is: a
 //! symlink is followed when its target is relative, at most 40 links in one
 //! lookup, and a junction, whose target is absolute, is not followed. A file
@@ -1197,12 +1198,39 @@ impl<'a> Walk<'a> {
         self.reach_traced(None)
     }
 
+    /// A listed link went above the held directory. Pin its ancestors
+    /// from the share root before using any of them.
+    fn recover_ancestors(&mut self) -> io::Result<()> {
+        let root = self.start.listing_root.as_deref().ok_or_else(escape)?;
+        let path = |dir: &Dir| -> io::Result<OsString> {
+            let name = dir.volume.normalized(&dir.file)?.ok_or_else(escape)?;
+            Ok(OsString::from_wide(&name))
+        };
+        let current = path(self.start)?;
+        let rel = Path::new(&current)
+            .strip_prefix(path(root)?)
+            .map_err(|_| escape())?;
+        let mut walk = Walk::new(root, rel)?;
+        // reach_last stops before the final name.
+        walk.pending.push_back(OsString::new());
+        walk.reach_last()?;
+        if !same_file(walk.dir_file(), self.dir_file())? {
+            return Err(moved());
+        }
+        self.start = root;
+        self.opened = walk.opened;
+        Ok(())
+    }
+
     fn reach_traced(
         &mut self,
         mut trace: Option<&mut super::local::LinkWalk>,
     ) -> io::Result<Option<OsString>> {
         while let Some(name) = self.pending.pop_front() {
             if name == ".." {
+                if self.at_start() && self.links != 0 {
+                    self.recover_ancestors()?;
+                }
                 self.opened.pop().ok_or_else(escape)?;
                 if let Some(walk) = &mut trace {
                     walk.result.ancestors.pop();
@@ -1339,6 +1367,7 @@ pub(crate) fn ambient_authority() -> AmbientAuthority {
 /// An open directory, which names below it are looked up from.
 pub(crate) struct Dir {
     file: fs::File,
+    listing_root: Option<Arc<Dir>>,
     /// The handle shares no delete access, so the directory is not renamed
     /// or removed while it is open, and lookups from it hold nothing more
     /// at their start.
@@ -1371,6 +1400,7 @@ impl Dir {
         Ok(Self {
             file,
             held: true,
+            listing_root: None,
             reserved: None,
             volume,
         })
@@ -1405,7 +1435,7 @@ impl Dir {
     /// hold nothing more at their start. Fails as not found where the
     /// directory is no longer under the name it was opened by on an SMB
     /// share.
-    pub(crate) fn pin(&self) -> io::Result<Dir> {
+    pub(super) fn pin_for_listing(&self, root: &Arc<Dir>) -> io::Result<Dir> {
         let file = if self.held {
             self.file.try_clone()?
         } else {
@@ -1414,6 +1444,7 @@ impl Dir {
         Ok(Self {
             file,
             held: true,
+            listing_root: Some(Arc::clone(root)),
             reserved: self.reserved,
             volume: Arc::clone(&self.volume),
         })
@@ -1499,6 +1530,7 @@ impl Dir {
         Ok(Self {
             file,
             held: false,
+            listing_root: None,
             reserved: self.reserved.filter(|_| at_start),
             volume: Arc::clone(&self.volume),
         })

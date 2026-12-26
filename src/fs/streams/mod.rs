@@ -30,8 +30,8 @@ use tracing::debug;
 pub(super) use spill::Store;
 
 use super::local::{
-    file_index, file_info_from_metadata, host_file_times, io_to_smb, join_to_io, link_count,
-    set_host_attributes,
+    ListedDir, file_index, file_info_from_metadata, host_file_times, io_to_smb, join_to_io,
+    link_count, set_host_attributes,
 };
 use super::open_streams::{OpenStreams, StreamFile, lock, open_base, open_entry, touch};
 use crate::backend::{DirEntry, FileInfo, FileTimes, Handle, OpenAction, OpenIntent, OpenOptions};
@@ -331,7 +331,7 @@ pub(super) fn list_smb(fd: &File, store: &Store) -> SmbResult<Vec<StreamInfo>> {
 /// with [`open_entry`], and its streams are read with its entry among the
 /// open streams locked.
 pub(super) fn peek_entries(
-    dir: &Dir,
+    dir: &ListedDir<'_>,
     open: &Arc<OpenStreams>,
     store: &Store,
     entries: &[(String, Vec<(StreamName, u32)>)],
@@ -349,7 +349,7 @@ pub(super) fn peek_entries(
 
 /// [`peek_entries`] for the entry `name`.
 fn peek_entry(
-    dir: &Dir,
+    dir: &ListedDir<'_>,
     open: &Arc<OpenStreams>,
     store: &Store,
     name: &str,

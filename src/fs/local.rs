@@ -713,6 +713,18 @@ fn resolve(
     rel: &Path,
     store: Option<(u64, u64)>,
     follow_last: bool,
+    trace: Option<&mut LinkWalk>,
+) -> io::Result<Located> {
+    resolve_from(root, root, rel, store, follow_last, trace)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_from(
+    root: &Arc<Dir>,
+    start: &Arc<Dir>,
+    rel: &Path,
+    store: Option<(u64, u64)>,
+    follow_last: bool,
     mut trace: Option<&mut LinkWalk>,
 ) -> io::Result<Located> {
     use std::collections::VecDeque;
@@ -733,9 +745,29 @@ fn resolve(
         Ok((st.st_dev, st.st_ino))
     };
     let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut top: Arc<Dir> = Arc::clone(root);
-    // The device and inode of each directory from the root to `top`.
-    let mut keys = vec![key(&**root)?];
+    let mut top = Arc::clone(start);
+    let root_key = key(&**root)?;
+    let mut keys = vec![root_key];
+    // A held directory can move between listings. Rebuild its ancestry
+    // from the handle, then check each parent again when following "..".
+    if !Arc::ptr_eq(start, root) {
+        let mut dir = Arc::clone(start);
+        let mut at = key(&*dir)?;
+        while at != root_key {
+            if Some(at) == store {
+                return Err(in_store());
+            }
+            let parent = rustix::fs::openat(&*dir, "..", dir_flags, Mode::empty())?;
+            let up = key(&parent)?;
+            if up == at || keys.len() >= libc::PATH_MAX as usize {
+                return Err(escape());
+            }
+            keys.push(at);
+            dir = Arc::new(Dir::from_std_file(parent.into()));
+            at = up;
+        }
+        keys[1..].reverse();
+    }
     let mut pending: VecDeque<OsString> = rel
         .components()
         .filter_map(|c| match c {
@@ -1463,6 +1495,85 @@ fn unix_mode(md: &Metadata) -> Option<u32> {
 // Directory listing
 // ---------------------------------------------------------------------------
 
+pub(super) struct ListedDir<'a> {
+    pub(super) dir: &'a Arc<Dir>,
+    pub(super) root: &'a Arc<Dir>,
+    hidden: Option<(u64, u64)>,
+}
+
+impl ListedDir<'_> {
+    /// Metadata of a listed entry as an open of its name sees it: a symlink
+    /// reports its target, or itself when the target cannot be reached inside
+    /// the share.
+    fn listed_metadata(
+        &self,
+        dir: &Dir,
+        entry: &super::dir::DirEntry,
+        name: &str,
+    ) -> io::Result<(Metadata, Option<std::fs::File>)> {
+        if entry.file_type()?.is_symlink() {
+            #[cfg(target_os = "linux")]
+            match self.link_target(name) {
+                Ok((file, md)) => return Ok((md, Some(file))),
+                Err(e) if is_in_store(&e) => return Err(e),
+                Err(_) => {}
+            }
+            #[cfg(target_os = "macos")]
+            if let Ok(path) = self.link_path(name)
+                && let Ok(md) = self.root.metadata(path)
+            {
+                return Ok((md, None));
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            if let Ok(md) = dir.metadata(name) {
+                return Ok((md, None));
+            }
+        }
+        Ok((entry_metadata(dir, entry)?, None))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn link_target(&self, name: &str) -> io::Result<(std::fs::File, Metadata)> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let at = resolve_from(
+            self.root,
+            self.dir,
+            Path::new(name),
+            self.hidden,
+            true,
+            None,
+        )?;
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = std::fs::File::from(openat(&*at.base, &at.rel, flags, Mode::empty())?);
+        let md = Metadata::from_file(&file)?;
+        if md.file_type().is_symlink() {
+            return Err(changed());
+        }
+        if self.hidden.is_some() && file_key(&md) == self.hidden {
+            return Err(in_store());
+        }
+        Ok((file, md))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn link_path(&self, name: &str) -> io::Result<PathBuf> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = |dir: &Dir| -> io::Result<PathBuf> {
+            let path = rustix::fs::getpath(dir)?;
+            Ok(std::ffi::OsStr::from_bytes(path.as_bytes()).into())
+        };
+        let dir = path(self.dir)?;
+        let rel = dir.strip_prefix(path(self.root)?).map_err(|_| changed())?;
+        if !rel.as_os_str().is_empty()
+            && file_key(&self.root.metadata(rel)?) != file_key(&self.dir.dir_metadata()?)
+        {
+            return Err(changed());
+        }
+        Ok(rel.join(name))
+    }
+}
+
 /// Entries of `dir` whose names match `pattern`, every entry for `None`.
 /// Names a client could not open again are left out, entries that resolve
 /// to the object with the host identity `hidden`, and the name of
@@ -1477,15 +1588,15 @@ fn unix_mode(md: &Metadata) -> Option<u32> {
     )
 )]
 fn list_entries(
-    dir: &Dir,
+    listed: &ListedDir<'_>,
     pattern: Option<&str>,
     root_dev: Option<u64>,
-    hidden: Option<(u64, u64)>,
     hidden_name: Option<(&str, bool)>,
     eas: bool,
 ) -> io::Result<Vec<SmbDirEntry>> {
+    let dir = &**listed.dir;
     #[cfg(windows)]
-    let held = dir.pin()?;
+    let held = dir.pin_for_listing(listed.root)?;
     #[cfg(windows)]
     let dir = &held;
     let pattern = pattern.filter(|p| !matches!(*p, "" | "*" | "*.*"));
@@ -1516,13 +1627,13 @@ fn list_entries(
         {
             continue;
         }
-        let md = match listed_metadata(dir, &entry) {
-            Ok(md) => md,
+        let (md, _target) = match listed.listed_metadata(dir, &entry, name) {
+            Ok(found) => found,
             // Removed since the directory was read.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if hidden.is_some() && file_key(&md) == hidden {
+        if listed.hidden.is_some() && file_key(&md) == listed.hidden {
             continue;
         }
         #[cfg_attr(
@@ -1532,7 +1643,7 @@ fn list_entries(
         let mut info = file_info_from_metadata(name.to_owned(), &md, root_dev);
         #[cfg(target_os = "linux")]
         if eas {
-            info.ea_size = listed_ea_size(dir, &entry, name, &md);
+            info.ea_size = listed_ea_size(dir, name, &md, _target.as_ref());
         }
         #[cfg(windows)]
         if eas {
@@ -1553,24 +1664,13 @@ fn list_entries(
 /// [`FileInfo::ea_size`] of a listed entry with metadata `md`, as an open
 /// of its name sees it; 0 when it cannot be read.
 #[cfg(target_os = "linux")]
-fn listed_ea_size(dir: &Dir, entry: &super::dir::DirEntry, name: &str, md: &Metadata) -> u32 {
+fn listed_ea_size(dir: &Dir, name: &str, md: &Metadata, target: Option<&std::fs::File>) -> u32 {
     use super::eas::{Source, size};
     if !md.is_file() && !md.is_dir() {
         return 0;
     }
-    let sized = if entry.file_type().is_ok_and(|ty| ty.is_symlink()) {
-        // The target, opened without reading it, inside the share.
-        use cap_std::fs::OpenOptionsExt as _;
-        let mut opts = DirOpenOptions::new();
-        opts.read(true).custom_flags(libc::O_PATH);
-        dir.open_with(name, &opts).and_then(|target| {
-            let md = target.metadata()?;
-            if md.is_file() || md.is_dir() {
-                size(&Source::fd(&target))
-            } else {
-                Ok(0)
-            }
-        })
+    let sized = if let Some(file) = target {
+        size(&Source::fd(file))
     } else {
         size(&Source::entry(dir, name))
     };
@@ -1578,18 +1678,6 @@ fn listed_ea_size(dir: &Dir, entry: &super::dir::DirEntry, name: &str, md: &Meta
         debug!(error = %e, name, "extended attribute size not read");
         0
     })
-}
-
-/// Metadata of a listed entry as an open of its name sees it: a symlink
-/// reports its target, or itself when the target cannot be reached inside
-/// the share.
-fn listed_metadata(dir: &Dir, entry: &super::dir::DirEntry) -> io::Result<Metadata> {
-    if entry.file_type()?.is_symlink()
-        && let Ok(md) = dir.metadata(entry.file_name())
-    {
-        return Ok(md);
-    }
-    entry_metadata(dir, entry)
 }
 
 /// [`FileInfo::ea_size`] of the file `file` is open on, 0 when it cannot
@@ -1843,6 +1931,7 @@ impl LocalFsBackend {
             let (dir_handle, action) = made.map_err(io_to_smb)?;
 
             let handle: Box<dyn Handle> = Box::new(LocalHandle::Dir {
+                root: Arc::clone(&self.root),
                 name: file_name_for(path),
                 root_dev: self.root_dev,
                 dir_handle: Arc::new(dir_handle),
@@ -1879,6 +1968,7 @@ impl LocalFsBackend {
                     .map_err(io_to_smb)?
                     .map_err(io_to_smb)?;
                     let handle: Box<dyn Handle> = Box::new(LocalHandle::Dir {
+                        root: Arc::clone(&self.root),
                         name: file_name_for(path),
                         root_dev: self.root_dev,
                         dir_handle: Arc::new(dir_handle),
@@ -2784,6 +2874,7 @@ enum LocalHandle {
         store: Option<Arc<super::streams::Store>>,
     },
     Dir {
+        root: Arc<Dir>,
         name: String,
         root_dev: Option<u64>,
         dir_handle: Arc<Dir>,
@@ -3094,12 +3185,14 @@ impl Handle for LocalHandle {
             LocalHandle::Dir {
                 dir_handle,
                 root_dev,
+                root,
                 eas,
                 #[cfg(windows)]
                 trash,
                 ..
             } => {
                 let dir_handle = Arc::clone(dir_handle);
+                let root = Arc::clone(root);
                 let (root_dev, eas) = (*root_dev, *eas && ea_size);
                 let pat = pattern.map(|s| s.to_owned());
                 #[cfg(target_os = "linux")]
@@ -3116,10 +3209,13 @@ impl Handle for LocalHandle {
                     #[cfg(not(windows))]
                     let hidden_name = None;
                     list_entries(
-                        &dir_handle,
+                        &ListedDir {
+                            dir: &dir_handle,
+                            root: &root,
+                            hidden,
+                        },
                         pat.as_deref(),
                         root_dev,
-                        hidden,
                         hidden_name,
                         eas,
                     )
@@ -3273,17 +3369,20 @@ impl Handle for LocalHandle {
         .map_err(io_to_smb)?
     }
 
-    /// Each entry is opened from this directory, a symlink followed only
-    /// to a target below it, and its streams are read on that descriptor.
+    /// Read streams on the opened entry, following links within the share.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     async fn peek_streams(
         &self,
         entries: &[(&str, &[(StreamName, u32)])],
     ) -> SmbResult<Vec<Vec<Option<(u64, Bytes)>>>> {
-        let LocalHandle::Dir { dir_handle, .. } = self else {
+        let LocalHandle::Dir {
+            dir_handle, root, ..
+        } = self
+        else {
             return Err(SmbError::NotADirectory);
         };
         let dir = Arc::clone(dir_handle);
+        let root = Arc::clone(root);
         let entries: Vec<_> = entries
             .iter()
             .map(|&(name, streams)| (name.to_owned(), streams.to_vec()))
@@ -3294,12 +3393,35 @@ impl Handle for LocalHandle {
                 .open_streams()
                 .zip(self.store())
                 .ok_or(SmbError::NotSupported)?;
-            move || super::streams::peek_entries(&dir, &open, &store, &entries)
+            move || {
+                let listed = ListedDir {
+                    dir: &dir,
+                    root: &root,
+                    hidden: store.key(),
+                };
+                super::streams::peek_entries(&listed, &open, &store, &entries)
+            }
         };
         #[cfg(target_os = "macos")]
-        let peek = move || super::macos_streams::peek_entries(&dir, &entries);
+        let peek = move || {
+            let listed = ListedDir {
+                dir: &dir,
+                root: &root,
+                hidden: None,
+            };
+            super::macos_streams::peek_entries(&listed, &entries)
+        };
         #[cfg(windows)]
-        let peek = move || super::windows_streams::peek_entries(&dir, &entries);
+        let peek = move || match dir.pin_for_listing(&root) {
+            Ok(held) => super::windows_streams::peek_entries(&held, &entries),
+            Err(e) => {
+                debug!(error = %e, "streams of listed entries not read");
+                entries
+                    .iter()
+                    .map(|(_, streams)| vec![None; streams.len()])
+                    .collect()
+            }
+        };
         spawn_blocking(peek)
             .await
             .map_err(join_to_io)
@@ -4508,6 +4630,112 @@ pub(super) mod tests {
         assert!(!get("dangling").is_directory);
         opened.close().await.unwrap();
         root.close().await.unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn share_internal_symlink_listing_and_peek_streams() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let exe = std::env::current_exe().unwrap();
+        let td = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let root = td.path().join("share");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(root.join("otherdir")).unwrap();
+        fs::write(root.join("target"), b"file contents").unwrap();
+        fs::write(td.path().join("outside"), b"private").unwrap();
+        symlink("../target", sub.join("link")).unwrap();
+        symlink("../otherdir", sub.join("dirlink")).unwrap();
+        symlink(td.path().join("outside"), sub.join("out")).unwrap();
+        symlink("../../outside", sub.join("escape")).unwrap();
+        symlink("../missing", sub.join("dangling")).unwrap();
+
+        let backend = LocalFsBackend::new(&root).unwrap();
+        let outside = LocalFsBackend::new(td.path()).unwrap();
+        let caps = backend.capabilities();
+        let stream: StreamName = "label".parse().unwrap();
+        for (fs, name) in [
+            (&backend, "target"),
+            (&backend, "otherdir"),
+            (&outside, "outside"),
+        ] {
+            let path = p(name);
+            let (base, _) = fs.open(&path, opts_open_ro()).await.unwrap();
+            if caps.extended_attributes {
+                base.set_eas(&[crate::Ea::new("tag", name)]).await.unwrap();
+            }
+            if caps.named_streams {
+                let (h, _) = fs
+                    .open_stream(base, &path, &stream, opts_create())
+                    .await
+                    .unwrap();
+                h.write(0, name.as_bytes()).await.unwrap();
+                h.close().await.unwrap();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if caps.named_streams {
+            symlink("../.smb-streams", sub.join("store")).unwrap();
+            fs::hard_link(root.join("target"), root.join(".smb-streams/private")).unwrap();
+            symlink("../.smb-streams/private", sub.join("record")).unwrap();
+        }
+        let (dir, _) = backend.open(&p("sub"), opts_open_dir()).await.unwrap();
+        let streams = [(stream, 16)];
+        for moved in [false, true] {
+            if moved {
+                fs::rename(&sub, root.join("moved")).unwrap();
+                fs::create_dir(&sub).unwrap();
+                fs::write(sub.join("link"), b"replacement").unwrap();
+            }
+            let entries = dir.list_dir(None).await.unwrap();
+            let get = |name: &str| &entries.iter().find(|e| e.info.name == name).unwrap().info;
+            for (name, target) in [("link", "target"), ("dirlink", "otherdir")] {
+                let info = get(name);
+                let (file, _) = backend.open(&p(target), opts_open_ro()).await.unwrap();
+                let stat = file.stat().await.unwrap();
+                assert_eq!(info.end_of_file, stat.end_of_file, "{name}");
+                assert_eq!(info.is_directory, stat.is_directory);
+                assert_eq!(info.file_index, stat.file_index);
+                assert_eq!(info.unix_mode, stat.unix_mode);
+                assert_eq!(info.read_only, stat.read_only);
+                assert_eq!(info.ea_size, stat.ea_size);
+                assert_eq!(info.ea_size > 0, caps.extended_attributes);
+                if caps.named_streams {
+                    let peek = dir.peek_streams(&[(name, &streams)]).await.unwrap();
+                    assert_eq!(peek[0][0], Some((target.len() as u64, Bytes::from(target))));
+                }
+            }
+            for name in ["out", "escape", "dangling"] {
+                let info = get(name);
+                assert_eq!(info.unix_mode.unwrap() & 0o170_000, 0o120_000, "{name}");
+                assert_eq!(info.ea_size, 0);
+            }
+            if caps.named_streams {
+                let requests = ["out", "escape", "dangling", "store", "record"]
+                    .map(|name| (name, &streams[..]));
+                let peek = dir.peek_streams(&requests).await.unwrap();
+                assert_eq!(peek, vec![vec![None]; requests.len()]);
+            }
+            assert!(
+                !entries
+                    .iter()
+                    .any(|e| matches!(e.info.name.as_str(), "store" | "record"))
+            );
+        }
+
+        fs::rename(root.join("moved"), td.path().join("moved")).unwrap();
+        fs::rename(td.path().join("outside"), td.path().join("target")).unwrap();
+        let entries = dir.list_dir(Some("link")).await.unwrap();
+        assert_eq!(entries[0].info.unix_mode.unwrap() & 0o170_000, 0o120_000);
+        assert_eq!(entries[0].info.ea_size, 0);
+        if caps.named_streams {
+            assert_eq!(
+                dir.peek_streams(&[("link", &streams)]).await.unwrap()[0][0],
+                None
+            );
+        }
     }
 
     /// Makes a FIFO at `path`.

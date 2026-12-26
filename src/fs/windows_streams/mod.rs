@@ -434,19 +434,9 @@ pub(super) fn peek_entries(
     dir: &Dir,
     entries: &[(String, Vec<(StreamName, u32)>)],
 ) -> Vec<Vec<Option<(u64, Bytes)>>> {
-    let dir = match dir.pin() {
-        Ok(dir) => dir,
-        Err(e) => {
-            debug!(error = %e, "streams of listed entries not read");
-            return entries
-                .iter()
-                .map(|(_, streams)| vec![None; streams.len()])
-                .collect();
-        }
-    };
     entries
         .iter()
-        .map(|(name, streams)| match open_entry(&dir, name) {
+        .map(|(name, streams)| match open_entry(dir, name) {
             Ok(base) => streams
                 .iter()
                 .map(|(stream, max)| {
@@ -465,7 +455,7 @@ pub(super) fn peek_entries(
 }
 
 /// Opens the entry `name` of `dir` for its attributes, to open its streams
-/// through. A symlink there is followed only to a target below `dir`, and
+/// through. A symlink there is followed only to a target in the share, and
 /// a junction is not followed; other reparse points, such as deduplicated,
 /// compressed or cloud files, are opened themselves.
 fn open_entry(dir: &Dir, name: &str) -> io::Result<File> {

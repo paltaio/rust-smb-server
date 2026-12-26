@@ -26,8 +26,8 @@ use tokio::task::spawn_blocking;
 use tracing::debug;
 
 use super::local::{
-    file_index, file_info_from_metadata, host_file_times, io_to_smb, join_to_io, link_count,
-    set_host_attributes,
+    ListedDir, file_index, file_info_from_metadata, host_file_times, io_to_smb, join_to_io,
+    link_count, set_host_attributes,
 };
 use super::open_streams::{OpenStreams, StreamFile, lock, open_base, open_entry, touch};
 use crate::backend::{DirEntry, FileInfo, FileTimes, Handle, OpenAction, OpenIntent, OpenOptions};
@@ -698,7 +698,7 @@ impl Aside {
 /// with [`open_entry`]. `AFP_AfpInfo` and `AFP_Resource` are read from
 /// their attributes without listing the others.
 pub(super) fn peek_entries(
-    dir: &Dir,
+    dir: &ListedDir<'_>,
     entries: &[(String, Vec<(StreamName, u32)>)],
 ) -> Vec<Vec<Option<(u64, Bytes)>>> {
     entries
