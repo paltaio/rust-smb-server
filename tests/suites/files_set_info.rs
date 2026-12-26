@@ -68,6 +68,60 @@ async fn rename_with_a_root_directory_is_refused() {
     assert!(td.path().join("f.txt").exists());
 }
 
+async fn rename(c: &mut Client, file: FileId, to: &str) -> u32 {
+    let name = common::utf16le(to);
+    let mut buf = vec![0u8; 16];
+    buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&name);
+    c.set_info(file, FILE_RENAME_INFORMATION, buf).await
+}
+
+async fn rename_delete_pending_source_rejected() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("f.txt"), b"data").unwrap();
+    std::fs::hard_link(root.join("f.txt"), root.join("link.txt")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let first = a.open("f.txt", RW | DELETE, SHARE_ALL).await.unwrap();
+    let second = b.open("f.txt", RW | DELETE, SHARE_ALL).await.unwrap();
+    let link = b.open("link.txt", RW | DELETE, SHARE_ALL).await.unwrap();
+
+    assert_eq!(a.set_delete(first, true).await, 0);
+    assert_eq!(
+        rename(&mut a, first, "g.txt").await,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    assert_eq!(
+        rename(&mut b, second, "g.txt").await,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    assert!(root.join("f.txt").exists());
+    assert!(!root.join("g.txt").exists());
+
+    assert_eq!(rename(&mut b, link, "other.txt").await, 0);
+    assert!(!root.join("link.txt").exists());
+    assert!(root.join("other.txt").exists());
+    b.close(link).await;
+
+    assert_eq!(b.set_delete(second, false).await, 0);
+    assert_eq!(rename(&mut a, first, "g.txt").await, 0);
+    assert!(!root.join("f.txt").exists());
+    a.close(first).await;
+    b.close(second).await;
+
+    let flagged = a
+        .open_with_options("g.txt", RW | DELETE, FILE_DELETE_ON_CLOSE)
+        .await
+        .unwrap();
+    assert_eq!(rename(&mut a, flagged, "h.txt").await, 0);
+    assert!(root.join("h.txt").exists());
+    a.close(flagged).await;
+    assert!(!root.join("h.txt").exists());
+    assert_eq!(std::fs::read(root.join("other.txt")).unwrap(), b"data");
+}
+
 #[cfg(target_os = "linux")]
 async fn disposition_counts_names_the_listing_hides() {
     let td = tempdir().unwrap();
@@ -111,12 +165,8 @@ async fn rename_to_a_stream_name_is_refused_on_a_share_without_streams() {
         "g.txt::$INDEX_ALLOCATION",
         "g.txt:",
     ] {
-        let name = common::utf16le(to);
-        let mut buf = vec![0u8; 16];
-        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&name);
         assert_eq!(
-            c.set_info(f, FILE_RENAME_INFORMATION, buf).await,
+            rename(&mut c, f, to).await,
             ntstatus::STATUS_OBJECT_NAME_INVALID,
             "{to}"
         );
@@ -129,6 +179,7 @@ instances! {
     both: [],
     plain_only: [
         rename_with_a_root_directory_is_refused,
+        rename_delete_pending_source_rejected,
         #[cfg(target_os = "linux")] disposition_counts_names_the_listing_hides,
         rename_to_a_stream_name_is_refused_on_a_share_without_streams,
         set_info_checks_the_open_first_then_the_request,

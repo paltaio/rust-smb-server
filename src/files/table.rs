@@ -1392,6 +1392,14 @@ impl FileRef {
         self.node.state().delete_pending.is_some()
     }
 
+    pub(crate) fn link_delete_pending(&self, path: &SmbPath, case_sensitive: bool) -> bool {
+        self.node
+            .state()
+            .delete_pending
+            .as_ref()
+            .is_some_and(|pending| same_path(pending, path, case_sensitive))
+    }
+
     pub(crate) fn is_directory(&self) -> bool {
         self.node.state().is_directory
     }

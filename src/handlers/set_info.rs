@@ -455,7 +455,7 @@ async fn rename_attempt(
     };
     let from = file.path();
     let is_directory = open.is_directory;
-    if from.is_root() {
+    if from.is_root() || file.link_delete_pending(&from, case_sensitive) {
         return Renamed::Done(Err(ntstatus::STATUS_ACCESS_DENIED));
     }
     if is_directory && share.files.open_below(&from, case_sensitive) {
