@@ -51,7 +51,7 @@ use crate::stream::StreamName;
 pub(in crate::fs) const STORE_NAME: &str = ".smb-streams";
 
 /// The extended attribute that holds a file's record.
-const RECORD_ATTR: &str = "user.smb-server.streams";
+pub(super) const RECORD_ATTR: &str = "user.smb-server.streams";
 
 /// The file in an entry that holds its record.
 const OWNER_FILE: &str = "owner";
@@ -291,15 +291,18 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+pub(super) fn can_spill(stream: &StreamName) -> bool {
+    // Room for the prefixes of a file being written or set aside.
+    stream.as_str().len() * 2 + 2 <= MAX_FILE_NAME
+}
+
 /// The name of the file that holds the stream `stream`. A name too long
 /// for one cannot be spilled, which stops the stream from growing.
 fn file_name(stream: &StreamName) -> io::Result<String> {
-    let name = hex(stream.as_str().as_bytes());
-    // Room for the prefixes of a file being written or set aside.
-    if name.len() + 2 > MAX_FILE_NAME {
-        return Err(io::ErrorKind::StorageFull.into());
+    if !can_spill(stream) {
+        return Err(Errno::NOSPC.into());
     }
-    Ok(name)
+    Ok(hex(stream.as_str().as_bytes()))
 }
 
 /// The stream a file in a store entry holds, if its name is one.
@@ -1001,7 +1004,10 @@ impl StoreDir {
                 return Ok(Spilled { dir, names });
             }
             Standing::Entry { .. } | Standing::Foreign => return Err(foreign()),
-            Standing::None => XattrFlags::CREATE,
+            Standing::None => {
+                super::check_name_space(fd, 0)?;
+                XattrFlags::CREATE
+            }
             Standing::Lost => XattrFlags::REPLACE,
         };
         let (record, dir) = self.make_entry(identity_of(fd)?)?;

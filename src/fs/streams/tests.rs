@@ -1386,6 +1386,116 @@ async fn a_stream_left_both_spilled_and_in_an_attribute_reads_the_spilled_one() 
 }
 
 #[tokio::test]
+async fn xattr_name_budget_prevents_e2big_stranding() {
+    use crate::Ea;
+
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let (file, _) = backend
+        .open(&p("f"), opts(OpenIntent::Create, true))
+        .await
+        .unwrap();
+    let fd = File::open(td.path().join("f")).unwrap();
+    let long = |i: u32| format!("{i:0208}");
+    // Each stream takes 230 bytes including the NUL. Some filesystems
+    // run out of space for attributes before Linux's list limit.
+    for i in 0..283 {
+        let attr = attr_name(&long(i)).unwrap();
+        let value = format!("{i}\0");
+        match rustix::fs::fsetxattr(&fd, &attr, value.as_bytes(), XattrFlags::CREATE) {
+            Ok(()) => {}
+            Err(Errno::NOSPC | Errno::TOOBIG) => {
+                eprintln!("skipping: filesystem holds only {i} long attributes");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    create(&backend, "f", &long(283), b"283").await;
+    let left = 65512 - rustix::fs::flistxattr_query(&fd).unwrap();
+    let ea = Ea::new("a".repeat(left - b"user.\0".len()), b"old");
+    file.set_eas(std::slice::from_ref(&ea)).await.unwrap();
+    assert_eq!(rustix::fs::flistxattr_query(&fd).unwrap(), 65512);
+
+    let next = open(&backend, "f", &long(284), OpenIntent::Create).await;
+    let mut names = vec![0; 65536];
+    assert_eq!(rustix::fs::flistxattr(&fd, &mut names[..]).unwrap(), 65512);
+    assert!(matches!(next, Err(SmbError::DiskFull)));
+    assert_eq!(file.streams().await.unwrap().len(), 284);
+
+    // A new EA would consume space reserved for the first spill.
+    let update = Ea::new(&ea.name, b"new");
+    assert!(matches!(
+        file.set_eas(&[update.clone(), Ea::new("x", b"x")]).await,
+        Err(SmbError::DiskFull)
+    ));
+    assert_eq!(file.eas().await.unwrap(), [ea]);
+    // A host attribute can leave too little room for the record itself.
+    set_xattr(&td.path().join("f"), "user.host", b"x");
+    assert!(matches!(
+        open(&backend, "f", "s", OpenIntent::Create).await,
+        Err(SmbError::DiskFull)
+    ));
+    rustix::fs::fremovexattr(&fd, "user.host").unwrap();
+    let (short, _) = open(&backend, "f", "s", OpenIntent::Create).await.unwrap();
+    assert_eq!(rustix::fs::flistxattr_query(&fd).unwrap(), 65536);
+    short.write(0, b"spill").await.unwrap();
+    assert_eq!(std::fs::read(spilled(&td, "f", "s")).unwrap(), b"spill");
+    assert_eq!(short.read(0, 5).await.unwrap(), &b"spill"[..]);
+    short.truncate(0).await.unwrap();
+    assert!(spilled(&td, "f", "s").exists());
+    short.close().await.unwrap();
+
+    file.set_eas(std::slice::from_ref(&update)).await.unwrap();
+    assert!(matches!(
+        file.set_eas(&[Ea::new("another", b"x")]).await,
+        Err(SmbError::DiskFull)
+    ));
+    assert_eq!(file.eas().await.unwrap(), std::slice::from_ref(&update));
+
+    // Two shares compete for the same space. The winner leaves one byte
+    // free, enough for the rename's net growth but not for both names.
+    let other = LocalFsBackend::new(td.path()).unwrap();
+    let (alias, _) = other
+        .open(&p("f"), opts(OpenIntent::Open, true))
+        .await
+        .unwrap();
+    let a = [Ea::new("x".repeat(update.name.len() - 1), b"x")];
+    let b = [Ea::new("y".repeat(update.name.len() - 1), b"y")];
+    file.set_eas(&[Ea::new(update.name, b"")]).await.unwrap();
+    let winner = match tokio::join!(file.set_eas(&a), alias.set_eas(&b)) {
+        (Ok(()), Err(SmbError::DiskFull)) => a,
+        (Err(SmbError::DiskFull), Ok(())) => b,
+        result => panic!("concurrent EA writes: {result:?}"),
+    };
+    alias.close().await.unwrap();
+    assert_eq!(rustix::fs::flistxattr_query(&fd).unwrap(), 65535);
+    assert!(matches!(
+        backend
+            .rename_stream(
+                &p("f"),
+                id(&td, "f"),
+                Some(&name(&long(0))),
+                Some(&name(&"z".repeat(209))),
+                false
+            )
+            .await,
+        Err(SmbError::DiskFull)
+    ));
+    assert_eq!(file.eas().await.unwrap(), winner);
+    assert_eq!(file.streams().await.unwrap().len(), 285);
+    for i in 0..284 {
+        let (h, _) = open(&backend, "f", &long(i), OpenIntent::Open)
+            .await
+            .unwrap();
+        assert_eq!(read_all(h.as_ref()).await, i.to_string().as_bytes());
+        h.close().await.unwrap();
+    }
+    file.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn new_streams_past_the_most_a_file_has_are_disk_full() {
     use std::os::unix::fs::OpenOptionsExt as _;
 

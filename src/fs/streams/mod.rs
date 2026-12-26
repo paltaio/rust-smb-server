@@ -51,6 +51,9 @@ const MAX_STREAM: usize = MAX_VALUE - 1;
 /// Longest name of an extended attribute (XATTR_NAME_MAX).
 const MAX_NAME: usize = 255;
 
+/// Largest list of NUL-terminated attribute names Linux returns.
+const XATTR_LIST_MAX: usize = 65536;
+
 // ---------------------------------------------------------------------------
 // Extended attributes
 // ---------------------------------------------------------------------------
@@ -143,10 +146,40 @@ fn size(fd: &File, attr: &str) -> io::Result<u64> {
     Ok(rustix::fs::fgetxattr_query(fd, attr)?.saturating_sub(1) as u64)
 }
 
+/// Count every name on the inode, including a rename's source until it
+/// goes away. Leave room for the first spill even when adding an EA.
+pub(super) fn check_name_space(fd: &File, added: usize) -> io::Result<()> {
+    const RECORD_BYTES: usize = spill::RECORD_ATTR.len() + 1;
+    let peak = rustix::fs::flistxattr_query(fd)? + added;
+    if peak + RECORD_BYTES <= XATTR_LIST_MAX {
+        return Ok(());
+    }
+    if peak > XATTR_LIST_MAX {
+        return Err(Errno::NOSPC.into());
+    }
+    match rustix::fs::fgetxattr_query(fd, spill::RECORD_ATTR) {
+        Ok(_) => Ok(()),
+        Err(Errno::NODATA) => Err(Errno::NOSPC.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Keeps `data` as the stream in `attr`.
 fn set(fd: &File, attr: &str, mut data: Vec<u8>, flags: XattrFlags) -> io::Result<()> {
     if data.len() > MAX_STREAM {
         return Err(io::ErrorKind::StorageFull.into());
+    }
+    let flags = if flags.is_empty() {
+        match rustix::fs::fgetxattr_query(fd, attr) {
+            Ok(_) => XattrFlags::REPLACE,
+            Err(Errno::NODATA) => XattrFlags::CREATE,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        flags
+    };
+    if flags == XattrFlags::CREATE {
+        check_name_space(fd, attr.len() + 1)?;
     }
     data.push(0);
     Ok(rustix::fs::fsetxattr(fd, attr, &data, flags)?)
@@ -429,7 +462,7 @@ impl<'a> Access<'a> {
             Err(e) if spill::not_ours(&e) => {
                 spill::warn_unusable(&e);
                 if create {
-                    return Err(io::ErrorKind::StorageFull.into());
+                    return Err(Errno::NOSPC.into());
                 }
                 None
             }
@@ -462,7 +495,10 @@ impl<'a> Access<'a> {
     }
 
     /// The file's own store entry, made if it has none.
-    fn own(&self) -> io::Result<Spilled> {
+    fn own(&self, stream: &StreamName) -> io::Result<Spilled> {
+        if !spill::can_spill(stream) {
+            return Err(Errno::NOSPC.into());
+        }
         let held = self.held(true)?.ok_or(io::ErrorKind::NotFound)?;
         held.own(self.fd, MAX_STREAMS)
     }
@@ -470,7 +506,7 @@ impl<'a> Access<'a> {
     /// Moves the stream `stream`, an attribute holding `data`, to the
     /// store, and returns its file there.
     fn spill(&self, stream: &StreamName, data: &[u8]) -> io::Result<File> {
-        let own = self.own()?;
+        let own = self.own(stream)?;
         let file = own.put(stream, |file| file.write_all_at(data, 0))?;
         if let Err(e) = remove(self.fd, &attr_name(stream.as_str())?) {
             let _ = own.remove(stream);
@@ -486,7 +522,7 @@ impl<'a> Access<'a> {
         match set(self.fd, &attr, data.clone(), XattrFlags::CREATE) {
             Ok(()) => Ok(false),
             Err(e) if is_full(&e) => {
-                self.own()?
+                self.own(stream)?
                     .put(stream, |file| file.write_all_at(&data, 0))?;
                 Ok(true)
             }
@@ -506,7 +542,7 @@ impl<'a> Access<'a> {
     /// Removes the stream `stream` [`Access::create`] made.
     fn uncreate(&self, stream: &StreamName, spilled: bool) {
         let removed = if spilled {
-            self.own().and_then(|own| own.remove(stream))
+            self.own(stream).and_then(|own| own.remove(stream))
         } else {
             attr_name(stream.as_str()).and_then(|attr| remove(self.fd, &attr))
         };
@@ -619,6 +655,8 @@ impl Aside {
         if !replace {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        // A first spill must leave room to restore the destination on failure.
+        check_name_space(fd, 0)?;
         for v in std::iter::once(&stored.main).chain(&stored.others) {
             let taken = if v.spilled {
                 view.spilled()
@@ -841,7 +879,7 @@ impl Place {
                                 .and_then(|()| access.create(&to, data))
                         }
                         None => access
-                            .own()
+                            .own(&to)
                             .and_then(|own| {
                                 own.put(&to, |file| fill(file, &base, Some(MAX_COPY)).map(drop))
                             })

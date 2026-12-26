@@ -83,8 +83,10 @@ use crate::wildcard::Pattern;
 ///
 /// A stream that outgrows its extended attribute, past 65535 bytes or past
 /// the room the filesystem gives a file's extended attributes (one block
-/// for all of them on ext4), moves to the stream store, and stays there
-/// until it is removed or cut to zero. The store is the directory
+/// for all of them on ext4), moves to the stream store. A new or renamed
+/// stream also goes there if its attribute name would exceed Linux's
+/// 65536-byte list limit, including room for the store record. A stream
+/// cut to zero returns to an attribute if it fits. The store is the directory
 /// `.smb-streams` in the share root, mode 0700, or the one
 /// [`LocalFsBackend::stream_store`] names, made with the first request to a
 /// writable share. Clients cannot open, list or rename into it under any
@@ -177,9 +179,10 @@ use crate::wildcard::Pattern;
 /// `user.SmbReparse` and `user.org.netatalk.Metadata`. FILE_NEED_EA is not
 /// kept. A set that does not fit, past the room the filesystem gives a
 /// file's extended attributes (one block for all of them on ext4), fails
-/// with STATUS_EA_TOO_LARGE and changes nothing. A set on a read-only file
-/// fails with STATUS_ACCESS_DENIED unless the server may write the file
-/// whatever its mode.
+/// with STATUS_EA_TOO_LARGE and changes nothing. A new name that leaves
+/// too little room in the list for the stream record or exceeds the list
+/// limit fails with STATUS_DISK_FULL. A set on a read-only file fails with
+/// STATUS_ACCESS_DENIED unless the server may write the file whatever its mode.
 ///
 /// On Windows, a share root may be a UNC path or a mapped drive. A lookup
 /// holds each directory on its way open without delete sharing until it
@@ -271,7 +274,13 @@ impl LocalFsBackend {
         let dir = dir.reserve(super::windows_trash::TRASH_NAME, case_sensitive);
         let root = Arc::new(dir);
         #[cfg(target_os = "linux")]
-        let streams = super::streams::supported(&root)?.then(Arc::default);
+        let streams = super::streams::supported(&root)?.then(|| {
+            // Overlapping shares must hold the same inode lock from the
+            // attribute list size check through the write or rollback.
+            static OPEN: std::sync::LazyLock<Arc<OpenStreamsOf>> =
+                std::sync::LazyLock::new(Arc::default);
+            Arc::clone(&OPEN)
+        });
         #[cfg(target_os = "macos")]
         let streams = super::macos_streams::supported(&root).then(Arc::default);
         #[cfg(windows)]

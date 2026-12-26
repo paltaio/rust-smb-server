@@ -14,7 +14,7 @@ use std::io;
 use rustix::fs::XattrFlags;
 use rustix::io::Errno;
 
-use super::streams::read_sized;
+use super::streams::{check_name_space, read_sized};
 use crate::ea::{self, Ea};
 use crate::error::SmbError;
 
@@ -245,7 +245,7 @@ pub(super) fn set(fd: &File, eas: &[Ea]) -> Result<(), SmbError> {
             "extended attributes left half set after: {e}"
         ))));
     }
-    Err(to_smb(e))
+    Err(e)
 }
 
 fn apply(
@@ -254,7 +254,7 @@ fn apply(
     current: &[Stored],
     at: &HashMap<String, usize>,
     undo: &mut Vec<Undo>,
-) -> io::Result<()> {
+) -> Result<(), SmbError> {
     for ea in eas {
         let names = match at.get(&ea::name_key(&ea.name)) {
             Some(&i) => current[i].names.clone(),
@@ -264,14 +264,20 @@ fn apply(
             let old = match get(fd, attr) {
                 Ok(value) => Some(value),
                 Err(e) if is_gone(&e) => None,
-                Err(e) => return Err(e),
+                Err(e) => return Err(to_smb(e)),
             };
             if n == 0 && !ea.value.is_empty() {
-                rustix::fs::fsetxattr(fd, attr, &ea.value, XattrFlags::empty())?;
+                let flags = if old.is_some() {
+                    XattrFlags::REPLACE
+                } else {
+                    check_name_space(fd, attr.len() + 1).map_err(super::local::io_to_smb)?;
+                    XattrFlags::CREATE
+                };
+                rustix::fs::fsetxattr(fd, attr, &ea.value, flags).map_err(|e| to_smb(e.into()))?;
             } else if old.is_some() {
                 match rustix::fs::fremovexattr(fd, attr) {
                     Ok(()) | Err(Errno::NODATA) => {}
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(to_smb(e.into())),
                 }
             } else {
                 continue;
