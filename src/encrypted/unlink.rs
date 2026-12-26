@@ -17,6 +17,23 @@ use crate::backend::{DirEntry, ShareBackend};
 use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
 
+#[derive(Clone, Copy)]
+pub(super) enum Unlink {
+    Path,
+    Open(u64),
+    Entry(u64, bool),
+}
+
+impl Unlink {
+    pub(super) async fn run(self, inner: &impl ShareBackend, path: &SmbPath) -> SmbResult<()> {
+        match self {
+            Self::Path => inner.unlink(path).await,
+            Self::Open(index) => inner.unlink_open(path, index).await,
+            Self::Entry(index, symlink) => inner.unlink_open_entry(path, index, symlink).await,
+        }
+    }
+}
+
 /// The entries are all side objects, and there is at least one.
 fn only_side_objects(entries: &[DirEntry]) -> bool {
     !entries.is_empty()
@@ -29,9 +46,14 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     /// Deletes the file or empty directory `name` of the directory `parent`,
     /// whose names are as the client spells them. The caller holds the tree
     /// lock shared.
-    pub(super) async fn unlink_entry(&self, parent: &SmbPath, name: &str) -> SmbResult<()> {
+    pub(super) async fn unlink_entry(
+        &self,
+        parent: &SmbPath,
+        name: &str,
+        unlink: Unlink,
+    ) -> SmbResult<()> {
         self.in_parent(parent, &|dir| {
-            Box::pin(async move { self.unlink_in(&dir, name).await })
+            Box::pin(async move { self.unlink_in(&dir, name, unlink).await })
         })
         .await
     }
@@ -49,7 +71,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     /// nodes follow. A directory also drops the cached names below it. The
     /// side object of a long entry is removed last, and a failure there is
     /// logged.
-    async fn unlink_in(&self, dir: &Dir, name: &str) -> SmbResult<()> {
+    async fn unlink_in(&self, dir: &Dir, name: &str, unlink: Unlink) -> SmbResult<()> {
         let lock = self
             .shared
             .locks
@@ -70,7 +92,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             let at = dir.stored.join(&stored)?;
             let below = entry.as_ref().filter(|entry| entry.directory).map(|_| &at);
             let mut changing = DropChange::arm(self, &[&dir.stored], below);
-            let unlinked = self.unlink_stored(&at).await;
+            let unlinked = self.unlink_stored(&at, unlink).await;
             changing.disarm();
             match unlinked {
                 Ok(()) => {
@@ -86,7 +108,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
                     }
                     return Ok(());
                 }
-                Err(SmbError::NotFound) if listed => {
+                Err(SmbError::NotFound) if listed && matches!(unlink, Unlink::Path) => {
                     self.invalidate(lock.key());
                     if contradicted {
                         return Err(SmbError::Sharing);
@@ -108,8 +130,8 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     /// answers `NotEmpty` is listed under its own lock, taken after that one.
     /// When it holds nothing but side objects, whose entries are gone, those
     /// are removed and the unlink is tried once more.
-    async fn unlink_stored(&self, at: &SmbPath) -> SmbResult<()> {
-        match self.shared.inner.unlink(at).await {
+    async fn unlink_stored(&self, at: &SmbPath, unlink: Unlink) -> SmbResult<()> {
+        match unlink.run(&self.shared.inner, at).await {
             Err(SmbError::NotEmpty) => {}
             done => return done,
         }
@@ -124,7 +146,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             Some(_) => return Err(SmbError::NotEmpty),
             None => {}
         }
-        self.shared.inner.unlink(at).await
+        unlink.run(&self.shared.inner, at).await
     }
 
     /// Removes the side object `name` of the stored directory `dir`. A failure

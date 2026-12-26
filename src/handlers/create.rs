@@ -1635,6 +1635,14 @@ async fn open_reported(
         seen: true,
     }];
     let may_create = !matches!(opts.intent, OpenIntent::Open | OpenIntent::Truncate);
+    if may_create
+        && opts.delete_on_close
+        && stream.is_none()
+        && reserved.is_none()
+        && !exists(share, path, opts).await
+    {
+        share.backend.can_delete(path).await?;
+    }
     let expected = may_create.then(|| share.watches.expect(&added, None));
     let (created, opened) = {
         let _overwrite = match reserved {
@@ -1897,7 +1905,7 @@ async fn undo_create(
     };
     let removed = match stream {
         Some(stream) => backend.remove_stream(&path, index, stream).await,
-        _ => backend.unlink_open(&path, index).await,
+        _ => backend.unlink_open_entry(&path, index, false).await,
     };
     if let Err(e) = removed {
         debug!(error = %e, path = %path, "failed to remove an incomplete create");
@@ -2200,8 +2208,7 @@ async fn refuse_stream_exta(
     Ok(())
 }
 
-/// Whether a file is at `path`, for a CREATE that would make one with
-/// extended attributes it refuses: then it fails, and makes nothing.
+/// Only a missing entry allows CREATE to apply checks for a new file.
 async fn exists(share: &ShareBindings, path: &SmbPath, opts: OpenOptions) -> bool {
     let probe = OpenOptions {
         read: true,

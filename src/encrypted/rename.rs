@@ -14,13 +14,13 @@ use super::inner::is_missing;
 use super::names::side_object_name;
 use super::node::{NameMatch, path_key};
 use super::scan::{DropChange, Hold};
-use crate::backend::ShareBackend;
+use crate::backend::{RenameOutcome, ShareBackend};
 use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
 
 /// How a try at a rename ended.
 enum Attempt {
-    Done,
+    Done(RenameOutcome),
     /// The inner backend lacks the source that the cached names hold.
     Contradicted,
 }
@@ -29,14 +29,14 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     /// Renames the entry `from_name` of the directory `from_parent` to
     /// `to_name` in `to_parent`, whose names are as the client spells them.
     /// The caller holds the tree lock exclusively.
-    pub(super) async fn rename_entry(
+    pub(super) async fn rename_encrypted(
         &self,
         from_parent: &SmbPath,
         from_name: &str,
         to_parent: &SmbPath,
         to_name: &str,
         replace: bool,
-    ) -> SmbResult<()> {
+    ) -> SmbResult<RenameOutcome> {
         if !self.shared.settings.case_insensitive {
             return self
                 .rename_exact(from_parent, from_name, to_parent, to_name, replace)
@@ -48,7 +48,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
                 .rename_listed(from_parent, from_name, to_parent, to_name, replace)
                 .await?;
             match attempt {
-                Attempt::Done => return Ok(()),
+                Attempt::Done(outcome) => return Ok(outcome),
                 Attempt::Contradicted if contradicted => return Err(SmbError::Sharing),
                 Attempt::Contradicted => contradicted = true,
             }
@@ -114,7 +114,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
                 .is_some_and(|held| held.stored == source.stored);
         let replaced = existing.filter(|_| !same_entry);
         if same_entry && source.plain == to_name {
-            return Ok(Attempt::Done);
+            return Ok(Attempt::Done(RenameOutcome::Moved));
         }
         if let Some(held) = &replaced {
             if !replace {
@@ -142,16 +142,16 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         let moved = self
             .rename_stored(&from_dir, &source, &to_dir, first, replace && !same_entry)
             .await;
-        match moved {
+        let outcome = match moved {
             Err(SmbError::NotFound) => return Ok(Attempt::Contradicted),
             moved => moved?,
-        }
+        };
         let stays = match over {
             Some(over) => match self
                 .rename_stored(&to_dir, &over, &to_dir, target.clone(), false)
                 .await
             {
-                Ok(()) => target,
+                Ok(_) => target,
                 Err(error) => {
                     warn!(
                         dir = %to_dir,
@@ -171,7 +171,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         if let Some(held) = &replaced {
             self.drop_side_object(&to_dir, &held.stored, kept).await;
         }
-        Ok(Attempt::Done)
+        Ok(Attempt::Done(outcome))
     }
 
     /// Renames with exact names: the inner backend decides about `replace`,
@@ -183,7 +183,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         to_parent: &SmbPath,
         to_name: &str,
         replace: bool,
-    ) -> SmbResult<()> {
+    ) -> SmbResult<RenameOutcome> {
         let from_form = self.stored_form(from_name)?;
         let to_form = self.stored_form(to_name)?;
         let from_dir = self.stored_path(from_parent)?;
@@ -191,14 +191,18 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         let from_at = from_dir.join(&from_form.entry)?;
         let to_at = to_dir.join(&to_form.entry)?;
         self.write_long_name(&to_dir, to_name, &to_form).await?;
-        self.shared.inner.rename(&from_at, &to_at, replace).await?;
+        let outcome = self
+            .shared
+            .inner
+            .rename_entry(&from_at, &to_at, replace)
+            .await?;
         self.shared
             .nodes
             .renamed(&from_at, &to_at, self.shared.name_match());
         let kept = (&to_dir, to_form.entry.as_str());
         self.drop_side_object(&from_dir, &from_form.entry, kept)
             .await;
-        Ok(())
+        Ok(outcome)
     }
 
     /// Renames the entry `from` of the stored directory `from_dir` to `to` in
@@ -213,12 +217,16 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         to_dir: &SmbPath,
         to: Entry,
         replace: bool,
-    ) -> SmbResult<()> {
+    ) -> SmbResult<RenameOutcome> {
         let from_at = from_dir.join(&from.stored)?;
         let to_at = to_dir.join(&to.stored)?;
         let below = from.directory.then_some(&from_at);
         let mut changing = DropChange::arm(self, &[from_dir, to_dir], below);
-        let renamed = self.shared.inner.rename(&from_at, &to_at, replace).await;
+        let renamed = self
+            .shared
+            .inner
+            .rename_entry(&from_at, &to_at, replace)
+            .await;
         changing.disarm();
         if let Err(error) = renamed {
             if is_missing(&error) {
@@ -243,7 +251,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         if from.directory {
             self.forget_below(&from_at);
         }
-        Ok(())
+        renamed
     }
 
     /// Removes the side object of the long entry `stored` of the stored

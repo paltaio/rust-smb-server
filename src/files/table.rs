@@ -301,12 +301,8 @@ impl PathChange<'_> {
             Some(index) => link.symlink_index == Some(index),
             None => same_file && link.symlink_index.is_none(),
         };
-        if same_path(&link.path, &self.from.path, self.case_sensitive)
-            || (same_entry && link.matches(self.from, self.case_sensitive))
-        {
-            let symlink_index = link.symlink_index;
+        if same_entry && link.matches(self.from, self.case_sensitive) {
             *link = self.to.clone();
-            link.symlink_index = symlink_index;
             return true;
         }
         if !self.directory {
@@ -778,8 +774,11 @@ impl FileState {
         source_id == index
     }
 
-    fn open_target(&self, path: &LinkPath, index: u64) -> bool {
-        (self.key == FileKey::Index(index) && !self.opens.is_empty()) || self.link_open(path)
+    fn open_target(&self, path: &LinkPath, index: u64, source: &FileRef) -> bool {
+        let same_file = self.key == FileKey::Index(index);
+        self.opens.iter().any(|entry| {
+            entry.id != source.id && (same_file || entry.link.matches(path, self.case_sensitive))
+        })
     }
 
     fn link_deleted(&self, path: &LinkPath) -> bool {
@@ -1253,7 +1252,7 @@ impl FileTable {
                     .as_ref()
                     .is_some_and(|base| same_file || base.matches(path, state.case_sensitive))
             });
-            let open = closing_stream || state.open_target(path, index);
+            let open = closing_stream || state.open_target(path, index, source);
             target.open |= open;
             target.pending |= pending;
             target.is_directory |= state.is_directory && (open || pending);
@@ -1309,7 +1308,7 @@ impl FileTable {
         for node in files.nodes.values() {
             let mut state = node.state();
             if (source.is_on(node) && state.same_rename_entry(source, path, index))
-                || !state.open_target(path, index)
+                || !state.open_target(path, index, source)
             {
                 continue;
             }
@@ -1422,7 +1421,7 @@ impl FileTable {
         let mut rekeyed = Vec::new();
         for node in files.nodes.values() {
             let mut state = node.state();
-            let same_file = state.key == FileKey::Index(index);
+            let same_file = index == 0 || state.key == FileKey::Index(index);
             let watch = directory && state.is_directory;
             for entry in &mut state.opens {
                 let old = watch.then(|| entry.link.path.clone());
@@ -2526,16 +2525,20 @@ impl PendingDelete {
         ))
     }
 
-    fn link_target(&self) -> Option<(SmbPath, u64)> {
+    fn link_target(&self) -> Option<(SmbPath, u64, bool)> {
         let mut state = self.node.state();
         let owner = self.link?;
         let at = state.closing_link(owner)?;
         let link = &state.pending_links[at].link;
         let index = state.key.file_index();
         if state.rollback.as_ref().is_some_and(|r| r.owner == owner) {
-            return Some((link.rollback_path(index)?.clone(), index));
+            return Some((link.rollback_path(index)?.clone(), index, false));
         }
-        Some((link.path.clone(), link.symlink_index.unwrap_or(index)))
+        Some((
+            link.path.clone(),
+            link.symlink_index.unwrap_or(index),
+            link.symlink_index.is_some(),
+        ))
     }
 
     /// Removes the file from the share, reports the removal to the share's
@@ -2562,7 +2565,7 @@ impl PendingDelete {
         }
         let share = Arc::clone(&self.share);
         let _names = share.files.names_lock().await;
-        let Some((path, file_index)) = self.link_target() else {
+        let Some((path, file_index, symlink)) = self.link_target() else {
             return;
         };
         let filter = if self.is_directory {
@@ -2578,7 +2581,11 @@ impl PendingDelete {
             seen: true,
         }];
         let expected = self.share.watches.expect(&removed, None);
-        match self.share.backend.unlink_open(&path, file_index).await {
+        match share
+            .backend
+            .unlink_open_entry(&path, file_index, symlink)
+            .await
+        {
             Ok(()) => expected.report(&self.share.watches, &removed),
             Err(SmbError::NotEmpty) => {
                 debug!(path = %path, "delete-on-close skipped a non-empty directory");
@@ -2818,7 +2825,7 @@ mod tests {
         );
         assert!(a.release(false).is_none());
         let pending = b.release(false).expect("last close removes the file");
-        assert_eq!(pending.link_target(), Some((p("f"), 7)));
+        assert_eq!(pending.link_target(), Some((p("f"), 7, false)));
         assert_eq!(
             open(&s, "f", FILE_READ_DATA, ALL).err(),
             Some(ntstatus::STATUS_DELETE_PENDING)
@@ -2957,8 +2964,8 @@ mod tests {
         let child = pending(via, 7);
         let other = pending(direct, 8);
         s.files.rename_paths(&from, &link("moved"), 0, true, true);
-        assert_eq!(child.link_target(), Some((p("moved\\f"), 7)));
-        assert_eq!(other.link_target(), Some((p("dir\\g"), 8)));
+        assert_eq!(child.link_target(), Some((p("moved\\f"), 7, false)));
+        assert_eq!(other.link_target(), Some((p("dir\\g"), 8, false)));
     }
 
     #[test]
@@ -3006,7 +3013,7 @@ mod tests {
             pending.stream_target(&"s".parse().unwrap()),
             Some((moved.clone(), 7))
         );
-        assert_eq!(pending.link_target(), Some((moved, 7)));
+        assert_eq!(pending.link_target(), Some((moved, 7, false)));
         drop(pending);
         drop(guard);
         assert!(s.files.files().is_empty());
@@ -3226,7 +3233,7 @@ mod tests {
         a.set_delete_pending(true);
         assert!(s.files.delete_pending_at(&link("e\\f")));
         let pending = a.release(false).expect("pending removal");
-        assert_eq!(pending.link_target(), Some((p("e\\f"), 0)));
+        assert_eq!(pending.link_target(), Some((p("e\\f"), 0, false)));
         drop(pending);
         assert!(s.files.files().is_empty());
     }

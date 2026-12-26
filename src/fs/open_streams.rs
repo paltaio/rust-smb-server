@@ -121,6 +121,9 @@ pub(super) fn open_entry(dir: &ListedDir<'_>, name: &str) -> io::Result<(File, (
     if !is_valid_component(name) {
         return Err(io::ErrorKind::InvalidFilename.into());
     }
+    if dir.hides(name) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut path = File::from(rustix::fs::openat(&**dir.dir, name, flags, Mode::empty())?);
     let mut md = Metadata::from_file(&path)?;
@@ -131,6 +134,9 @@ pub(super) fn open_entry(dir: &ListedDir<'_>, name: &str) -> io::Result<(File, (
         return Err(special_file());
     }
     let key = file_key(&md).ok_or(io::ErrorKind::Unsupported)?;
+    if dir.hidden == Some(key) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     let file = rustix::fs::open(
         format!("/proc/self/fd/{}", path.as_raw_fd()),
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
@@ -153,7 +159,9 @@ pub(super) fn open_entry(dir: &ListedDir<'_>, name: &str) -> io::Result<(File, (
     let opened = rustix::fs::openat(&**dir.dir, name, flags | OFlags::CLOEXEC, Mode::empty());
     let (file, _, key) = match opened {
         Ok(fd) => checked(fd.into())?,
-        Err(rustix::io::Errno::LOOP) => open_base(dir.root, &dir.link_path(name)?, false)?,
+        Err(rustix::io::Errno::LOOP) => {
+            dir.with_link(name, |path| open_base(dir.root, path, false))?
+        }
         Err(e) => return Err(e.into()),
     };
     Ok((file, key))

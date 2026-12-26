@@ -307,6 +307,14 @@ pub struct PathResolution {
     pub read_only: bool,
 }
 
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameOutcome {
+    Moved,
+    /// The source was unlinked and the destination entry survived.
+    KeptDestination,
+}
+
 /// Pluggable storage backend mounted as a share.
 ///
 /// Implementors must be `Send + Sync + 'static` so the server can spawn
@@ -365,6 +373,25 @@ pub trait ShareBackend: Send + Sync + 'static {
         self.unlink(path).await
     }
 
+    /// Delete the original entry, checking the link itself for a symlink.
+    /// Backends without entry metadata use the open's file ID.
+    #[doc(hidden)]
+    async fn unlink_open_entry(
+        &self,
+        path: &SmbPath,
+        expected_index: u64,
+        expect_symlink: bool,
+    ) -> SmbResult<()> {
+        if expected_index != 0
+            && let Ok(entry) = self.resolve_path(path).await
+            && entry.entry_index != 0
+            && (entry.is_symlink != expect_symlink || entry.entry_index != expected_index)
+        {
+            return Err(SmbError::NotFound);
+        }
+        self.unlink_open(path, expected_index).await
+    }
+
     /// Rename `from` to `to`.
     ///
     /// If `to` names an existing file or directory other than `from`,
@@ -377,6 +404,17 @@ pub trait ShareBackend: Send + Sync + 'static {
     /// case changes. A rename that replaces an entry spelled differently,
     /// or that names its own path, may keep the stored spelling.
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()>;
+
+    #[doc(hidden)]
+    async fn rename_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+    ) -> SmbResult<RenameOutcome> {
+        self.rename(from, to, replace_if_exists).await?;
+        Ok(RenameOutcome::Moved)
+    }
 
     /// Static capabilities. TREE_CONNECT clamps access to read-only when
     /// `is_read_only` is set.

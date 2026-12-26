@@ -11,7 +11,7 @@ use crate::access_mask::{
 };
 use crate::backend::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TEMPORARY, FileInfo, FileTimes, Handle, OpenIntent,
-    OpenOptions, ShareBackend, VALID_SET_ATTRIBUTES,
+    OpenOptions, RenameOutcome, ShareBackend, VALID_SET_ATTRIBUTES,
 };
 use crate::conn::pending::{Stop, stopped};
 use crate::conn::state::{Connection, FixedTimes, Open};
@@ -96,7 +96,10 @@ async fn set(
     };
     let share = Arc::clone(&tree_arc.read().await.share);
     let is_disposition = req.info_type == InfoType::File as u8
-        && req.file_information_class == ic::FILE_DISPOSITION_INFORMATION;
+        && matches!(
+            req.file_information_class,
+            ic::FILE_DISPOSITION_INFORMATION | ic::FILE_DISPOSITION_INFORMATION_EX
+        );
     if req.buffer_length == 0 && !is_disposition {
         return Ok(HandlerResponse::err(ntstatus::STATUS_INVALID_PARAMETER));
     }
@@ -576,11 +579,15 @@ async fn rename_attempt(
         })
         .collect();
     let expected = share.watches.expect(&changes, is_directory.then_some(from));
-    let result = match share.backend.rename(from, to, rename.replace).await {
-        Ok(()) => {
+    let result = match share.backend.rename_entry(from, to, rename.replace).await {
+        Ok(outcome) => {
+            let mut destination = probe.link;
+            if outcome == RenameOutcome::Moved {
+                destination.symlink_index = source.symlink_index;
+            }
             let moved = share.files.rename_paths(
                 &source,
-                &probe.link,
+                &destination,
                 from_id,
                 is_directory,
                 case_sensitive,
@@ -1284,11 +1291,17 @@ async fn set_disposition(share: &ShareBindings, open: &Open, delete: bool) -> Re
         }
         if !open.on_stream {
             let path = file.path();
-            share
-                .backend
-                .can_delete(&path)
-                .await
-                .map_err(|e| e.to_nt_status())?;
+            let mut check = share.backend.can_delete(&path).await;
+            if matches!(check, Err(SmbError::NotFound | SmbError::PathNotFound)) {
+                let now = file.path();
+                if now != path {
+                    check = share.backend.can_delete(&now).await;
+                }
+            }
+            match check {
+                Ok(()) | Err(SmbError::NotFound | SmbError::PathNotFound) => {}
+                Err(e) => return Err(e.to_nt_status()),
+            }
         }
     }
     file.set_delete_pending(delete);

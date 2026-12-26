@@ -11,7 +11,10 @@ use super::handle::{EncryptedHandle, OpenResult};
 use super::inner::close_after_reading;
 use super::locks::acquire_some;
 use super::node::{Found, HeaderState, NameMatch, Node, Origin, path_key};
-use crate::backend::{FileInfo, Handle, OpenAction, OpenIntent, OpenOptions, ShareBackend};
+use super::unlink::Unlink;
+use crate::backend::{
+    FileInfo, Handle, OpenAction, OpenIntent, OpenOptions, RenameOutcome, ShareBackend,
+};
 use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
 
@@ -204,13 +207,13 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     /// Deletes the file or empty directory at `path`. The call holds the tree
     /// lock shared from here to the end, and nothing below it takes the lock
     /// again.
-    pub(super) async fn unlink_path(&self, path: &SmbPath) -> SmbResult<()> {
+    pub(super) async fn unlink_path(&self, path: &SmbPath, unlink: Unlink) -> SmbResult<()> {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(SmbError::AccessDenied);
         };
         if self.shared.settings.encrypt_names {
             let _tree = self.shared.locks.tree.read().await;
-            return self.unlink_entry(&parent, name).await;
+            return self.unlink_entry(&parent, name, unlink).await;
         }
         let names = self.shared.name_match();
         if is_marker(path, names) {
@@ -219,7 +222,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         let _tree = self.shared.locks.tree.read().await;
         let dir = self.shared.locks.directory(path_key(&parent, names));
         let _held = dir.acquire(true).await;
-        self.shared.inner.unlink(path).await?;
+        unlink.run(&self.shared.inner, path).await?;
         self.shared.nodes.unlinked(path, names);
         Ok(())
     }
@@ -231,7 +234,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         from: &SmbPath,
         to: &SmbPath,
         replace_if_exists: bool,
-    ) -> SmbResult<()> {
+    ) -> SmbResult<RenameOutcome> {
         let (Some(from_parent), Some(from_name), Some(to_parent), Some(to_name)) =
             (from.parent(), from.file_name(), to.parent(), to.file_name())
         else {
@@ -240,7 +243,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         if self.shared.settings.encrypt_names {
             let _tree = self.shared.locks.tree.write().await;
             return self
-                .rename_entry(
+                .rename_encrypted(
                     &from_parent,
                     from_name,
                     &to_parent,
@@ -257,12 +260,13 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             return Err(SmbError::AccessDenied);
         }
         let _tree = self.shared.locks.tree.write().await;
-        self.shared
+        let outcome = self
+            .shared
             .inner
-            .rename(from, to, replace_if_exists)
+            .rename_entry(from, to, replace_if_exists)
             .await?;
         self.shared.nodes.renamed(from, to, names);
-        Ok(())
+        Ok(outcome)
     }
 }
 

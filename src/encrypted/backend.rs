@@ -12,8 +12,10 @@ use super::keys::KeySchedule;
 use super::locks::Locks;
 use super::node::{NameMatch, NodeTable, path_key};
 use super::scan::Hold;
+use super::unlink::Unlink;
 use crate::backend::{
-    BackendCapabilities, Handle, OpenAction, OpenOptions, PathResolution, ShareBackend, VolumeInfo,
+    BackendCapabilities, Handle, OpenAction, OpenOptions, PathResolution, RenameOutcome,
+    ShareBackend, VolumeInfo,
 };
 use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
@@ -253,10 +255,29 @@ impl<B: ShareBackend> ShareBackend for EncryptedBackend<B> {
     }
 
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
-        self.unlink_path(path).await
+        self.unlink_path(path, Unlink::Path).await
+    }
+
+    async fn unlink_open(&self, path: &SmbPath, index: u64) -> SmbResult<()> {
+        self.unlink_path(path, Unlink::Open(index)).await
+    }
+
+    async fn unlink_open_entry(&self, path: &SmbPath, index: u64, symlink: bool) -> SmbResult<()> {
+        self.unlink_path(path, Unlink::Entry(index, symlink)).await
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
+        self.rename_entry(from, to, replace_if_exists)
+            .await
+            .map(|_| ())
+    }
+
+    async fn rename_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+    ) -> SmbResult<RenameOutcome> {
         self.rename_path(from, to, replace_if_exists).await
     }
 
@@ -297,6 +318,82 @@ mod tests {
 
     async fn built(files: &MemFsBackend) -> EncryptedBackend<MemFsBackend> {
         build(files, |builder| builder).await.unwrap()
+    }
+
+    #[cfg(all(unix, feature = "localfs"))]
+    #[tokio::test]
+    async fn rename_reports_the_surviving_entry_in_both_name_modes() {
+        for (encrypted, folded) in [(false, false), (true, false), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let inner = crate::LocalFsBackend::new(root.path()).unwrap();
+            let backend = EncryptedBackend::builder(inner, key())
+                .encrypt_names(encrypted)
+                .case_insensitive(folded)
+                .build()
+                .await
+                .unwrap();
+            let stored = |name: &str| {
+                if encrypted {
+                    backend.stored_name(name).unwrap()
+                } else {
+                    name.to_owned()
+                }
+            };
+            let file = stored("file");
+            let link = root.path().join(stored("link"));
+            std::fs::write(root.path().join(&file), b"data").unwrap();
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            let to = if folded { "FILE" } else { "file" };
+            let outcome = backend
+                .rename_entry(&path("link"), &path(to), true)
+                .await
+                .unwrap();
+            assert_eq!(outcome, RenameOutcome::KeptDestination);
+            assert!(!link.is_symlink());
+            let outcome = backend
+                .rename_entry(&path(to), &path("moved"), false)
+                .await
+                .unwrap();
+            assert_eq!(outcome, RenameOutcome::Moved);
+            assert_eq!(
+                std::fs::read(root.path().join(stored("moved"))).unwrap(),
+                b"data"
+            );
+        }
+    }
+
+    #[cfg(all(unix, feature = "localfs"))]
+    #[tokio::test]
+    async fn conditional_unlink_keeps_a_replacement_link_in_both_name_modes() {
+        for encrypted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let inner = crate::LocalFsBackend::new(root.path()).unwrap();
+            let backend = EncryptedBackend::builder(inner, key())
+                .encrypt_names(encrypted)
+                .build()
+                .await
+                .unwrap();
+            let name = path("file");
+            let (file, _) = backend.open(&name, opts(OpenIntent::Create)).await.unwrap();
+            let index = file.stat().await.unwrap().file_index;
+            file.close().await.unwrap();
+            let stored = root.path().join(if encrypted {
+                backend.stored_name("file").unwrap()
+            } else {
+                "file".to_owned()
+            });
+            let saved = root.path().join("saved");
+            std::fs::rename(&stored, &saved).unwrap();
+            std::os::unix::fs::symlink("saved", &stored).unwrap();
+            assert!(matches!(
+                backend.unlink_open_entry(&name, index, false).await,
+                Err(SmbError::NotFound)
+            ));
+            assert!(stored.is_symlink());
+            backend.unlink_open(&name, index).await.unwrap();
+            assert!(!stored.is_symlink());
+            assert!(saved.is_file());
+        }
     }
 
     #[cfg(all(unix, feature = "localfs"))]

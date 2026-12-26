@@ -399,12 +399,31 @@ impl<B: ShareBackend> ShareBackend for Faulty<B> {
         self.inner.unlink(path).await
     }
 
+    async fn unlink_open_entry(&self, path: &SmbPath, index: u64, symlink: bool) -> SmbResult<()> {
+        let fault = self.state.lock().unwrap().next_unlink();
+        if let Some(error) = fault {
+            return Err(error);
+        }
+        self.inner.unlink_open_entry(path, index, symlink).await
+    }
+
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
+        self.rename_entry(from, to, replace_if_exists)
+            .await
+            .map(|_| ())
+    }
+
+    async fn rename_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+    ) -> SmbResult<crate::RenameOutcome> {
         let fault = self.state.lock().unwrap().next_rename();
         if let Some(error) = fault {
             return Err(error);
         }
-        self.inner.rename(from, to, replace_if_exists).await
+        self.inner.rename_entry(from, to, replace_if_exists).await
     }
 
     fn capabilities(&self) -> BackendCapabilities {

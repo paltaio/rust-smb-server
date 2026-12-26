@@ -71,9 +71,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
     FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT,
     FileBasicInformation, FileDispositionInformation, FileFsDeviceInformation,
-    FileFullDirectoryInformation, FileNormalizedNameInformation, FileRenameInformation,
-    FileRenameInformationEx, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile,
-    NtQueryVolumeInformationFile, NtSetInformationFile,
+    FileFullDirectoryInformation, FileNameInformation, FileNormalizedNameInformation,
+    FileRenameInformation, FileRenameInformationEx, NtCreateFile, NtQueryDirectoryFile,
+    NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED,
@@ -692,11 +692,8 @@ fn is_remote(file: &fs::File) -> io::Result<bool> {
     Ok(info.characteristics & FILE_REMOTE_DEVICE != 0)
 }
 
-/// The path of the file `file` is open on, spelled as the file system
-/// stores its names; `None` where the file system does not report it.
-/// SMB servers refuse the query on dialects before 3.1.1 (MS-SMB2
-/// 3.3.5.20.1).
-fn normalized_name(file: &fs::File) -> io::Result<Option<Vec<u16>>> {
+/// Returns the handle's name, or `None` for an unsupported name query.
+fn query_name(file: &fs::File, class: FILE_INFORMATION_CLASS) -> io::Result<Option<Vec<u16>>> {
     let len = 4 + MAX_PATH_UNITS * 2;
     let mut buf = aligned(len);
     let mut status_block = IO_STATUS_BLOCK::default();
@@ -709,7 +706,7 @@ fn normalized_name(file: &fs::File) -> io::Result<Option<Vec<u16>>> {
             &mut status_block,
             buf.as_mut_ptr().cast(),
             len as u32,
-            FileNormalizedNameInformation,
+            class,
         )
     };
     match status {
@@ -802,13 +799,13 @@ impl RootVolume {
         self.corrections.load(Ordering::Relaxed)
     }
 
-    /// The path of the file `file` is open on, as [`normalized_name`]
-    /// reads it; `None` once the file system refused the query.
+    /// The stored spelling of the path. SMB dialects before 3.1.1 refuse
+    /// this query (MS-SMB2 3.3.5.20.1).
     pub(crate) fn normalized(&self, file: &fs::File) -> io::Result<Option<Vec<u16>>> {
         if self.no_normalized_names.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let name = normalized_name(file)?;
+        let name = query_name(file, FileNormalizedNameInformation)?;
         if name.is_none() {
             self.no_normalized_names.store(true, Ordering::Relaxed);
         }
@@ -1203,7 +1200,10 @@ impl<'a> Walk<'a> {
     fn recover_ancestors(&mut self) -> io::Result<()> {
         let root = self.start.listing_root.as_deref().ok_or_else(escape)?;
         let path = |dir: &Dir| -> io::Result<OsString> {
-            let name = dir.volume.normalized(&dir.file)?.ok_or_else(escape)?;
+            let name = match dir.volume.normalized(&dir.file)? {
+                Some(name) => name,
+                None => query_name(&dir.file, FileNameInformation)?.ok_or_else(escape)?,
+            };
             Ok(OsString::from_wide(&name))
         };
         let current = path(self.start)?;
@@ -1493,6 +1493,32 @@ impl Dir {
     /// Metadata of what `path` names, a link there itself.
     pub(crate) fn symlink_metadata(&self, path: impl AsRef<Path>) -> io::Result<Metadata> {
         self.stat(path.as_ref(), false)
+    }
+
+    pub(super) fn read_link(&self, path: &Path) -> io::Result<std::path::PathBuf> {
+        let mut walk = Walk::new(self, path)?;
+        let (file, _) = walk.open(
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+            false,
+        )?;
+        walk.follow(&file)?;
+        Ok(walk.pending.iter().collect())
+    }
+
+    pub(super) fn moved_link_metadata(&self, to: &Path, target: &Path) -> io::Result<Metadata> {
+        // Resolve the parent before ".." in the target can cancel a directory alias.
+        let mut walk = Walk::new(self, to)?;
+        walk.reach_name()?;
+        walk.push_front(target)?;
+        let (file, _) = walk.open(
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+            true,
+        )?;
+        Metadata::from_file(&file)
     }
 
     fn stat(&self, path: &Path, follow: bool) -> io::Result<Metadata> {

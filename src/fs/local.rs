@@ -32,7 +32,7 @@ use tracing::debug;
 
 use crate::backend::{
     BackendCapabilities, DirEntry as SmbDirEntry, FileInfo, FileTimes, Handle, OpenAction,
-    OpenIntent, OpenOptions, PathResolution, ShareBackend,
+    OpenIntent, OpenOptions, PathResolution, RenameOutcome, ShareBackend,
 };
 use crate::error::{SmbError, SmbResult};
 use crate::path::{SmbPath, same_path};
@@ -468,6 +468,105 @@ impl LocalFsBackend {
         }
     }
 
+    async fn unlink_checked(
+        &self,
+        path: &SmbPath,
+        expected_index: u64,
+        expect_symlink: Option<bool>,
+    ) -> SmbResult<()> {
+        let located = self.locate_for_unlink(path).await?;
+        let Located {
+            base: root, rel, ..
+        } = located;
+        let root_dev = self.root_dev;
+        #[cfg(windows)]
+        let trash = Arc::clone(&self.trash);
+
+        let result = spawn_blocking(move || -> io::Result<_> {
+            // Pick the call from the entry itself: the error `remove_file`
+            // returns for a directory differs between hosts. Neither call
+            // follows a final symlink, so a link is removed as a link.
+            let metadata = root.symlink_metadata(&rel)?;
+            // Native unlink remains a separate pathname operation.
+            let symlink = metadata.file_type().is_symlink();
+            if expect_symlink.is_some_and(|expected| expected != symlink) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            if expected_index != 0 && file_index(root_dev, file_key(&metadata)) != expected_index {
+                // Only a caller without entry metadata can supply the referent's ID.
+                if !symlink || expect_symlink.is_some() {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                #[cfg(unix)]
+                return Ok(Some((root, rel, file_key(&metadata))));
+                #[cfg(windows)]
+                {
+                    let target = root.metadata(&rel).map_err(|_| io::ErrorKind::NotFound)?;
+                    if target.file_type().is_symlink()
+                        || file_index(root_dev, file_key(&target)) != expected_index
+                        || file_key(&root.symlink_metadata(&rel)?) != file_key(&metadata)
+                    {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                }
+            }
+            let is_dir = is_dir_entry(&metadata);
+            #[cfg(windows)]
+            {
+                trash.remove(&root, &rel, is_dir)
+            }
+            #[cfg(unix)]
+            {
+                if is_dir {
+                    root.remove_dir(&rel)
+                } else {
+                    root.remove_file(&rel)
+                }?;
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(join_to_io)
+        .map_err(io_to_smb)?
+        .map_err(io_to_smb);
+
+        #[cfg(windows)]
+        {
+            result
+        }
+        #[cfg(unix)]
+        {
+            let Some((parent, name, link_key)) = result? else {
+                return Ok(());
+            };
+            // An open reports the target's index. Resolve from the share root
+            // since a relative link can lead above its parent.
+            let target = self
+                .locate_again(path, true)
+                .await
+                .map_err(|_| SmbError::NotFound)?;
+            spawn_blocking(move || -> io::Result<()> {
+                let metadata = if target.checked {
+                    target.base.symlink_metadata(&target.rel)
+                } else {
+                    target.base.metadata(&target.rel)
+                };
+                let metadata = metadata.map_err(|_| io::ErrorKind::NotFound)?;
+                if metadata.file_type().is_symlink()
+                    || file_index(root_dev, file_key(&metadata)) != expected_index
+                    || file_key(&parent.symlink_metadata(&name)?) != link_key
+                {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                parent.remove_file(&name)
+            })
+            .await
+            .map_err(join_to_io)
+            .map_err(io_to_smb)?
+            .map_err(io_to_smb)
+        }
+    }
+
     async fn locate_for_unlink(&self, path: &SmbPath) -> SmbResult<Located> {
         if self.read_only || path.is_root() {
             return Err(SmbError::AccessDenied);
@@ -512,16 +611,9 @@ impl LocalFsBackend {
         if let Some(store) = self.store.clone() {
             let root = Arc::clone(&self.root);
             let rel = to_rel_path(path);
-            return spawn_blocking(move || match store.key() {
-                Some(key) => resolve(&root, &rel, Some(key), follow_last, None),
-                None => Ok(Located {
-                    base: root,
-                    rel,
-                    checked: false,
-                }),
-            })
-            .await
-            .map_err(join_to_io)?;
+            return spawn_blocking(move || resolve(&root, &rel, Some(&store), follow_last, None))
+                .await
+                .map_err(join_to_io)?;
         }
         let _ = follow_last;
         Ok(Located {
@@ -601,7 +693,6 @@ pub(super) fn special_file() -> io::Error {
 }
 
 /// The error for a name that changed between its lookup and its open.
-#[cfg(unix)]
 fn changed() -> io::Error {
     io::Error::new(
         io::ErrorKind::Interrupted,
@@ -730,11 +821,19 @@ fn walk_parent(root: &Dir, rel: &Path, walk: &mut LinkWalk) -> io::Result<()> {
 fn resolve(
     root: &Arc<Dir>,
     rel: &Path,
-    store: Option<(u64, u64)>,
+    store: Option<&super::streams::Store>,
     follow_last: bool,
     trace: Option<&mut LinkWalk>,
 ) -> io::Result<Located> {
-    resolve_from(root, root, rel, store, follow_last, trace)
+    resolve_from(
+        root,
+        root,
+        rel,
+        store.and_then(|s| s.key()),
+        store.and_then(|s| s.hidden_name()),
+        follow_last,
+        trace,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -743,6 +842,7 @@ fn resolve_from(
     start: &Arc<Dir>,
     rel: &Path,
     store: Option<(u64, u64)>,
+    store_name: Option<&str>,
     follow_last: bool,
     mut trace: Option<&mut LinkWalk>,
 ) -> io::Result<Located> {
@@ -791,6 +891,7 @@ fn resolve_from(
         .components()
         .filter_map(|c| match c {
             Component::Normal(name) => Some(name.to_os_string()),
+            Component::ParentDir => Some("..".into()),
             _ => None,
         })
         .collect();
@@ -818,6 +919,14 @@ fn resolve_from(
         }
         if name == "." {
             continue;
+        }
+        if keys.len() == 1
+            && let Some(reserved) = store_name
+            && let Some(name) = name.to_str()
+            && name.eq_ignore_ascii_case(reserved)
+            && (name == reserved || !volume::is_case_sensitive(root))
+        {
+            return Err(in_store());
         }
         let st = match rustix::fs::statat(&*top, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => Some(st),
@@ -1202,13 +1311,13 @@ fn rename_with_fallback(
 
 // A relative link can lead above its parent. Follow it from the share
 // root before deciding whether a rename would replace its own target.
-#[cfg(unix)]
 fn same_symlink_target(
     share: &Arc<Dir>,
     from: &Path,
     to: &Path,
+    from_key: Option<(u64, u64)>,
     to_md: &Metadata,
-    #[cfg(target_os = "linux")] store: Option<(u64, u64)>,
+    #[cfg(target_os = "linux")] store: Option<&super::streams::Store>,
 ) -> io::Result<bool> {
     let follow = |path: &Path| -> io::Result<Metadata> {
         #[cfg(target_os = "linux")]
@@ -1218,30 +1327,93 @@ fn same_symlink_target(
         }
         share.metadata(path)
     };
+    let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
     let target_key = |path: &Path| match follow(path) {
         Ok(md) if md.file_type().is_symlink() => Err(changed()),
-        Ok(md) => Ok(file_key(&md)),
+        Ok(md) => file_key(&md).map(Some).ok_or_else(denied),
         Err(e)
             if matches!(
                 e.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::NotADirectory
-                    | io::ErrorKind::PermissionDenied
-            ) || e.raw_os_error() == Some(libc::ELOOP) =>
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
         {
             Ok(None)
         }
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        // The confined resolvers report escapes with a custom error. OS
+        // access errors leave the identity of the target unknown.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && e.get_ref().is_some() => Ok(None),
         Err(e) => Err(e),
     };
+    let from_key = from_key.ok_or_else(denied)?;
+    let to_key = file_key(to_md).ok_or_else(denied)?;
     let Some(source) = target_key(from)? else {
         return Ok(false);
     };
-    let target = if to_md.file_type().is_symlink() {
-        target_key(to)?
-    } else {
-        file_key(to_md)
-    };
-    Ok(Some(source) == target)
+    if !to_md.file_type().is_symlink() {
+        return Ok(to_key == source);
+    }
+    if target_key(to)? != Some(source) {
+        return Ok(false);
+    }
+    // Removing the source would break a destination that traverses it.
+    if !traverses_link(share, to, &[from_key])? {
+        return Ok(true);
+    }
+    // The moved link must still reach the same file without either old name.
+    let target = share.read_link(from)?;
+    if target.is_absolute() {
+        return Err(denied());
+    }
+    let moved = to.parent().ok_or_else(denied)?.join(&target);
+    #[cfg(unix)]
+    let moved_key = target_key(&moved).ok().flatten();
+    #[cfg(windows)]
+    let moved_key = share
+        .moved_link_metadata(to, &target)
+        .ok()
+        .and_then(|md| file_key(&md));
+    if moved_key != Some(source)
+        || traverses_link(share, &moved, &[from_key, to_key]).map_err(|_| denied())?
+    {
+        return Err(denied());
+    }
+    Ok(false)
+}
+
+fn traverses_link(share: &Dir, rel: &Path, entries: &[(u64, u64)]) -> io::Result<bool> {
+    let mut pending: std::collections::VecDeque<_> = rel.iter().map(ToOwned::to_owned).collect();
+    let mut path = PathBuf::new();
+    let mut links = 0;
+    while let Some(name) = pending.pop_front() {
+        if name == ".." {
+            if !path.pop() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            continue;
+        }
+        path.push(name);
+        let md = share.symlink_metadata(&path)?;
+        if md.file_type().is_symlink() {
+            if entries.contains(&file_key(&md).ok_or(io::ErrorKind::PermissionDenied)?) {
+                return Ok(true);
+            }
+            links += 1;
+            if links > 40 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let target = share.read_link(&path)?;
+            if target.is_absolute() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            path.pop();
+            for part in target.iter().rev() {
+                pending.push_front(part.to_owned());
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Number of hard links to a file. `None` if `md` does not carry it.
@@ -1547,10 +1719,18 @@ fn unix_mode(md: &Metadata) -> Option<u32> {
 pub(super) struct ListedDir<'a> {
     pub(super) dir: &'a Arc<Dir>,
     pub(super) root: &'a Arc<Dir>,
-    hidden: Option<(u64, u64)>,
+    pub(super) hidden: Option<(u64, u64)>,
+    hidden_name: Option<(&'static str, bool)>,
+    #[cfg(target_os = "linux")]
+    store_name: Option<&'static str>,
 }
 
 impl ListedDir<'_> {
+    pub(super) fn hides(&self, name: &str) -> bool {
+        self.hidden_name
+            .is_some_and(|(hidden, case_sensitive)| is_hidden(name, hidden, case_sensitive))
+    }
+
     /// Metadata of a listed entry as an open of its name sees it: a symlink
     /// reports its target, or itself when the target cannot be reached inside
     /// the share.
@@ -1569,9 +1749,7 @@ impl ListedDir<'_> {
                 Err(_) => {}
             }
             #[cfg(target_os = "macos")]
-            if let Ok(path) = self.link_path(name)
-                && let Ok(md) = self.root.metadata(path)
-            {
+            if let Ok(md) = self.with_link(name, |path| self.root.metadata(path)) {
                 return Ok((md, None));
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1591,6 +1769,7 @@ impl ListedDir<'_> {
             self.dir,
             Path::new(name),
             self.hidden,
+            self.store_name,
             true,
             None,
         )?;
@@ -1607,20 +1786,39 @@ impl ListedDir<'_> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn link_path(&self, name: &str) -> io::Result<PathBuf> {
+    pub(super) fn with_link<T>(
+        &self,
+        name: &str,
+        lookup: impl Fn(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
         use std::os::unix::ffi::OsStrExt as _;
         let path = |dir: &Dir| -> io::Result<PathBuf> {
             let path = rustix::fs::getpath(dir)?;
             Ok(std::ffi::OsStr::from_bytes(path.as_bytes()).into())
         };
-        let dir = path(self.dir)?;
-        let rel = dir.strip_prefix(path(self.root)?).map_err(|_| changed())?;
-        if !rel.as_os_str().is_empty()
-            && file_key(&self.root.metadata(rel)?) != file_key(&self.dir.dir_metadata()?)
-        {
-            return Err(changed());
+        let held = file_key(&self.dir.dir_metadata()?);
+        for _ in 0..2 {
+            let dir = path(self.dir)?;
+            let rel = dir.strip_prefix(path(self.root)?).map_err(|_| changed())?;
+            let parent = if rel.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                rel
+            };
+            let link = self.dir.symlink_metadata(name)?;
+            let same_parent = || {
+                held.is_some()
+                    && self.root.metadata(parent).ok().and_then(|md| file_key(&md)) == held
+            };
+            if !link.file_type().is_symlink() || !same_parent() {
+                continue;
+            }
+            let result = lookup(&rel.join(name));
+            if same_parent() && file_key(&self.dir.symlink_metadata(name)?) == file_key(&link) {
+                return result;
+            }
         }
-        Ok(rel.join(name))
+        Err(changed())
     }
 }
 
@@ -1641,7 +1839,6 @@ fn list_entries(
     listed: &ListedDir<'_>,
     pattern: Option<&str>,
     root_dev: Option<u64>,
-    hidden_name: Option<(&str, bool)>,
     eas: bool,
     #[cfg(all(test, unix))] before_stat: Option<tests::StatHook>,
 ) -> io::Result<Vec<SmbDirEntry>> {
@@ -1672,10 +1869,7 @@ fn list_entries(
             debug!(name = ?os_name, "listing leaves out a name clients cannot open");
             continue;
         };
-        if pattern.as_ref().is_some_and(|p| !p.matches(name))
-            || hidden_name
-                .is_some_and(|(hidden, case_sensitive)| is_hidden(name, hidden, case_sensitive))
-        {
+        if pattern.as_ref().is_some_and(|p| !p.matches(name)) || listed.hides(name) {
             continue;
         }
         let file_type = entry.file_type();
@@ -1694,8 +1888,7 @@ fn list_entries(
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             #[cfg(unix)]
             Err(e)
-                if scan_type.is_none()
-                    || e.kind() == io::ErrorKind::PermissionDenied
+                if e.kind() == io::ErrorKind::PermissionDenied
                     || matches!(
                         e.raw_os_error(),
                         Some(libc::EACCES | libc::ENOTCONN | libc::ESTALE | libc::EIO)
@@ -1703,6 +1896,12 @@ fn list_entries(
             {
                 #[cfg(target_os = "linux")]
                 use cap_std::fs::MetadataExt as _;
+                #[cfg(target_os = "linux")]
+                if (listed.hidden.is_some() || listed.store_name.is_some())
+                    && scan_type.is_none_or(|ty| ty.is_symlink())
+                {
+                    continue;
+                }
                 // Without stat, identify the store by its inode in the scan.
                 #[cfg(target_os = "linux")]
                 if let Some((dev, ino)) = listed.hidden
@@ -2400,13 +2599,13 @@ impl ShareBackend for LocalFsBackend {
             };
             #[cfg(target_os = "linux")]
             {
-                let key = store.as_ref().and_then(|store| store.key());
-                let at = match resolve(&root, &rel, key, false, Some(&mut walk)) {
+                let store = store.as_deref();
+                let at = match resolve(&root, &rel, store, false, Some(&mut walk)) {
                     Err(e) if is_changed(&e) => {
                         walk.path.clear();
                         walk.result.ancestors.clear();
                         walk.result.traversed_symlinks.clear();
-                        resolve(&root, &rel, key, false, Some(&mut walk))?
+                        resolve(&root, &rel, store, false, Some(&mut walk))?
                     }
                     result => result?,
                 };
@@ -2417,7 +2616,7 @@ impl ShareBackend for LocalFsBackend {
                         result: PathResolution::default(),
                         root_dev,
                     };
-                    if let Ok(at) = resolve(&root, &rel, key, true, Some(&mut target))
+                    if let Ok(at) = resolve(&root, &rel, store, true, Some(&mut target))
                         && target.result.entry_index == 0
                         && at.rel != Path::new(".")
                     {
@@ -2509,85 +2708,31 @@ impl ShareBackend for LocalFsBackend {
     }
 
     async fn unlink_open(&self, path: &SmbPath, expected_index: u64) -> SmbResult<()> {
-        let located = self.locate_for_unlink(path).await?;
-        let Located {
-            base: root, rel, ..
-        } = located;
-        let root_dev = self.root_dev;
-        #[cfg(windows)]
-        let trash = Arc::clone(&self.trash);
+        self.unlink_checked(path, expected_index, None).await
+    }
 
-        let result = spawn_blocking(move || -> io::Result<_> {
-            // Pick the call from the entry itself: the error `remove_file`
-            // returns for a directory differs between hosts. Neither call
-            // follows a final symlink, so a link is removed as a link.
-            let metadata = root.symlink_metadata(&rel)?;
-            // Native unlink remains a separate pathname operation.
-            if expected_index != 0 && file_index(root_dev, file_key(&metadata)) != expected_index {
-                #[cfg(unix)]
-                if metadata.file_type().is_symlink() {
-                    return Ok(Some((root, rel, file_key(&metadata))));
-                }
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            let is_dir = is_dir_entry(&metadata);
-            #[cfg(windows)]
-            {
-                trash.remove(&root, &rel, is_dir)
-            }
-            #[cfg(unix)]
-            {
-                if is_dir {
-                    root.remove_dir(&rel)
-                } else {
-                    root.remove_file(&rel)
-                }?;
-                Ok(None)
-            }
-        })
-        .await
-        .map_err(join_to_io)
-        .map_err(io_to_smb)?
-        .map_err(io_to_smb);
-
-        #[cfg(windows)]
-        {
-            result
-        }
-        #[cfg(unix)]
-        {
-            let Some((parent, name, link_key)) = result? else {
-                return Ok(());
-            };
-            // An open reports the target's index. Resolve from the share root
-            // since a relative link can lead above its parent.
-            let target = self
-                .locate_again(path, true)
-                .await
-                .map_err(|_| SmbError::NotFound)?;
-            spawn_blocking(move || -> io::Result<()> {
-                let metadata = if target.checked {
-                    target.base.symlink_metadata(&target.rel)
-                } else {
-                    target.base.metadata(&target.rel)
-                };
-                let metadata = metadata.map_err(|_| io::ErrorKind::NotFound)?;
-                if metadata.file_type().is_symlink()
-                    || file_index(root_dev, file_key(&metadata)) != expected_index
-                    || file_key(&parent.symlink_metadata(&name)?) != link_key
-                {
-                    return Err(io::ErrorKind::NotFound.into());
-                }
-                parent.remove_file(&name)
-            })
+    async fn unlink_open_entry(
+        &self,
+        path: &SmbPath,
+        expected_index: u64,
+        expect_symlink: bool,
+    ) -> SmbResult<()> {
+        self.unlink_checked(path, expected_index, Some(expect_symlink))
             .await
-            .map_err(join_to_io)
-            .map_err(io_to_smb)?
-            .map_err(io_to_smb)
-        }
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
+        self.rename_entry(from, to, replace_if_exists)
+            .await
+            .map(|_| ())
+    }
+
+    async fn rename_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+    ) -> SmbResult<RenameOutcome> {
         if self.read_only {
             return Err(SmbError::AccessDenied);
         }
@@ -2624,7 +2769,6 @@ impl ShareBackend for LocalFsBackend {
             || (!case_sensitive
                 && from.file_name().map(str::to_lowercase)
                     == to.file_name().map(str::to_lowercase));
-        #[cfg(unix)]
         let (share, src, dst) = (Arc::clone(&self.root), to_rel_path(from), to_rel_path(to));
         #[cfg(target_os = "linux")]
         let store = self.store.clone();
@@ -2639,7 +2783,7 @@ impl ShareBackend for LocalFsBackend {
         #[cfg(all(test, target_os = "linux"))]
         let after_locate = self.after_locate.clone();
 
-        let result = spawn_blocking(move || -> io::Result<()> {
+        let result = spawn_blocking(move || -> io::Result<RenameOutcome> {
             let from_md = root.symlink_metadata(&from)?;
             let to_md = if target_checked {
                 to_root.symlink_metadata(&to_path)
@@ -2658,7 +2802,7 @@ impl ShareBackend for LocalFsBackend {
                             && same_parent(&root, &from, &to_root, &to_path)?);
                     #[cfg(unix)]
                     if same_file && same_name && from.file_name() == to_path.file_name() {
-                        return Ok(());
+                        return Ok(RenameOutcome::Moved);
                     }
                     // A target that is the source under the same name, such
                     // as a case-only rename on a case-insensitive host, is
@@ -2670,22 +2814,29 @@ impl ShareBackend for LocalFsBackend {
                         if is_dir_entry(&to_md) {
                             return Err(io::ErrorKind::PermissionDenied.into());
                         }
-                        #[cfg(unix)]
                         if !same_file
                             && from_md.file_type().is_symlink()
                             && same_symlink_target(
                                 &share,
                                 &src,
                                 &dst,
+                                from_key,
                                 &to_md,
                                 #[cfg(target_os = "linux")]
-                                store.as_ref().and_then(|s| s.key()),
+                                store.as_deref(),
                             )?
                         {
-                            if file_key(&root.symlink_metadata(&from)?) != from_key {
+                            if file_key(&root.symlink_metadata(&from)?) != from_key
+                                || file_key(&to_root.symlink_metadata(&to_path)?)
+                                    != file_key(&to_md)
+                            {
                                 return Err(io::ErrorKind::NotFound.into());
                             }
-                            return root.remove_file(&from);
+                            #[cfg(windows)]
+                            trash.remove(&root, &from, is_dir_entry(&from_md))?;
+                            #[cfg(unix)]
+                            root.remove_file(&from)?;
+                            return Ok(RenameOutcome::KeptDestination);
                         }
                     }
                     // The host leaves both names in place when renaming one
@@ -2694,9 +2845,10 @@ impl ShareBackend for LocalFsBackend {
                     // single entry and goes through the rename.
                     if same_file && !same_name && link_count(&from_md) > Some(1) {
                         #[cfg(windows)]
-                        return trash.remove(&root, &from, false);
+                        trash.remove(&root, &from, false)?;
                         #[cfg(unix)]
-                        return root.remove_file(&from);
+                        root.remove_file(&from)?;
+                        return Ok(RenameOutcome::KeptDestination);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -2716,12 +2868,14 @@ impl ShareBackend for LocalFsBackend {
                             dst_name,
                             RenameFlags::NOREPLACE,
                         );
-                        return rename_with_fallback(result, rename);
+                        rename_with_fallback(result, rename)?;
+                        return Ok(RenameOutcome::Moved);
                     }
                 }
                 Err(e) => return Err(e),
             }
-            rename()
+            rename()?;
+            Ok(RenameOutcome::Moved)
         })
         .await
         .map_err(join_to_io)
@@ -3280,22 +3434,29 @@ impl Handle for LocalHandle {
                 let trash = Arc::clone(trash);
                 spawn_blocking(move || {
                     #[cfg(target_os = "linux")]
-                    let hidden = store.and_then(|store| store.key());
+                    let hidden = store.as_ref().and_then(|store| store.key());
+                    #[cfg(target_os = "linux")]
+                    let hidden_name = store
+                        .as_ref()
+                        .and_then(|store| store.hidden_in(&dir_handle))
+                        .map(|name| (name, volume::is_case_sensitive(&dir_handle)));
                     #[cfg(not(target_os = "linux"))]
                     let hidden = None;
                     #[cfg(windows)]
                     let hidden_name = trash.hidden_in(&dir_handle);
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "linux")))]
                     let hidden_name = None;
                     list_entries(
                         &ListedDir {
                             dir: &dir_handle,
                             root: &root,
                             hidden,
+                            hidden_name,
+                            #[cfg(target_os = "linux")]
+                            store_name: store.as_ref().and_then(|s| s.hidden_name()),
                         },
                         pat.as_deref(),
                         root_dev,
-                        hidden_name,
                         eas,
                         #[cfg(all(test, unix))]
                         before_stat,
@@ -3479,6 +3640,10 @@ impl Handle for LocalHandle {
                     dir: &dir,
                     root: &root,
                     hidden: store.key(),
+                    store_name: store.hidden_name(),
+                    hidden_name: store
+                        .hidden_in(&dir)
+                        .map(|name| (name, volume::is_case_sensitive(&dir))),
                 };
                 super::streams::peek_entries(&listed, &open, &store, &entries)
             }
@@ -3489,6 +3654,7 @@ impl Handle for LocalHandle {
                 dir: &dir,
                 root: &root,
                 hidden: None,
+                hidden_name: None,
             };
             super::macos_streams::peek_entries(&listed, &entries)
         };
@@ -4018,6 +4184,53 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn rename_refuses_an_inaccessible_symlink_target() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let dir = root.join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(root.join("file"), b"secret").unwrap();
+        symlink("../file", dir.join("forward")).unwrap();
+        symlink("dir/forward", root.join("src")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = backend.rename(&p("src"), &p("file"), true).await;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(result, Err(SmbError::AccessDenied)), "{result:?}");
+        assert!(root.join("src").is_symlink());
+        assert_eq!(fs::read(root.join("src")).unwrap(), b"secret");
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"secret");
+        backend.rename(&p("src"), &p("file"), true).await.unwrap();
+        assert!(!root.join("src").is_symlink());
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"secret");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rename_replaces_a_dangling_file_symlink() {
+        use std::fs;
+        use std::os::windows::fs::symlink_file;
+
+        let td = tempdir().unwrap();
+        let root = td.path();
+        fs::write(root.join("file"), b"data").unwrap();
+        symlink_file("file", root.join("src")).unwrap();
+        symlink_file("missing", root.join("dst")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        backend.rename(&p("src"), &p("dst"), true).await.unwrap();
+        assert!(!root.join("src").is_symlink());
+        assert!(root.join("dst").is_symlink());
+        assert_eq!(fs::read(root.join("dst")).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn rename_compares_symlink_targets_within_the_share() {
         use std::fs;
         use std::os::unix::fs::symlink;
@@ -4315,10 +4528,12 @@ pub(super) mod tests {
         assert_ne!(ids[0], ids[1], "{a} and {b}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn unlink_open_removes_symlink() {
+        #[cfg(unix)]
         use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
 
         let td = tempdir().unwrap();
         let root = td.path();
@@ -4326,7 +4541,9 @@ pub(super) mod tests {
         std::fs::create_dir(root.join("sub")).unwrap();
         std::fs::write(root.join("t"), b"data").unwrap();
         std::fs::write(root.join("other"), b"other").unwrap();
-        symlink("../t", &link).unwrap();
+        let up = Path::new("..").join("t");
+        let other = Path::new("..").join("other");
+        symlink(&up, &link).unwrap();
         let backend = LocalFsBackend::new(root).unwrap();
         let path = p("sub\\up");
         let (handle, _) = backend.open(&path, opts_open_ro()).await.unwrap();
@@ -4341,16 +4558,16 @@ pub(super) mod tests {
         assert!(!link.is_symlink());
         assert_eq!(std::fs::read(root.join("t")).unwrap(), b"data");
 
-        symlink("../t", &link).unwrap();
+        symlink(&up, &link).unwrap();
         let original = backend.resolve_path(&path).await.unwrap();
-        symlink("../other", root.join("replacement")).unwrap();
+        symlink(&other, root.join("replacement")).unwrap();
         std::fs::rename(root.join("replacement"), &link).unwrap();
         for index in [target_info.file_index, original.entry_index] {
             assert!(matches!(
                 backend.unlink_open(&path, index).await,
                 Err(SmbError::NotFound)
             ));
-            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../other"));
+            assert_eq!(std::fs::read_link(&link).unwrap(), other);
         }
         assert_eq!(std::fs::read(&link).unwrap(), b"other");
     }
@@ -4424,6 +4641,254 @@ pub(super) mod tests {
     #[cfg(unix)]
     tokio::task_local! {
         pub(super) static BEFORE_STAT: StatHook;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn symlink_over_its_target_preserves_the_destination() {
+        use std::fs;
+        use std::os::windows::fs::symlink_file;
+
+        let td = tempdir().unwrap();
+        let root = td.path();
+        fs::write(root.join("file"), b"data").unwrap();
+        symlink_file("file", root.join("alias")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        for to in ["alias", "file"] {
+            symlink_file("file", root.join("src")).unwrap();
+            let before = backend.resolve_path(&p(to)).await.unwrap();
+            backend.rename(&p("src"), &p(to), true).await.unwrap();
+            let after = backend.resolve_path(&p(to)).await.unwrap();
+            assert_eq!(before.entry_index, after.entry_index);
+            assert!(!root.join("src").is_symlink());
+            assert!(root.join("alias").is_symlink());
+            assert!(!root.join("file").is_symlink());
+            assert_eq!(fs::read(root.join("alias")).unwrap(), b"data");
+        }
+    }
+
+    #[tokio::test]
+    async fn dependent_link_move_resolves_the_destination_parent_before_dot_dot() {
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink, symlink as symlink_dir};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir, symlink_file as symlink};
+
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let parent = Path::new("dir").join("sub");
+        fs::create_dir_all(root.join(&parent)).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("file"), b"real").unwrap();
+        fs::write(root.join("dir/file"), b"other").unwrap();
+        symlink_dir(&parent, root.join("alias")).unwrap();
+        symlink(Path::new("..").join("file"), root.join("sub/src")).unwrap();
+        let via = Path::new("..").join("..").join("sub").join("src");
+        symlink(&via, root.join("dir/sub/dst")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        assert!(matches!(
+            backend.rename(&p(r"sub\src"), &p(r"alias\dst"), true).await,
+            Err(SmbError::AccessDenied)
+        ));
+        assert_eq!(fs::read_link(root.join("dir/sub/dst")).unwrap(), via);
+        assert_eq!(fs::read(root.join("dir/sub/dst")).unwrap(), b"real");
+
+        fs::remove_file(root.join("dir/file")).unwrap();
+        fs::hard_link(root.join("file"), root.join("dir/file")).unwrap();
+        backend
+            .rename(&p(r"sub\src"), &p(r"alias\dst"), true)
+            .await
+            .unwrap();
+        assert!(!root.join("sub/src").is_symlink());
+        assert_eq!(fs::read(root.join("dir/sub/dst")).unwrap(), b"real");
+    }
+
+    async fn check_dependent_link_move(other: bool) {
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        let td = tempdir().unwrap();
+        let root = td.path();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), b"real").unwrap();
+        if other {
+            fs::write(root.join("file"), b"other").unwrap();
+        }
+        let src = Path::new("sub").join("src");
+        symlink("file", root.join(&src)).unwrap();
+        symlink(&src, root.join("dst")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        assert!(matches!(
+            backend.rename(&p(r"sub\src"), &p("dst"), true).await,
+            Err(SmbError::AccessDenied)
+        ));
+        assert_eq!(fs::read_link(root.join(&src)).unwrap(), Path::new("file"));
+        assert_eq!(fs::read_link(root.join("dst")).unwrap(), src);
+        assert_eq!(fs::read(root.join("dst")).unwrap(), b"real");
+        if other {
+            assert_eq!(fs::read(root.join("file")).unwrap(), b"other");
+        } else {
+            assert!(!root.join("file").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn dependent_link_move_cannot_dangle() {
+        check_dependent_link_move(false).await;
+    }
+
+    #[tokio::test]
+    async fn dependent_link_move_cannot_switch_files() {
+        check_dependent_link_move(true).await;
+    }
+
+    async fn rename_over_dependent_link(target: &str) {
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        let td = tempdir().unwrap();
+        let root = td.path();
+        fs::write(root.join("file"), b"data").unwrap();
+        symlink("file", root.join("src")).unwrap();
+        symlink("src", root.join("mid")).unwrap();
+        symlink(target, root.join("dst")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        backend.rename(&p("src"), &p("dst"), true).await.unwrap();
+        assert!(!root.join("src").is_symlink());
+        assert_eq!(fs::read(root.join("dst")).unwrap(), b"data");
+        assert_eq!(fs::read_link(root.join("dst")).unwrap(), Path::new("file"));
+    }
+
+    #[tokio::test]
+    async fn rename_over_directly_dependent_link() {
+        rename_over_dependent_link("src").await;
+    }
+
+    #[tokio::test]
+    async fn rename_over_indirectly_dependent_link() {
+        rename_over_dependent_link("mid").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn read_only_listing_hides_stream_store_without_cached_identity() {
+        let td = tempdir().unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap().read_only();
+        if !backend.capabilities().named_streams {
+            return;
+        }
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let store = td.path().join(".smb-streams");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(td.path().join("visible"), b"data").unwrap();
+        let (dir, _) = backend
+            .open(&SmbPath::root(), opts_open_dir())
+            .await
+            .unwrap();
+        assert!(backend.store.as_ref().unwrap().key().is_none());
+        for errno in [libc::EACCES, libc::EIO] {
+            let hook: StatHook = Arc::new(move |_| Err(io::Error::from_raw_os_error(errno)));
+            let entries = BEFORE_STAT.scope(hook, dir.list_dir(None)).await.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].info.name, "visible");
+            assert_eq!(entries[0].info.file_index, 0);
+        }
+        rustix::fs::setxattr(
+            &store,
+            "user.DosStream.label:$DATA",
+            b"secret\0",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        std::fs::create_dir(td.path().join("sub")).unwrap();
+        symlink(".smb-streams", td.path().join("alias")).unwrap();
+        symlink("../.smb-streams", td.path().join("sub/alias")).unwrap();
+        let (sub, _) = backend.open(&p("sub"), opts_open_dir()).await.unwrap();
+        let streams = [("label".parse().unwrap(), 16)];
+        for mode in [0o755, 0o011, 0o755] {
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(mode)).unwrap();
+            for handle in [&dir, &sub] {
+                let entries = handle.list_dir(Some("alias")).await.unwrap();
+                let peek = handle.peek_streams(&[("alias", &streams)]).await.unwrap();
+                assert!(entries.is_empty());
+                assert_eq!(peek, vec![vec![None]]);
+            }
+            assert!(backend.store.as_ref().unwrap().key().is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn permission_loss_hides_stream_store_aliases_until_lookup_recovers() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let td = tempdir().unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        if !backend.capabilities().named_streams {
+            return;
+        }
+        let (dir, _) = backend
+            .open(&SmbPath::root(), opts_open_dir())
+            .await
+            .unwrap();
+        fs::write(td.path().join("visible"), b"data").unwrap();
+        symlink(".smb-streams", td.path().join("private")).unwrap();
+        symlink("visible", td.path().join("alias")).unwrap();
+        let root = td.path().to_owned();
+        let hook: StatHook =
+            Arc::new(move |_| fs::set_permissions(&root, fs::Permissions::from_mode(0o400)));
+        let result = BEFORE_STAT.scope(hook, dir.list_dir(None)).await;
+        fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let entries = result.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].info.name, "visible");
+        let entries = dir.list_dir(None).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.info.name == "alias" && e.info.end_of_file == 4)
+        );
+        assert!(entries.iter().any(|e| e.info.name == "visible"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn peek_streams_rejects_the_store_itself() {
+        let td = tempdir().unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        if !backend.capabilities().named_streams {
+            return;
+        }
+        let (dir, _) = backend
+            .open(&SmbPath::root(), opts_open_dir())
+            .await
+            .unwrap();
+        rustix::fs::setxattr(
+            td.path().join(".smb-streams"),
+            "user.DosStream.label:$DATA",
+            b"secret\0",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        let streams = [("label".parse().unwrap(), 16)];
+        let peek = dir
+            .peek_streams(&[(".smb-streams", &streams)])
+            .await
+            .unwrap();
+        assert_eq!(peek, vec![vec![None]]);
     }
 
     #[cfg(unix)]
@@ -4902,6 +5367,46 @@ pub(super) mod tests {
         assert!(!get("dangling").is_directory);
         opened.close().await.unwrap();
         root.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_moved_parent_retries_the_listed_link_lookup() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let td = tempdir().unwrap();
+        let sub = td.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(td.path().join("file"), b"data").unwrap();
+        symlink("../file", sub.join("link")).unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let root = &backend.root;
+        let dir = Arc::new(root.open_dir("sub").unwrap());
+        let listed = ListedDir {
+            root,
+            dir: &dir,
+            hidden: None,
+            hidden_name: None,
+        };
+        for replace in [false, true] {
+            let target = listed
+                .with_link("link", |path| {
+                    if path.starts_with("sub") {
+                        fs::rename(&sub, td.path().join("moved"))?;
+                        if replace {
+                            fs::create_dir(&sub)?;
+                            fs::write(sub.join("link"), b"replacement")?;
+                        }
+                    }
+                    root.metadata(path)
+                })
+                .unwrap();
+            assert_eq!(target.len(), 4);
+            if !replace {
+                fs::rename(td.path().join("moved"), &sub).unwrap();
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

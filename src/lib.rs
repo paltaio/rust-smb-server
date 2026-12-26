@@ -484,6 +484,8 @@ mod tests {
 mod utils;
 mod wildcard;
 
+#[doc(hidden)]
+pub use backend::RenameOutcome;
 pub use backend::{
     BackendCapabilities, DirChange, DirChangeKind, DirEntry, DirWatch, FileInfo, FileTimes, Handle,
     OpenAction, OpenIntent, OpenOptions, PathResolution, ShareBackend, VolumeInfo,

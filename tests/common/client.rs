@@ -861,6 +861,10 @@ pub struct Counters {
     /// Stats after this many fail; 0 for never.
     pub fail_stats_after: AtomicUsize,
     pub fail_next_stat: std::sync::atomic::AtomicBool,
+    pub deny_delete: std::sync::atomic::AtomicBool,
+    pub missing_delete: std::sync::atomic::AtomicBool,
+    pub delete_started: tokio::sync::Notify,
+    pub delete_gate: Option<Semaphore>,
     pub fail_resolution: std::sync::atomic::AtomicBool,
     /// When set, every open waits for a permit.
     pub open_gate: Option<Semaphore>,
@@ -893,6 +897,13 @@ pub struct Probe {
 }
 
 impl Probe {
+    async fn wait_for_unlink(&self) {
+        if let Some(gate) = &self.counters.unlink_gate {
+            self.counters.unlink_started.notify_one();
+            gate.acquire().await.expect("gate").forget();
+        }
+    }
+
     pub fn new(root: &Path, counters: Counters) -> (Self, Arc<Counters>) {
         let counters = Arc::new(counters);
         let probe = Self {
@@ -936,6 +947,17 @@ impl ShareBackend for Probe {
     }
 
     async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
+        if self.counters.deny_delete.load(Ordering::SeqCst) {
+            return Err(smb_server::SmbError::AccessDenied);
+        }
+        if self.counters.missing_delete.swap(false, Ordering::SeqCst) {
+            if let Some(gate) = &self.counters.delete_gate {
+                self.counters.delete_started.notify_one();
+                gate.acquire().await.expect("gate").forget();
+                return Err(smb_server::SmbError::PathNotFound);
+            }
+            return Err(smb_server::SmbError::NotFound);
+        }
         self.inner.can_delete(path).await
     }
 
@@ -944,19 +966,32 @@ impl ShareBackend for Probe {
     }
 
     async fn unlink_open(&self, path: &SmbPath, file_index: u64) -> SmbResult<()> {
-        if let Some(gate) = &self.counters.unlink_gate {
-            self.counters.unlink_started.notify_one();
-            gate.acquire().await.expect("gate").forget();
-        }
+        self.wait_for_unlink().await;
         self.inner.unlink_open(path, file_index).await
     }
 
+    async fn unlink_open_entry(&self, path: &SmbPath, index: u64, symlink: bool) -> SmbResult<()> {
+        self.wait_for_unlink().await;
+        self.inner.unlink_open_entry(path, index, symlink).await
+    }
+
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
+        self.rename_entry(from, to, replace_if_exists)
+            .await
+            .map(|_| ())
+    }
+
+    async fn rename_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+    ) -> SmbResult<smb_server::RenameOutcome> {
         self.counters.renames.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = &self.counters.rename_gate {
             gate.acquire().await.expect("gate").forget();
         }
-        self.inner.rename(from, to, replace_if_exists).await
+        self.inner.rename_entry(from, to, replace_if_exists).await
     }
 
     fn capabilities(&self) -> BackendCapabilities {

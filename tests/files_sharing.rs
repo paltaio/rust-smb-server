@@ -1142,3 +1142,492 @@ async fn rollback_reserves_the_link_and_referent_until_unlink_finishes() {
     .await
     .expect("rollback and retry must finish");
 }
+
+#[cfg(unix)]
+mod replacement_symlink {
+    use super::*;
+    use smb_server::{
+        BackendCapabilities, Handle, LocalFsBackend, OpenAction, OpenOptions, PathResolution,
+        SmbPath, SmbResult,
+    };
+    use std::fs;
+    use std::path::Path;
+
+    struct DefaultUnlink(LocalFsBackend);
+
+    #[async_trait::async_trait]
+    impl ShareBackend for DefaultUnlink {
+        async fn open(
+            &self,
+            path: &SmbPath,
+            opts: OpenOptions,
+        ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+            self.0.open(path, opts).await
+        }
+
+        async fn resolve_path(&self, path: &SmbPath) -> SmbResult<PathResolution> {
+            self.0.resolve_path(path).await
+        }
+
+        async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
+            self.0.unlink(path).await
+        }
+
+        async fn unlink_open(&self, path: &SmbPath, index: u64) -> SmbResult<()> {
+            self.0.unlink_open(path, index).await
+        }
+
+        async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
+            self.0.rename(from, to, replace).await
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            self.0.capabilities()
+        }
+    }
+
+    async fn check(root: &Path, backend: impl ShareBackend) {
+        let server = Server::public(backend).await;
+        let mut c = server.client().await;
+        let id = c
+            .create(Create {
+                name: "f",
+                disposition: FILE_CREATE,
+                ..Create::default()
+            })
+            .await
+            .unwrap()
+            .file_id;
+        c.write(id, 0, b"data").await.unwrap();
+        c.close(id).await;
+        let path = fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_file() && p.file_name().unwrap() != ".smb-encryption")
+            .unwrap();
+        let data = fs::read(&path).unwrap();
+        let saved = root.join("saved");
+        let id = c
+            .open_with_options("f", RW | DELETE, FILE_DELETE_ON_CLOSE)
+            .await
+            .unwrap();
+        fs::rename(&path, &saved).unwrap();
+        std::os::unix::fs::symlink("saved", &path).unwrap();
+        c.close(id).await;
+        assert_eq!(fs::read(saved).unwrap(), data);
+        assert_eq!(fs::read_link(path).unwrap(), Path::new("saved"));
+    }
+
+    #[tokio::test]
+    async fn local_delete_on_close() {
+        let td = tempdir().unwrap();
+        check(td.path(), local(td.path())).await;
+    }
+
+    #[tokio::test]
+    async fn probe_delete_on_close() {
+        let td = tempdir().unwrap();
+        check(td.path(), Probe::new(td.path(), Counters::default()).0).await;
+    }
+
+    #[tokio::test]
+    async fn default_delete_on_close() {
+        let td = tempdir().unwrap();
+        check(td.path(), DefaultUnlink(local(td.path()))).await;
+    }
+
+    #[cfg(feature = "encryption")]
+    #[tokio::test]
+    async fn encrypted_delete_on_close() {
+        for encrypt_names in [false, true] {
+            let td = tempdir().unwrap();
+            let backend = smb_server::EncryptedBackend::builder(local(td.path()), [0x5a; 32])
+                .encrypt_names(encrypt_names)
+                .build()
+                .await
+                .unwrap();
+            check(td.path(), backend).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disposition_after_symlink_rename_removes_the_surviving_link() {
+    use std::os::unix::fs::symlink;
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("file"), b"data").unwrap();
+    std::fs::write(root.join("other"), b"other").unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    for target in ["file", "src", "other"] {
+        symlink("file", root.join("src")).unwrap();
+        symlink(target, root.join("dst")).unwrap();
+        let id = c.open("src", RW | DELETE, SHARE_ALL).await.unwrap();
+        assert_eq!(c.rename(id, "dst", true).await, 0);
+        assert!(!root.join("src").is_symlink());
+        assert_eq!(std::fs::read(root.join("dst")).unwrap(), b"data");
+        assert_eq!(c.set_delete(id, true).await, 0);
+        c.close(id).await;
+        assert!(!root.join("dst").is_symlink(), "{target}");
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), b"data");
+        assert_eq!(std::fs::read(root.join("other")).unwrap(), b"other");
+    }
+}
+
+#[tokio::test]
+async fn denied_delete_on_close_never_creates_or_announces_a_file() {
+    use common::notify::{NAMES, added, arm, wait_notify};
+    use std::sync::atomic::Ordering;
+
+    let td = tempdir().unwrap();
+    let (backend, counters) = Probe::new(td.path(), Counters::default());
+    let server = Server::public(backend).await;
+    let mut c = server.client().await;
+    let mut watcher = server.client().await;
+    let dir = watcher.open_dir("").await;
+    let mid = arm(&mut watcher, dir, 4096, NAMES, false).await;
+    counters.deny_delete.store(true, Ordering::SeqCst);
+    let request = |name, disposition| Create {
+        name,
+        access: RW | DELETE,
+        disposition,
+        options: FILE_DELETE_ON_CLOSE,
+        ..Create::default()
+    };
+    let opens = Counters::get(&counters.opens);
+    for disposition in [FILE_CREATE, FILE_OPEN_IF, FILE_OVERWRITE_IF, FILE_SUPERSEDE] {
+        assert_eq!(
+            c.create(request("denied", disposition)).await.unwrap_err(),
+            ntstatus::STATUS_ACCESS_DENIED
+        );
+        assert!(!td.path().join("denied").exists());
+    }
+    counters.deny_delete.store(false, Ordering::SeqCst);
+    let id = c
+        .create(request("allowed", FILE_CREATE))
+        .await
+        .unwrap()
+        .file_id;
+    assert_eq!(
+        wait_notify(&mut watcher, mid, 4096).await,
+        (0, vec![added("allowed")])
+    );
+    assert_eq!(Counters::get(&counters.opens), opens + 1);
+    assert!(td.path().join("allowed").is_file());
+    c.close(id).await;
+    assert!(!td.path().join("allowed").exists());
+    watcher.close(dir).await;
+}
+
+#[tokio::test]
+async fn missing_delete_precheck_still_marks_the_open_pending() {
+    let td = tempdir().unwrap();
+    let path = td.path().join("f");
+    std::fs::write(&path, b"data").unwrap();
+    let (backend, counters) = Probe::new(td.path(), Counters::default());
+    let server = Server::public(backend).await;
+    let mut c = server.client().await;
+    let id = c.open("f", RW | DELETE, SHARE_ALL).await.unwrap();
+    counters
+        .missing_delete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(c.set_delete(id, true).await, 0);
+    let info = c
+        .query_file_info(id, FILE_STANDARD_INFORMATION)
+        .await
+        .unwrap();
+    assert_eq!(info[20], 1);
+    c.close(id).await;
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn empty_extended_disposition_checks_delete_access_then_length() {
+    const DISPOSITION_EX: u8 = 0x40;
+    let td = tempdir().unwrap();
+    std::fs::write(td.path().join("f"), b"data").unwrap();
+    let server = Server::public(local(td.path())).await;
+    let mut c = server.client().await;
+    for (access, status) in [
+        (RW | DELETE, ntstatus::STATUS_INFO_LENGTH_MISMATCH),
+        (RW, ntstatus::STATUS_ACCESS_DENIED),
+    ] {
+        let id = c.open("f", access, SHARE_ALL).await.unwrap();
+        assert_eq!(c.set_info(id, DISPOSITION_EX, vec![]).await, status);
+        c.close(id).await;
+    }
+}
+
+#[tokio::test]
+async fn disposition_rechecks_the_new_path_after_a_concurrent_rename() {
+    use std::sync::atomic::Ordering;
+
+    let td = tempdir().unwrap();
+    std::fs::write(td.path().join("old"), b"data").unwrap();
+    let (backend, counters) = Probe::new(
+        td.path(),
+        Counters {
+            delete_gate: Some(Semaphore::new(0)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let first = a.open("old", RW | DELETE, SHARE_ALL).await.unwrap();
+    let second = b.open("old", RW | DELETE, SHARE_ALL).await.unwrap();
+    counters.missing_delete.store(true, Ordering::SeqCst);
+    let (status, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(a.set_delete(first, true), async {
+            counters.delete_started.notified().await;
+            assert_eq!(b.rename(second, "new", false).await, 0);
+            counters.deny_delete.store(true, Ordering::SeqCst);
+            counters.delete_gate.as_ref().unwrap().add_permits(1);
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, ntstatus::STATUS_ACCESS_DENIED);
+    a.close(first).await;
+    b.close(second).await;
+    assert_eq!(std::fs::read(td.path().join("new")).unwrap(), b"data");
+}
+
+#[tokio::test]
+async fn an_existing_entry_keeps_collision_and_read_only_status_before_delete_denial() {
+    let td = tempdir().unwrap();
+    let path = td.path().join("existing");
+    std::fs::write(&path, b"keep").unwrap();
+    let (backend, counters) = Probe::new(td.path(), Counters::default());
+    counters
+        .deny_delete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let server = Server::public(backend).await;
+    let mut c = server.client().await;
+    let request = |disposition| Create {
+        name: "existing",
+        access: RW | DELETE,
+        disposition,
+        options: FILE_DELETE_ON_CLOSE,
+        ..Create::default()
+    };
+    assert_eq!(
+        c.create(request(FILE_CREATE)).await.unwrap_err(),
+        ntstatus::STATUS_OBJECT_NAME_COLLISION
+    );
+    let original = path.metadata().unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&path, readonly).unwrap();
+    for disposition in [FILE_OPEN_IF, FILE_OVERWRITE_IF, FILE_SUPERSEDE] {
+        assert_eq!(
+            c.create(request(disposition)).await.unwrap_err(),
+            ntstatus::STATUS_CANNOT_DELETE
+        );
+    }
+    std::fs::set_permissions(&path, original).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+async fn rename_replacement(original_is_link: bool) {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let td = tempdir().unwrap();
+    let path = td.path().join("f");
+    let saved = td.path().join("saved");
+    let moved = td.path().join("g");
+    if original_is_link {
+        fs::write(&saved, b"data").unwrap();
+        symlink("saved", &path).unwrap();
+    } else {
+        fs::write(&path, b"data").unwrap();
+    }
+    let server = Server::public(local(td.path())).await;
+    let mut c = server.client().await;
+    let old = c
+        .open_with_options("f", RW | DELETE, FILE_DELETE_ON_CLOSE)
+        .await
+        .unwrap();
+    if original_is_link {
+        fs::rename(&saved, &path).unwrap();
+    } else {
+        fs::rename(&path, &saved).unwrap();
+        symlink("saved", &path).unwrap();
+    }
+    let new = c.open("f", RW | DELETE, SHARE_ALL).await.unwrap();
+    assert_eq!(c.rename(new, "g", false).await, 0);
+    c.close(new).await;
+    c.close(old).await;
+    assert_eq!(fs::read(&moved).unwrap(), b"data");
+    assert_eq!(moved.is_symlink(), !original_is_link);
+    if !original_is_link {
+        assert_eq!(fs::read(saved).unwrap(), b"data");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_replacement_preserves_regular_file_on_symlink_close() {
+    rename_replacement(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_replacement_preserves_symlink_on_regular_file_close() {
+    rename_replacement(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disposition_after_symlink_rename_removes_the_surviving_file() {
+    let td = tempdir().unwrap();
+    let file = td.path().join("file");
+    std::fs::write(&file, b"data").unwrap();
+    std::os::unix::fs::symlink("file", td.path().join("src")).unwrap();
+    let server = Server::public(local(td.path())).await;
+    let mut c = server.client().await;
+    let id = c.open("src", RW | DELETE, SHARE_ALL).await.unwrap();
+    assert_eq!(c.rename(id, "file", true).await, 0);
+    assert_eq!(std::fs::read(&file).unwrap(), b"data");
+    assert_eq!(c.set_delete(id, true).await, 0);
+    c.close(id).await;
+    assert_eq!(
+        file.symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[cfg(unix)]
+async fn rename_with_lookup_fault(
+    root: &std::path::Path,
+    to: &str,
+    after_probe: impl FnOnce(),
+) -> (Server, Client, smb_server::wire::messages::FileId, bool) {
+    use std::sync::atomic::Ordering;
+
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            rename_gate: Some(Semaphore::new(0)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut c = server.client().await;
+    let id = c.open("src", RW | DELETE, SHARE_ALL).await.unwrap();
+    let (status, ()) = tokio::join!(c.rename(id, to, true), async {
+        assert!(eventually(|| Counters::get(&counters.renames) == 1).await);
+        after_probe();
+        counters.fail_resolution.store(true, Ordering::SeqCst);
+        counters.rename_gate.as_ref().unwrap().add_permits(2);
+    });
+    assert_eq!(status, 0);
+    let looked_up = !counters.fail_resolution.swap(false, Ordering::SeqCst);
+    (server, c, id, looked_up)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disposition_after_rename_needs_no_destination_lookup() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    for (to, replace) in [
+        ("dst", false),
+        ("dst", true),
+        ("file", false),
+        ("file", true),
+    ] {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let dst = root.join(to);
+        fs::write(root.join("file"), b"data").unwrap();
+        symlink("file", root.join("src")).unwrap();
+        if to == "dst" {
+            symlink("file", &dst).unwrap();
+        }
+        fs::hard_link(root.join("file"), root.join("original")).unwrap();
+        symlink("original", root.join("replacement")).unwrap();
+        let (_server, mut c, id, looked_up) = rename_with_lookup_fault(root, to, || {}).await;
+        assert!(!looked_up);
+        assert!(!root.join("src").is_symlink());
+        assert_eq!(dst.is_symlink(), to == "dst");
+        if replace {
+            fs::rename(root.join("replacement"), &dst).unwrap();
+        }
+        assert_eq!(c.set_delete(id, true).await, 0);
+        c.close(id).await;
+        assert_eq!(dst.symlink_metadata().is_ok(), replace);
+        if to == "dst" {
+            assert_eq!(fs::read(root.join("file")).unwrap(), b"data");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disposition_preserves_a_restored_destination() {
+    use std::fs;
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+    fs::write(root.join("a"), b"source").unwrap();
+    std::os::unix::fs::symlink("a", root.join("src")).unwrap();
+    let dst = root.join("dst");
+    let saved = root.join("saved");
+    fs::write(&dst, b"unrelated").unwrap();
+    let (_server, mut c, id, _) = rename_with_lookup_fault(root, "dst", || {
+        fs::rename(&dst, &saved).unwrap();
+    })
+    .await;
+    assert!(dst.is_symlink());
+    fs::rename(saved, &dst).unwrap();
+    assert_eq!(c.set_delete(id, true).await, 0);
+    c.close(id).await;
+    assert_eq!(fs::read(dst).unwrap(), b"unrelated");
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"source");
+}
+
+#[cfg(unix)]
+async fn delete_after_second_rename(to: &str) {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+    fs::write(root.join("file"), b"data").unwrap();
+    symlink("file", root.join("src")).unwrap();
+    if to == "dst" {
+        symlink("file", root.join("dst")).unwrap();
+    }
+    let (_server, mut c, id, _) = rename_with_lookup_fault(root, to, || {}).await;
+    assert_eq!(c.rename(id, "final_name", false).await, 0);
+    let moved = root.join("final_name");
+    assert_eq!(fs::read(&moved).unwrap(), b"data");
+    assert_eq!(c.set_delete(id, true).await, 0);
+    c.close(id).await;
+    assert_eq!(
+        moved.symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    if to == "dst" {
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"data");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disposition_after_second_rename_of_file() {
+    delete_after_second_rename("file").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disposition_after_second_rename_of_link() {
+    delete_after_second_rename("dst").await;
+}

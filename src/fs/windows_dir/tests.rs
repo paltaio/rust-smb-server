@@ -477,6 +477,25 @@ fn symlinks_are_followed_only_to_relative_targets_inside() {
 }
 
 #[test]
+fn listed_links_recover_ancestors_without_normalized_names() {
+    on_each_root(|root| {
+        let td = scratch_dir();
+        let dir = Arc::new(open_dir(&reach(td.path(), root)));
+        create(&dir, "file", b"data");
+        dir.create_dir("sub").unwrap();
+        symlink(&td.path().join("sub/up"), r"..\file");
+        symlink(&td.path().join("sub/out"), r"..\..\file");
+        let sub = dir.open_dir("sub", &shared_dir_options()).unwrap();
+        let held = sub.pin_for_listing(&dir).unwrap();
+        dir.volume
+            .no_normalized_names
+            .store(true, Ordering::Relaxed);
+        assert_eq!(held.metadata("up").unwrap().len(), 4);
+        assert!(is_escape(held.metadata("out")));
+    });
+}
+
+#[test]
 fn listings_of_one_open_directory_each_have_their_own_position() {
     on_each_root(|root| {
         let td = scratch_dir();
