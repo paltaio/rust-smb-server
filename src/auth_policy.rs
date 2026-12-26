@@ -85,16 +85,30 @@ impl Failures {
 
 impl AuthPolicy {
     pub fn new(settings: AuthSettings) -> Self {
+        // A reconnect can carry a PreviousSessionId from an earlier boot.
+        let mut epoch = 0;
+        while epoch == 0 {
+            epoch = getrandom::u32().expect("the OS random number generator works");
+        }
         Self {
             settings,
             failures: Mutex::new(HashMap::new()),
-            next_session_id: AtomicU64::new(1),
+            next_session_id: AtomicU64::new((u64::from(epoch) << 32) | 1),
         }
     }
 
     /// A SessionId no other session on this server has had.
     pub fn alloc_session_id(&self) -> u64 {
-        self.next_session_id.fetch_add(1, Ordering::Relaxed)
+        loop {
+            let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            if id >> 32 == 0 {
+                // Skip epoch zero after a full wrap without rewinding other allocators.
+                self.next_session_id
+                    .fetch_max((1 << 32) | 1, Ordering::Relaxed);
+            } else if id as u32 != 0 && id != u64::MAX {
+                return id;
+            }
+        }
     }
 
     /// True while `user` has failed `max_logon_failures` times, or `addr`
@@ -210,11 +224,9 @@ impl Default for AuthPolicy {
 
 impl crate::server::ServerState {
     /// The same state with the builder's logon settings.
-    pub(crate) fn with_auth(self, settings: AuthSettings) -> Self {
-        Self {
-            auth: AuthPolicy::new(settings),
-            ..self
-        }
+    pub(crate) fn with_auth(mut self, settings: AuthSettings) -> Self {
+        self.auth.settings = settings;
+        self
     }
 }
 
@@ -236,6 +248,37 @@ mod tests {
             lockout,
             ..AuthSettings::default()
         })
+    }
+
+    #[test]
+    fn session_ids_do_not_collide_across_restarts() {
+        let old = AuthPolicy::default().alloc_session_id();
+        let policy = AuthPolicy::default();
+        let first = policy.alloc_session_id();
+        assert_ne!(old, first);
+        assert_ne!(old >> 32, first >> 32);
+        for id in [old, first] {
+            assert!(!matches!(id, 0 | 1 | u64::MAX));
+            assert_ne!(id >> 32, 0);
+            assert_eq!(id as u32, 1);
+        }
+        assert_eq!(policy.alloc_session_id(), first + 1);
+        assert_eq!(policy.alloc_session_id(), first + 2);
+
+        let last = (7_u64 << 32) | u64::from(u32::MAX);
+        policy.next_session_id.store(last, Ordering::Relaxed);
+        assert_eq!(policy.alloc_session_id(), last);
+        assert_eq!(policy.alloc_session_id(), (8_u64 << 32) | 1);
+
+        policy
+            .next_session_id
+            .store(u64::MAX - 1, Ordering::Relaxed);
+        assert_eq!(policy.alloc_session_id(), u64::MAX - 1);
+        let wrapped = policy.alloc_session_id();
+        assert!(!matches!(wrapped, 0 | 1 | u64::MAX));
+        assert_ne!(wrapped >> 32, 0);
+        assert_eq!(wrapped as u32, 1);
+        assert_eq!(policy.alloc_session_id(), wrapped + 1);
     }
 
     #[test]
