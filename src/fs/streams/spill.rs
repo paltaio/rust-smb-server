@@ -108,7 +108,7 @@ fn refused() -> io::Error {
 /// True if `e` is a refusal of something not private to the server, or
 /// not a directory or file where one should be: not something this server
 /// made.
-fn not_ours(e: &io::Error) -> bool {
+pub(super) fn not_ours(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<NotPrivate>())
         || matches!(
             e.raw_os_error().map(Errno::from_raw_os_error),
@@ -581,13 +581,13 @@ fn store_id(dir: &Dir) -> io::Result<[u8; 16]> {
     for _ in 0..2 {
         let mut id = [0; 16];
         let short = match open_file(dir, STORE_ID_FILE, OFlags::RDONLY) {
-            Ok(file) => match file.read_at(&mut id, 0) {
-                Ok(16) => return Ok(id),
-                Ok(_) => true,
-                Err(_) => return Err(refused()),
+            Ok(file) => match file.read_exact_at(&mut id, 0) {
+                Ok(()) => return Ok(id),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => true,
+                Err(e) => return Err(e),
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(_) => return Err(refused()),
+            Err(e) => return Err(e),
         };
         let from_entries = id_of_entries(dir)?;
         if short {
@@ -634,7 +634,11 @@ fn publish_store_id(dir: &Dir, id: &[u8; 16]) -> io::Result<()> {
     match renamed {
         Ok(()) => return Ok(rustix::fs::fsync(dir)?),
         Err(Errno::EXIST) => return remove_if_there(dir, &temp),
-        Err(_) => remove_if_there(dir, &temp)?,
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => remove_if_there(dir, &temp)?,
+        Err(e) => {
+            let _ = remove_if_there(dir, &temp);
+            return Err(e.into());
+        }
     }
     match open_file(
         dir,
@@ -675,21 +679,21 @@ fn id_of_entries(dir: &Dir) -> io::Result<Option<[u8; 16]>> {
         else {
             continue;
         };
-        let Some(entry) = open_entry(dir, name).map_err(|_| refused())? else {
+        let Some(entry) = open_entry(dir, name)? else {
             continue;
         };
         let mut stored = Vec::new();
         match open_file(&entry, OWNER_FILE, OFlags::RDONLY) {
             Ok(mut owner) => {
-                io::Read::read_to_end(&mut owner, &mut stored).map_err(|_| refused())?;
+                io::Read::read_to_end(&mut owner, &mut stored)?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if names(&entry, 1).map_err(|_| refused())?.is_empty() {
+                if names(&entry, 1)?.is_empty() {
                     continue;
                 }
                 return Err(refused());
             }
-            Err(_) => return Err(refused()),
+            Err(e) => return Err(e),
         }
         let store = Record::decode(&stored).ok_or_else(refused)?.store;
         if found.is_some_and(|found| found != store) {
@@ -706,14 +710,14 @@ fn dir_key(dir: &impl AsFd) -> io::Result<(u64, u64)> {
 }
 
 impl Store {
-    pub(in crate::fs) fn in_share(root: Arc<Dir>) -> Self {
+    pub(in crate::fs) fn in_share(root: Arc<Dir>) -> io::Result<Self> {
         let store = Self {
             at: At::Share(root),
             key: Mutex::new(None),
             prepared: Default::default(),
         };
-        let _ = store.key();
-        store
+        store.key()?;
+        Ok(store)
     }
 
     /// The store in `dir`, which must be private to the server's user and
@@ -783,18 +787,7 @@ impl Store {
     /// if it is missing.
     fn dir(&self, create: bool) -> io::Result<Option<PrivateDir>> {
         let dir = match &self.at {
-            // Anything but a directory there is no store this server uses.
-            At::Share(root) => match self.share_dir(root, create) {
-                Err(e)
-                    if matches!(
-                        e.raw_os_error().map(Errno::from_raw_os_error),
-                        Some(Errno::LOOP | Errno::NOTDIR)
-                    ) =>
-                {
-                    return Err(refused());
-                }
-                dir => dir?,
-            },
+            At::Share(root) => self.share_dir(root, create)?,
             At::Dir(dir) => {
                 let dir = dir.try_clone()?;
                 let key = check_private(&dir)?;
@@ -810,23 +803,33 @@ impl Store {
     /// The store in the share root `root`, made on disk, the root's entry
     /// for it included, with `create`.
     fn share_dir(&self, root: &Dir, create: bool) -> io::Result<Option<PrivateDir>> {
-        if let Some(dir) = open_private_dir(root, STORE_NAME, false)? {
+        let open = |create| {
+            open_private_dir(root, STORE_NAME, create).map_err(|e| match e.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR | libc::EACCES | libc::EPERM) => refused(),
+                _ => e,
+            })
+        };
+        if let Some(dir) = open(false)? {
             return Ok(Some(dir));
         }
         if !create {
             return Ok(None);
         }
-        let dir = open_private_dir(root, STORE_NAME, true)?;
+        let dir = open(true)?;
         rustix::fs::fsync(super::super::local::dir_as_file(root)?)?;
         Ok(dir)
     }
 
     /// Device and inode of the store directory, if it exists.
-    pub(in crate::fs) fn key(&self) -> Option<(u64, u64)> {
+    pub(in crate::fs) fn key(&self) -> io::Result<Option<(u64, u64)>> {
         if let Some(key) = *lock(&self.key) {
-            return Some(key);
+            return Ok(Some(key));
         }
-        self.dir(false).ok().flatten().map(|dir| dir.key)
+        match self.dir(false) {
+            Ok(dir) => Ok(dir.map(|dir| dir.key)),
+            Err(e) if not_ours(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The store directory, made with `create` and held. `None` if it is
@@ -836,12 +839,7 @@ impl Store {
             return Ok(None);
         };
         let shared = Shared::take(sweep_lock(key));
-        let id = store_id(&dir).map_err(|e| {
-            if !not_ours(&e) {
-                debug!(error = %e, "stream store id not made");
-            }
-            refused()
-        })?;
+        let id = store_id(&dir)?;
         Ok(Some(Held {
             store: StoreDir { dir, id },
             _shared: shared,

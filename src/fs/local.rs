@@ -271,7 +271,7 @@ impl LocalFsBackend {
         let dir = dir.reserve(super::windows_trash::TRASH_NAME, case_sensitive);
         let root = Arc::new(dir);
         #[cfg(target_os = "linux")]
-        let streams = super::streams::supported(&root).then(Arc::default);
+        let streams = super::streams::supported(&root)?.then(Arc::default);
         #[cfg(target_os = "macos")]
         let streams = super::macos_streams::supported(&root).then(Arc::default);
         #[cfg(windows)]
@@ -291,7 +291,9 @@ impl LocalFsBackend {
         #[cfg(target_os = "linux")]
         let store = streams
             .is_some()
-            .then(|| Arc::new(super::streams::Store::in_share(Arc::clone(&root))));
+            .then(|| super::streams::Store::in_share(Arc::clone(&root)))
+            .transpose()?
+            .map(Arc::new);
         Ok(Self {
             root,
             root_dev,
@@ -834,7 +836,7 @@ fn resolve(
         root,
         root,
         rel,
-        store.and_then(|s| s.key()),
+        store.map(|s| s.key()).transpose()?.flatten(),
         store.and_then(|s| s.hidden_name()),
         follow_last,
         trace,
@@ -1739,16 +1741,16 @@ impl<'a> ListedDir<'a> {
         root: &'a Arc<Dir>,
         store: Option<&super::streams::Store>,
         hidden_name: Option<&'static str>,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let lookup = volume::name_lookup(dir);
-        Self {
+        Ok(Self {
             dir,
             root,
             lookup,
-            hidden: store.and_then(|s| s.key()),
+            hidden: store.map(|s| s.key()).transpose()?.flatten(),
             store_name: store.and_then(|s| s.hidden_name()),
             hidden_name: hidden_name.map(|name| (name, lookup.case_sensitive())),
-        }
+        })
     }
 
     pub(super) fn hides(&self, name: &str) -> bool {
@@ -3498,7 +3500,7 @@ impl Handle for LocalHandle {
                 let trash = Arc::clone(trash);
                 spawn_blocking(move || {
                     #[cfg(target_os = "linux")]
-                    let listed = ListedDir::new(&dir_handle, &root, store.as_deref(), hidden_name);
+                    let listed = ListedDir::new(&dir_handle, &root, store.as_deref(), hidden_name)?;
                     #[cfg(not(target_os = "linux"))]
                     let listed = ListedDir {
                         dir: &dir_handle,
@@ -3697,8 +3699,10 @@ impl Handle for LocalHandle {
                 .ok_or(SmbError::NotSupported)?;
             let hidden_name = *hidden_name;
             move || {
-                let listed = ListedDir::new(&dir, &root, Some(&store), hidden_name);
-                super::streams::peek_entries(&listed, &open, &store, &entries)
+                let listed = ListedDir::new(&dir, &root, Some(&store), hidden_name)?;
+                Ok(super::streams::peek_entries(
+                    &listed, &open, &store, &entries,
+                ))
             }
         };
         #[cfg(target_os = "macos")]
@@ -3722,10 +3726,13 @@ impl Handle for LocalHandle {
                     .collect()
             }
         };
-        spawn_blocking(peek)
+        let result = spawn_blocking(peek)
             .await
             .map_err(join_to_io)
-            .map_err(io_to_smb)
+            .map_err(io_to_smb)?;
+        #[cfg(target_os = "linux")]
+        let result = result.map_err(io_to_smb)?;
+        Ok(result)
     }
 
     fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
@@ -4846,7 +4853,7 @@ pub(super) mod tests {
             .open(&SmbPath::root(), opts_open_dir())
             .await
             .unwrap();
-        assert!(backend.store.as_ref().unwrap().key().is_none());
+        assert!(backend.store.as_ref().unwrap().key().unwrap().is_none());
         for errno in [libc::EACCES, libc::EIO] {
             let hook: StatHook = Arc::new(move |_| Err(io::Error::from_raw_os_error(errno)));
             let entries = BEFORE_STAT.scope(hook, dir.list_dir(None)).await.unwrap();
@@ -4874,7 +4881,7 @@ pub(super) mod tests {
                 assert!(entries.is_empty());
                 assert_eq!(peek, vec![vec![None]]);
             }
-            assert!(backend.store.as_ref().unwrap().key().is_none());
+            assert!(backend.store.as_ref().unwrap().key().unwrap().is_none());
         }
     }
 
@@ -5151,7 +5158,7 @@ pub(super) mod tests {
                 .await
                 .unwrap();
             let streams = backend.store.as_ref().unwrap();
-            assert_eq!(streams.key().is_some(), mode == 0o700);
+            assert_eq!(streams.key().unwrap().is_some(), mode == 0o700);
             let long = "\u{e9}".repeat(128);
             for (case, name) in [("hit", "hit"), ("miss", "miss"), ("long", long.as_str())] {
                 eprintln!("BEGIN {label} {case}");
@@ -5165,7 +5172,7 @@ pub(super) mod tests {
                 let result = dir.list_dir(Some("hit")).await.unwrap();
                 eprintln!("END");
                 assert_eq!(result.len(), 1);
-                assert!(streams.key().is_some());
+                assert!(streams.key().unwrap().is_some());
             }
             assert!(dir.list_dir(Some(".smb-streams")).await.unwrap().is_empty());
         }
@@ -5334,7 +5341,7 @@ pub(super) mod tests {
         assert_eq!(scanned(), !direct);
 
         let mut listed =
-            ListedDir::new(&backend.root, &backend.root, backend.store.as_deref(), None);
+            ListedDir::new(&backend.root, &backend.root, backend.store.as_deref(), None).unwrap();
         listed.lookup = volume::NameLookup::encrypted_ext4();
         let encrypted =
             list_entries(&listed, Some("f5000"), backend.root_dev, backend.eas, None).unwrap();

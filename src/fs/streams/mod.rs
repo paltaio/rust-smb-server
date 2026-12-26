@@ -157,14 +157,17 @@ fn remove(fd: &File, attr: &str) -> io::Result<()> {
 }
 
 /// True if the filesystem of `root` stores user extended attributes.
-pub(super) fn supported(root: &Dir) -> bool {
-    let Ok(fd) = super::local::dir_as_file(root) else {
-        return false;
+pub(super) fn supported(root: &Dir) -> io::Result<bool> {
+    let fd = match super::local::dir_as_file(root) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(e) => return Err(e),
     };
-    matches!(
-        rustix::fs::fgetxattr_query(&fd, PREFIX),
-        Ok(_) | Err(Errno::NODATA | Errno::RANGE)
-    )
+    match rustix::fs::fgetxattr_query(&fd, PREFIX) {
+        Ok(_) | Err(Errno::NODATA | Errno::RANGE) => Ok(true),
+        Err(Errno::NOTSUP | Errno::ACCESS | Errno::PERM) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -300,7 +303,8 @@ impl View {
 /// filesystem has no extended attributes.
 pub(super) fn list(fd: &File, store: &Store) -> io::Result<Vec<StreamInfo>> {
     let access = Access::new(fd, store);
-    let view = match access.view() {
+    let spilled = access.spilled()?;
+    let view = match View::load(fd, spilled) {
         Err(e) if e.raw_os_error() == Some(Errno::NOTSUP.raw_os_error()) => return Ok(Vec::new()),
         view => view?,
     };
@@ -413,8 +417,7 @@ impl<'a> Access<'a> {
         }
     }
 
-    /// The store, held, made with `create`. `None` when it is missing, or
-    /// for reading (`!create`) when it cannot be used.
+    /// The store, made with `create`. A lookup skips a missing or refused store.
     fn held(&self, create: bool) -> io::Result<Option<&spill::StoreDir>> {
         if let Some(held) = self.held.get() {
             return Ok(Some(&held.store));
@@ -423,7 +426,7 @@ impl<'a> Access<'a> {
             Ok(held) => held,
             // A store that cannot be used leaves streams in extended
             // attributes: reads see none spilled, and spills fail.
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(e) if spill::not_ours(&e) => {
                 spill::warn_unusable(&e);
                 if create {
                     return Err(io::ErrorKind::StorageFull.into());
@@ -435,14 +438,17 @@ impl<'a> Access<'a> {
         Ok(held.map(|held| &self.held.get_or_init(|| held).store))
     }
 
-    /// The streams as stored, the spilled ones where the file's record
-    /// points, also for a copy without an entry of its own.
+    /// The spilled streams where the file's record points, also for a copy
+    /// without an entry of its own.
+    fn spilled(&self) -> io::Result<Option<Spilled>> {
+        match self.held(false)? {
+            Some(held) => held.find(self.fd, MAX_STREAMS),
+            None => Ok(None),
+        }
+    }
+
     fn view(&self) -> io::Result<View> {
-        let spilled = match self.held(false)? {
-            Some(held) => held.find(self.fd, MAX_STREAMS)?,
-            None => None,
-        };
-        View::load(self.fd, spilled)
+        View::load(self.fd, self.spilled()?)
     }
 
     /// The streams as stored, the spilled ones in an entry of the file's

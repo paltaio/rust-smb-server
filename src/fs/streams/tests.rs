@@ -840,6 +840,109 @@ async fn a_stream_the_filesystem_has_no_room_for_reads_back_whole() {
 }
 
 #[test]
+fn emfile_during_backend_creation_does_not_disable_streams() {
+    crate::tests::util::with_exhausted_descriptors(
+        module_path!(),
+        "emfile_during_backend_creation_does_not_disable_streams",
+        |files| {
+            drop(files);
+            let Some((td, _backend)) = backend() else {
+                return;
+            };
+            let mut taken = crate::tests::util::exhaust_descriptors();
+            drop(taken.pop().unwrap());
+            let opened = LocalFsBackend::new(td.path());
+            drop(taken);
+            match opened {
+                Ok(backend) => assert!(backend.capabilities().named_streams),
+                Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE)),
+            }
+        },
+    );
+}
+
+#[test]
+fn emfile_propagates_error_and_prevents_stale_tail() {
+    crate::tests::util::with_exhausted_descriptors(
+        module_path!(),
+        "emfile_propagates_error_and_prevents_stale_tail",
+        |files| {
+            drop(files);
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(check_spilled_stream_under_emfile());
+        },
+    );
+}
+
+async fn check_spilled_stream_under_emfile() {
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let data = pattern(80 * 1024);
+    let len = data.len() as u32;
+    let (stream, _) = open(&backend, "f", "s", OpenIntent::Create).await.unwrap();
+    let mut list_failed = false;
+    let mut overwrite_failed = false;
+    for recover_id in [false, true] {
+        for free in 1..=6 {
+            stream.write(0, &data).await.unwrap();
+            assert_eq!(stream.read(0, len).await.unwrap()[..], data);
+            let (file, _) = backend
+                .open(&p("f"), opts(OpenIntent::Open, false))
+                .await
+                .unwrap();
+            if recover_id {
+                std::fs::remove_file(td.path().join(".smb-streams/store-id")).unwrap();
+            }
+            let mut taken = crate::tests::util::exhaust_descriptors();
+            taken.truncate(taken.len() - free);
+            let listed = file.streams().await;
+            let overwrite = backend
+                .open_stream(
+                    file,
+                    &p("f"),
+                    &name("s"),
+                    opts(OpenIntent::OverwriteOrCreate, true),
+                )
+                .await;
+            let written = match overwrite {
+                Ok((h, _)) => h.write(0, b"new!").await,
+                Err(e) => Err(e),
+            };
+            drop(taken);
+
+            match listed {
+                Ok(entries) => assert!(
+                    entries
+                        .iter()
+                        .any(|s| s.name.as_str() == "s" && s.size == len as u64),
+                    "{free} free descriptors: streams() returned Ok({entries:?})"
+                ),
+                Err(SmbError::Io(e)) if e.raw_os_error() == Some(libc::EMFILE) => {
+                    list_failed = true;
+                }
+                Err(e) => panic!("{free} free descriptors: streams() failed with {e:?}"),
+            }
+            let expected = match written {
+                Ok(4) => b"new!".as_slice(),
+                Err(SmbError::Io(e)) if e.raw_os_error() == Some(libc::EMFILE) => {
+                    overwrite_failed = true;
+                    data.as_slice()
+                }
+                other => panic!("{free} free descriptors: overwrite returned {other:?}"),
+            };
+            let read = stream.read(0, len + 1).await.unwrap();
+            assert_eq!(read.len(), expected.len(), "{free} free descriptors");
+            assert_eq!(&read[..], expected);
+        }
+    }
+    assert!(list_failed);
+    assert!(overwrite_failed);
+}
+
+#[test]
 fn a_spill_rename_can_fail_at_the_directory_sync() {
     if !alone_in_child("a_spill_rename_can_fail_at_the_directory_sync") {
         return;
@@ -1650,7 +1753,9 @@ async fn an_owner_file_that_cannot_be_read_fails_the_request() {
         .open(&p("f.txt"), opts(OpenIntent::Open, false))
         .await
         .unwrap();
-    assert!(file.streams().await.is_err());
+    assert!(matches!(file.streams().await, Err(SmbError::AccessDenied)));
+    std::fs::remove_file(td.path().join(".smb-streams/store-id")).unwrap();
+    assert!(matches!(file.streams().await, Err(SmbError::AccessDenied)));
     file.close().await.unwrap();
     std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
