@@ -387,11 +387,21 @@ impl<B: ShareBackend> ShareBackend for Faulty<B> {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         let fault = self.state.lock().unwrap().next_open(path, &opts);
         if let Some(error) = fault {
             return Err(error);
         }
-        let (handle, action) = self.inner.open(path, opts).await?;
+        let (handle, action) = self.inner.open_with_mode(path, opts, metadata_only).await?;
         Ok((self.wrap(handle), action))
     }
 
@@ -425,11 +435,24 @@ impl<B: ShareBackend> ShareBackend for Faulty<B> {
         to: &SmbPath,
         replace_if_exists: bool,
     ) -> SmbResult<crate::RenameOutcome> {
+        self.rename_open_entry(from, to, replace_if_exists, 0).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
         let fault = self.state.lock().unwrap().next_rename();
         if let Some(error) = fault {
             return Err(error);
         }
-        self.inner.rename_entry(from, to, replace_if_exists).await
+        self.inner
+            .rename_open_entry(from, to, replace_if_exists, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {

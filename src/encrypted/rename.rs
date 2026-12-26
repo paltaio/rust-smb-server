@@ -36,16 +36,31 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         to_parent: &SmbPath,
         to_name: &str,
         replace: bool,
+        expected_source_index: u64,
     ) -> SmbResult<RenameOutcome> {
         if !self.shared.settings.case_insensitive {
             return self
-                .rename_exact(from_parent, from_name, to_parent, to_name, replace)
+                .rename_exact(
+                    from_parent,
+                    from_name,
+                    to_parent,
+                    to_name,
+                    replace,
+                    expected_source_index,
+                )
                 .await;
         }
         let mut contradicted = false;
         loop {
             let attempt = self
-                .rename_listed(from_parent, from_name, to_parent, to_name, replace)
+                .rename_listed(
+                    from_parent,
+                    from_name,
+                    to_parent,
+                    to_name,
+                    replace,
+                    expected_source_index,
+                )
                 .await?;
             match attempt {
                 Attempt::Done(outcome) => return Ok(outcome),
@@ -81,6 +96,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         to_parent: &SmbPath,
         to_name: &str,
         replace: bool,
+        expected_source_index: u64,
     ) -> SmbResult<Attempt> {
         let to_form = self.stored_form(to_name)?;
         let from_canonical = self.stored_name(from_name)?;
@@ -140,15 +156,35 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             });
         let first = over.as_ref().unwrap_or(&target).clone();
         let moved = self
-            .rename_stored(&from_dir, &source, &to_dir, first, replace && !same_entry)
+            .rename_stored(
+                &from_dir,
+                &source,
+                &to_dir,
+                first,
+                replace && !same_entry,
+                expected_source_index,
+            )
             .await;
         let outcome = match moved {
-            Err(SmbError::NotFound) => return Ok(Attempt::Contradicted),
+            Err(SmbError::NotFound) if expected_source_index == 0 => {
+                return Ok(Attempt::Contradicted);
+            }
             moved => moved?,
         };
         let stays = match over {
             Some(over) => match self
-                .rename_stored(&to_dir, &over, &to_dir, target.clone(), false)
+                .rename_stored(
+                    &to_dir,
+                    &over,
+                    &to_dir,
+                    target.clone(),
+                    false,
+                    if outcome == RenameOutcome::Moved {
+                        expected_source_index
+                    } else {
+                        0
+                    },
+                )
                 .await
             {
                 Ok(_) => target,
@@ -183,6 +219,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         to_parent: &SmbPath,
         to_name: &str,
         replace: bool,
+        expected_source_index: u64,
     ) -> SmbResult<RenameOutcome> {
         let from_form = self.stored_form(from_name)?;
         let to_form = self.stored_form(to_name)?;
@@ -194,7 +231,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         let outcome = self
             .shared
             .inner
-            .rename_entry(&from_at, &to_at, replace)
+            .rename_open_entry(&from_at, &to_at, replace, expected_source_index)
             .await?;
         self.shared
             .nodes
@@ -217,6 +254,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         to_dir: &SmbPath,
         to: Entry,
         replace: bool,
+        expected_source_index: u64,
     ) -> SmbResult<RenameOutcome> {
         let from_at = from_dir.join(&from.stored)?;
         let to_at = to_dir.join(&to.stored)?;
@@ -225,7 +263,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         let renamed = self
             .shared
             .inner
-            .rename_entry(&from_at, &to_at, replace)
+            .rename_open_entry(&from_at, &to_at, replace, expected_source_index)
             .await;
         changing.disarm();
         if let Err(error) = renamed {

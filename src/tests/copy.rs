@@ -2349,7 +2349,17 @@ impl ShareBackend for SpyFs {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-        let (handle, action) = self.files.open(path, opts).await?;
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        let (handle, action) = self.files.open_with_mode(path, opts, metadata_only).await?;
         if action == OpenAction::Overwritten {
             handle
                 .set_times(FileTimes {
@@ -2371,6 +2381,19 @@ impl ShareBackend for SpyFs {
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
         self.files.rename(from, to, replace).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        self.files
+            .rename_open_entry(from, to, replace, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {

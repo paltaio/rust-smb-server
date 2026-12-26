@@ -716,7 +716,17 @@ impl ShareBackend for Held {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-        let (inner, action) = self.inner.open(path, opts).await?;
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        let (inner, action) = self.inner.open_with_mode(path, opts, metadata_only).await?;
         let first = !self.gates.opened.swap(true, Ordering::AcqRel);
         let gates = Arc::clone(&self.gates);
         Ok((
@@ -739,6 +749,19 @@ impl ShareBackend for Held {
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
         self.inner.rename(from, to, replace).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        self.inner
+            .rename_open_entry(from, to, replace, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {

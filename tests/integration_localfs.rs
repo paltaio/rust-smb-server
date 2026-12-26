@@ -37,7 +37,17 @@ impl ShareBackend for CaseRule {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-        self.0.open(path, opts).await
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.0.open_with_mode(path, opts, metadata_only).await
     }
 
     async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
@@ -50,6 +60,19 @@ impl ShareBackend for CaseRule {
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
         self.0.rename(from, to, replace_if_exists).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<smb_server::RenameOutcome> {
+        self.0
+            .rename_open_entry(from, to, replace_if_exists, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {

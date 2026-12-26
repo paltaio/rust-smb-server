@@ -165,7 +165,19 @@ impl<B: ShareBackend> ShareBackend for EncryptedBackend<B> {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-        let (handle, action) = self.open_handle(path, opts).await?;
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        let (handle, action) = self
+            .open_handle_with_mode(path, opts, metadata_only)
+            .await?;
         Ok((Box::new(handle), action))
     }
 
@@ -267,7 +279,7 @@ impl<B: ShareBackend> ShareBackend for EncryptedBackend<B> {
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
-        crate::backend::rename_result(self.rename_entry(from, to, replace_if_exists).await)
+        crate::backend::rename_with_retry(self, from, to, replace_if_exists).await
     }
 
     async fn rename_entry(
@@ -276,7 +288,19 @@ impl<B: ShareBackend> ShareBackend for EncryptedBackend<B> {
         to: &SmbPath,
         replace_if_exists: bool,
     ) -> SmbResult<RenameOutcome> {
-        self.rename_path(from, to, replace_if_exists).await
+        self.rename_open_entry(from, to, replace_if_exists, 0).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<RenameOutcome> {
+        self.rename_path(from, to, replace_if_exists, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -318,10 +342,20 @@ mod tests {
         build(files, |builder| builder).await.unwrap()
     }
 
-    #[cfg(all(unix, feature = "localfs"))]
+    #[cfg(feature = "localfs")]
     #[tokio::test]
     async fn rename_reports_the_surviving_entry_in_both_name_modes() {
-        for (encrypted, folded) in [(false, false), (true, false), (true, true)] {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        for (encrypted, folded, checked) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let inner = crate::LocalFsBackend::new(root.path()).unwrap();
             let backend = EncryptedBackend::builder(inner, key())
@@ -340,14 +374,22 @@ mod tests {
             let file = stored("file");
             let link = root.path().join(stored("link"));
             std::fs::write(root.path().join(&file), b"data").unwrap();
-            std::os::unix::fs::symlink(&file, &link).unwrap();
+            symlink(&file, &link).unwrap();
             let to = if folded { "FILE" } else { "file" };
-            let outcome = backend
-                .rename_entry(&path("link"), &path(to), true)
-                .await
-                .unwrap();
+            let from = path("link");
+            let outcome = if checked {
+                let index = backend.resolve_path(&from).await.unwrap().entry_index;
+                assert_ne!(index, 0);
+                backend
+                    .rename_open_entry(&from, &path(to), true, index)
+                    .await
+            } else {
+                backend.rename_entry(&from, &path(to), true).await
+            }
+            .unwrap();
             assert_eq!(outcome, RenameOutcome::KeptDestination);
             assert!(!link.is_symlink());
+            assert!(root.path().join(stored(to)).is_file());
             let outcome = backend
                 .rename_entry(&path(to), &path("moved"), false)
                 .await

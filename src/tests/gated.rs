@@ -189,9 +189,23 @@ impl<B: ShareBackend> ShareBackend for Gated<B> {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         let (handle, action) = self
             .gates
-            .around(Op::Open, path, self.inner.open(path, opts))
+            .around(
+                Op::Open,
+                path,
+                self.inner.open_with_mode(path, opts, metadata_only),
+            )
             .await?;
         Ok((self.wrap(handle, path), action))
     }
@@ -226,11 +240,23 @@ impl<B: ShareBackend> ShareBackend for Gated<B> {
         to: &SmbPath,
         replace_if_exists: bool,
     ) -> SmbResult<crate::RenameOutcome> {
+        self.rename_open_entry(from, to, replace_if_exists, 0).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
         self.gates
             .around(
                 Op::Rename,
                 from,
-                self.inner.rename_entry(from, to, replace_if_exists),
+                self.inner
+                    .rename_open_entry(from, to, replace_if_exists, expected_source_index),
             )
             .await
     }

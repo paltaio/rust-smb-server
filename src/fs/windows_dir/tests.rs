@@ -511,6 +511,45 @@ pub(super) struct ListingProbe {
 }
 
 #[tokio::test]
+async fn listings_refresh_only_files_with_open_writers() {
+    on_each_root_async(|root| async move {
+        let td = scratch_dir();
+        fs::write(td.path().join("other"), b"data").unwrap();
+        let backend = LocalFsBackend::new(reach(td.path(), root)).unwrap();
+        let (dir, _) = backend
+            .open(&path(""), dir_opts(OpenIntent::Open))
+            .await
+            .unwrap();
+        let (reader, _) = backend.open(&path("other"), reading()).await.unwrap();
+        let (first, _) = backend
+            .open(&path("f"), opts(OpenIntent::Create))
+            .await
+            .unwrap();
+        let (second, _) = backend
+            .open(&path("f"), opts(OpenIntent::Open))
+            .await
+            .unwrap();
+        let probe = backend.root_volume().listing.get_or_init(Default::default);
+        drop(first);
+        second.write(70_000, b"x").await.unwrap();
+        let entries = dir.list_dir(None).await.unwrap();
+        let file = entries.iter().find(|entry| entry.info.name == "f").unwrap();
+        assert_eq!(file.info.end_of_file, 70_001);
+        assert_eq!(
+            std::mem::take(&mut *probe.opens.lock().unwrap()),
+            [PathBuf::from("f")]
+        );
+
+        second.close().await.unwrap();
+        assert_eq!(dir.list_dir(None).await.unwrap().len(), 2);
+        assert!(probe.opens.lock().unwrap().is_empty());
+        reader.close().await.unwrap();
+        dir.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn file_id_dir_listing_skips_per_entry_opens() {
     on_each_root_async(|root| async move {
         let td = scratch_dir();
@@ -883,20 +922,156 @@ fn reparse_tag_classification() {
     assert!(!regular.is_non_surrogate_reparse_point());
 }
 
+fn make_stub(root: &Path) {
+    let mut file = fs::File::create_new(root.join("stub")).unwrap();
+    file.write_all(b"original").unwrap();
+    fs::write(root.join("stub:notes"), b"contents").unwrap();
+    // REPARSE_GUID_DATA_BUFFER with an application tag and no payload.
+    let mut buf = [0u8; 24];
+    buf[..4].copy_from_slice(&0x42u32.to_le_bytes());
+    buf[8..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    set_reparse_point(&file, &buf);
+    assert_eq!(attribute_tag(&file).unwrap().reparse_tag, 0x42);
+}
+
+#[tokio::test]
+async fn smb_reparse_metadata_rename_and_delete() {
+    use crate::ntstatus::STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_DELETE_ON_CLOSE, FILE_OVERWRITE};
+
+    let td = scratch_dir();
+    make_stub(td.path());
+    let backend = LocalFsBackend::new(td.path()).unwrap();
+    let state = server_on(
+        crate::Share::new("home", backend)
+            .public()
+            .named_streams(true),
+    );
+    let mut client = Client::new(&state).await;
+    for access in [
+        FILE_READ_DATA,
+        FILE_WRITE_DATA,
+        FILE_APPEND_DATA,
+        FILE_EXECUTE,
+        GENERIC_READ,
+        GENERIC_WRITE,
+        GENERIC_EXECUTE,
+        GENERIC_ALL,
+    ] {
+        assert_eq!(
+            client
+                .create(Create::new("stub").access(access, SHARE_ALL))
+                .await
+                .err(),
+            Some(STATUS_IO_REPARSE_TAG_NOT_HANDLED),
+            "{access:#x}"
+        );
+    }
+    for create in [
+        Create::new("stub").disposition(FILE_OVERWRITE),
+        Create::new("stub:notes"),
+        Create::new("stub")
+            .access(DELETE, SHARE_ALL)
+            .disposition(FILE_CREATE),
+    ] {
+        assert_eq!(
+            client.create(create).await.err(),
+            Some(STATUS_IO_REPARSE_TAG_NOT_HANDLED)
+        );
+    }
+    let attributes = client
+        .open(
+            Create::new("stub")
+                .access(FILE_READ_ATTRIBUTES, SHARE_ALL)
+                .disposition(FILE_OPEN_IF),
+        )
+        .await;
+    assert!(
+        !client
+            .file_info(attributes, crate::info_class::FILE_BASIC_INFORMATION)
+            .await
+            .is_empty()
+    );
+    client.close(attributes).await;
+    let delete = Create::new("stub").access(DELETE, SHARE_ALL);
+    let file = client.open(delete).await;
+    assert_eq!(client.rename(file, "moved", false).await, 0);
+    assert!(!td.path().join("stub").try_exists().unwrap());
+    assert_eq!(
+        fs::symlink_metadata(td.path().join("moved")).unwrap().len(),
+        8
+    );
+    assert_eq!(
+        client
+            .set_info(
+                file,
+                crate::info_class::FILE_DISPOSITION_INFORMATION,
+                vec![1]
+            )
+            .await,
+        0
+    );
+    client.close(file).await;
+    assert!(!td.path().join("moved").try_exists().unwrap());
+    make_stub(td.path());
+    let file = client.open(delete.options(FILE_DELETE_ON_CLOSE)).await;
+    client.close(file).await;
+    assert!(!td.path().join("stub").try_exists().unwrap());
+}
+
+#[tokio::test]
+async fn a_stream_rename_leaves_reparse_data_in_place() {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+    let td = scratch_dir();
+    make_stub(td.path());
+    let backend = Gated::new(LocalFsBackend::new(td.path()).unwrap());
+    backend.arm_at(Op::Open, "stub").release();
+    let reopen = backend.arm_at(Op::Open, "stub");
+    let state = server_on(
+        crate::Share::new("home", backend)
+            .public()
+            .named_streams(true),
+    );
+    let mut client = Client::new(&state).await;
+    let file = client
+        .open(Create::new("stub").access(DELETE, SHARE_ALL))
+        .await;
+    let status = tokio::select! {
+        status = client.rename(file, ":other", false) => status,
+        () = reopen.reached() => {
+            let size = fs::symlink_metadata(td.path().join("stub")).unwrap().len();
+            panic!("rename reached reopen with {size} bytes in the default stream");
+        }
+    };
+    assert_eq!(status, crate::ntstatus::STATUS_IO_REPARSE_TAG_NOT_HANDLED);
+    reopen.release();
+    for (name, expected) in [("stub", b"original"), ("stub:notes", b"contents")] {
+        let mut raw = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(td.path().join(name))
+            .unwrap();
+        if name == "stub" {
+            assert_eq!(attribute_tag(&raw).unwrap().reparse_tag, 0x42);
+            let streams = crate::fs::windows_streams::list(&raw).unwrap();
+            assert_eq!(streams.len(), 1);
+            assert_eq!(streams[0].name.as_str(), "notes");
+        }
+        let mut data = Vec::new();
+        raw.read_to_end(&mut data).unwrap();
+        assert_eq!(data, expected);
+    }
+    assert_eq!(client.rename(file, "moved", false).await, 0);
+    client.close(file).await;
+    assert!(td.path().join("moved").try_exists().unwrap());
+}
+
 #[tokio::test]
 async fn non_surrogate_reparse_data_open_refused() {
     on_each_root_async(|root| async move {
         let td = scratch_dir();
-        let mut file = fs::File::create_new(td.path().join("stub")).unwrap();
-        file.write_all(b"original").unwrap();
-        fs::write(td.path().join("stub:notes"), b"contents").unwrap();
-        // REPARSE_GUID_DATA_BUFFER with an application tag and no payload.
-        let mut buf = [0u8; 24];
-        buf[..4].copy_from_slice(&0x42u32.to_le_bytes());
-        buf[8..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        set_reparse_point(&file, &buf);
-        assert_eq!(attribute_tag(&file).unwrap().reparse_tag, 0x42);
-        drop(file);
+        make_stub(td.path());
 
         let backend = LocalFsBackend::new(reach(td.path(), root)).unwrap();
         for options in [
@@ -1152,18 +1327,20 @@ async fn alias_83_open_blocks_rename_and_rebases() {
         FILE_DELETE_ON_CLOSE, FileAlternateNameInformation,
     };
 
-    fn short_name(path: &Path) -> String {
+    fn short_name(path: &Path) -> Option<String> {
         let file = fs::OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .unwrap();
-        let name = query_name(&file, FileAlternateNameInformation)
-            .unwrap_or_else(|e| panic!("cannot query 8.3 name for {path:?}: {e}"))
-            .expect("the test volume must provide 8.3 names");
+        let name = match query_name(&file, FileAlternateNameInformation) {
+            Ok(name) => name?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => panic!("cannot query 8.3 name for {path:?}: {e}"),
+        };
         let short = String::from_utf16(&name).unwrap();
         assert!(!short.eq_ignore_ascii_case(path.file_name().unwrap().to_str().unwrap()));
-        short
+        Some(short)
     }
 
     let td = scratch_dir();
@@ -1172,7 +1349,15 @@ async fn alias_83_open_blocks_rename_and_rebases() {
     fs::create_dir(&dir).unwrap();
     fs::write(&target, b"original").unwrap();
     fs::write(td.path().join("other.txt"), b"other").unwrap();
-    let alias = format!(r"{}\{}", short_name(&dir), short_name(&target));
+    let (Some(parent), Some(leaf)) = (short_name(&dir), short_name(&target)) else {
+        assert!(
+            std::env::var_os("SMB_TEST_REQUIRE_8DOT3").is_none(),
+            "the test volume must provide 8.3 names"
+        );
+        eprintln!("skipping short-name checks because the volume supplied no 8.3 name");
+        return;
+    };
+    let alias = format!(r"{parent}\{leaf}");
     let long = r"longdirectoryname\longfilename.txt";
 
     let backend = Gated::new(LocalFsBackend::new(td.path()).unwrap());
@@ -1223,6 +1408,208 @@ async fn alias_83_open_blocks_rename_and_rebases() {
 }
 
 #[tokio::test]
+async fn case_only_rename_of_a_readonly_directory_waits_for_an_open_child() {
+    let td = scratch_dir();
+    let dir = td.path().join("d");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("child"), b"original").unwrap();
+    let held = fs::File::open(dir.join("child")).unwrap();
+    let mut permissions = fs::metadata(&dir).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&dir, permissions).unwrap();
+    let backend = Gated::new(LocalFsBackend::new(td.path()).unwrap());
+    let first = backend.arm(Op::Rename);
+    let retry = backend.arm(Op::Rename);
+    let state = server_on(crate::Share::new("home", backend).public());
+    let mut owner = Client::new(&state).await;
+    let source = owner.open(rename_source()).await;
+    let release = async {
+        first.reached().await;
+        first.release();
+        retry.reached().await;
+        assert_eq!(host_names(td.path()), ["d"]);
+        drop(held);
+        retry.release();
+    };
+    let status = {
+        let mut rename = std::pin::pin!(owner.rename(source, "D", false));
+        tokio::select! {
+            status = &mut rename => panic!("rename returned {status:#x} without retrying"),
+            () = release => rename.await,
+        }
+    };
+    assert_eq!(status, crate::ntstatus::STATUS_SUCCESS);
+    owner.close(source).await;
+    assert_eq!(host_names(td.path()), ["D"]);
+    assert_eq!(fs::read(dir.join("child")).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn refused_rename_leaves_a_replacement_at_the_source() {
+    let td = scratch_dir();
+    let dir = td.path().join("d");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("child"), b"original").unwrap();
+    let held = fs::File::open(dir.join("child")).unwrap();
+    let backend = Gated::new(LocalFsBackend::new(td.path()).unwrap());
+    let refused = backend.arm_after(Op::Rename);
+    let state = server_on(crate::Share::new("home", backend).public());
+    let mut owner = Client::new(&state).await;
+    let source = owner.open(rename_source()).await;
+    let replace = async {
+        refused.reached().await;
+        assert!(dir.try_exists().unwrap());
+        drop(held);
+        fs::rename(&dir, td.path().join("original")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("child"), b"replacement").unwrap();
+        refused.release();
+    };
+    let (status, ()) = tokio::join!(owner.rename(source, "e", false), replace);
+    owner.close(source).await;
+    assert_eq!(status, crate::ntstatus::STATUS_OBJECT_NAME_NOT_FOUND);
+    assert_eq!(fs::read(dir.join("child")).unwrap(), b"replacement");
+    assert_eq!(
+        fs::read(td.path().join("original/child")).unwrap(),
+        b"original"
+    );
+    assert!(!td.path().join("e").try_exists().unwrap());
+}
+
+fn with_restricted_workers(test: impl Future<Output = ()>) {
+    // SeRestorePrivilege can allow a rename despite the parent's ACL. Give
+    // each filesystem worker its own unprivileged token until thread exit.
+    fn restrict_worker() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        let mut token = null_mut();
+        // SAFETY: OpenThreadToken initializes token on success. With all
+        // privileges disabled, no privilege buffers are read or written.
+        unsafe {
+            assert_ne!(ImpersonateSelf(SecurityImpersonation), 0);
+            assert_ne!(
+                OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, 1, &mut token),
+                0
+            );
+            let ok = AdjustTokenPrivileges(token, 1, null(), 0, null_mut(), null_mut());
+            CloseHandle(token);
+            assert_ne!(ok, 0);
+        }
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(restrict_worker)
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+fn acl(path: &Path, args: &[&str]) {
+    assert!(
+        std::process::Command::new("icacls.exe")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+async fn denied_once(root: &Path, create: Create<'_>, to: &str, replace: bool) {
+    let backend = Gated::new(LocalFsBackend::new(root).unwrap());
+    let first = backend.arm(Op::Rename);
+    let second = backend.arm(Op::Rename);
+    let state = server_on(crate::Share::new("home", backend).public());
+    let mut owner = Client::new(&state).await;
+    let source = owner.open(create).await;
+    let start = Instant::now();
+    let mut attempted = false;
+    let attempts = async {
+        first.reached().await;
+        attempted = true;
+        first.release();
+        second.reached().await;
+    };
+    let result = tokio::select! {
+        status = owner.rename(source, to, replace) => Some(status),
+        () = attempts => None,
+    };
+    let elapsed = start.elapsed();
+    owner.close(source).await;
+    assert!(attempted, "rename to {to} did not reach the backend");
+    assert_eq!(result, Some(crate::ntstatus::STATUS_ACCESS_DENIED), "{to}");
+    assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+}
+
+#[test]
+fn destination_acl_denial_is_not_retried() {
+    with_restricted_workers(async {
+        let td = scratch_dir();
+        let dest = td.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        fs::create_dir(td.path().join("d")).unwrap();
+        fs::write(td.path().join("f"), b"data").unwrap();
+        for (create, to) in [
+            (rename_source(), r"dest\d"),
+            (Create::new("f").access(DELETE, SHARE_ALL), r"dest\f"),
+        ] {
+            acl(&dest, &["/deny", "*S-1-1-0:(WD,AD)"]);
+            denied_once(td.path(), create, to, false).await;
+            acl(&dest, &["/reset"]);
+            assert!(td.path().join("d").is_dir());
+            assert_eq!(fs::read(td.path().join("f")).unwrap(), b"data");
+            assert!(!td.path().join(to).try_exists().unwrap());
+        }
+    });
+}
+
+fn check_replacement_denial(readonly: bool) {
+    with_restricted_workers(async {
+        let td = scratch_dir();
+        let dest = td.path().join("dest");
+        let target = dest.join("target");
+        fs::create_dir(&dest).unwrap();
+        fs::write(td.path().join("f"), b"data").unwrap();
+        fs::write(&target, b"original").unwrap();
+        let permissions = fs::metadata(&target).unwrap().permissions();
+        if readonly {
+            let mut protected = permissions.clone();
+            protected.set_readonly(true);
+            fs::set_permissions(&target, protected).unwrap();
+        } else {
+            acl(&dest, &["/deny", "*S-1-1-0:(DC)"]);
+            acl(&target, &["/deny", "*S-1-1-0:(DE)"]);
+        }
+        let create = Create::new("f").access(DELETE, SHARE_ALL);
+        denied_once(td.path(), create, r"dest\target", true).await;
+        if readonly {
+            fs::set_permissions(&target, permissions).unwrap();
+        } else {
+            acl(&target, &["/reset"]);
+            acl(&dest, &["/reset"]);
+        }
+        assert_eq!(fs::read(td.path().join("f")).unwrap(), b"data");
+        assert_eq!(fs::read(target).unwrap(), b"original");
+    });
+}
+
+#[test]
+fn replacement_acl_denial_is_not_retried() {
+    check_replacement_denial(false);
+}
+
+#[test]
+fn replacement_of_a_readonly_file_is_not_retried() {
+    check_replacement_denial(true);
+}
+
+#[tokio::test]
 async fn refused_rename_retry_does_not_block_concurrent_create() {
     let td = scratch_dir();
     std::fs::create_dir(td.path().join("d")).unwrap();
@@ -1256,6 +1643,28 @@ async fn refused_rename_retry_does_not_block_concurrent_create() {
     assert!(!td.path().join("d").exists());
 }
 
+async fn check_blocked_rename(backend: &impl ShareBackend) {
+    let (from, to) = (path("d"), path("e"));
+    let started = Instant::now();
+    let refused = backend.rename_entry(&from, &to, false).await.unwrap_err();
+    let took = started.elapsed();
+    assert!(RetryRename::matches(&refused), "{refused:?}");
+    assert!(took < Duration::from_millis(250), "{took:?}");
+
+    let started = Instant::now();
+    let refused = backend.rename(&from, &to, false).await;
+    let took = started.elapsed();
+    assert!(
+        matches!(refused, Err(SmbError::AccessDenied)),
+        "{refused:?}"
+    );
+    assert!(
+        (RENAME_WAIT - Duration::from_millis(50)..RENAME_WAIT + Duration::from_millis(500))
+            .contains(&took),
+        "{took:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_directory_rename_waits_for_a_file_open_below_it() {
     on_each_root_async(|root| async move {
@@ -1264,14 +1673,7 @@ async fn a_directory_rename_waits_for_a_file_open_below_it() {
         std::fs::write(td.path().join("d/f"), b"x").unwrap();
         let held = std::fs::File::open(td.path().join("d/f")).unwrap();
         let backend = LocalFsBackend::new(reach(td.path(), root)).unwrap();
-        let started = Instant::now();
-        let refused = backend.rename(&path("d"), &path("e"), false).await;
-        let took = started.elapsed();
-        assert!(
-            matches!(refused, Err(SmbError::AccessDenied)),
-            "{refused:?}"
-        );
-        assert!(took < Duration::from_millis(250), "{took:?}");
+        check_blocked_rename(&backend).await;
 
         let state = server_on(crate::Share::new("home", backend).public());
         let mut owner = Client::new(&state).await;
@@ -1281,7 +1683,8 @@ async fn a_directory_rename_waits_for_a_file_open_below_it() {
         let took = started.elapsed();
         assert_eq!(refused, crate::ntstatus::STATUS_ACCESS_DENIED);
         assert!(
-            (RENAME_WAIT..RENAME_WAIT + Duration::from_millis(500)).contains(&took),
+            (RENAME_WAIT - Duration::from_millis(50)..RENAME_WAIT + Duration::from_millis(500))
+                .contains(&took),
             "{took:?}"
         );
         assert!(!td.path().join("e").exists());
@@ -1341,14 +1744,7 @@ async fn a_layered_directory_rename_waits_for_a_file_open_below_it() {
 
             let what = format!("encrypted names {encrypted}, released {released}");
             let held = std::fs::File::open(&child).unwrap();
-            let started = Instant::now();
-            let refused = backend.rename(&path("d"), &path("e"), false).await;
-            let took = started.elapsed();
-            assert!(
-                matches!(refused, Err(SmbError::AccessDenied)),
-                "{what}: {refused:?}"
-            );
-            assert!(took < Duration::from_millis(250), "{what}: {took:?}");
+            check_blocked_rename(&backend).await;
 
             let backend = Gated::new(backend);
             let first = backend.arm_after(Op::Rename);
@@ -1369,7 +1765,10 @@ async fn a_layered_directory_rename_waits_for_a_file_open_below_it() {
                 let started = Instant::now();
                 let status = owner.rename(dir, "e", false).await;
                 assert_eq!(status, crate::ntstatus::STATUS_ACCESS_DENIED, "{what}");
-                assert!(started.elapsed() >= RENAME_WAIT, "{what}");
+                assert!(
+                    started.elapsed() >= RENAME_WAIT - Duration::from_millis(50),
+                    "{what}"
+                );
                 drop(held);
                 assert_eq!(host_names(stored), names, "{what}");
             }

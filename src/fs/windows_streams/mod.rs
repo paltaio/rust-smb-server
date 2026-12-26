@@ -36,7 +36,7 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use super::dir::{Dir, Metadata, OpenOptions as DirOpenOptions};
 use super::local::{
     file_index, file_info_from_metadata, file_key, host_file_times, io_to_smb, join_to_io,
-    link_count, set_host_attributes,
+    link_count, set_host_attributes, special_file,
 };
 use super::volume::volume_of;
 use super::windows_dir::{
@@ -657,7 +657,10 @@ impl Place {
         replace: bool,
     ) -> SmbResult<()> {
         spawn_blocking(move || -> io::Result<()> {
-            let (base, _) = self.base(&rel, id)?;
+            let (base, md) = self.base(&rel, id)?;
+            if (from.is_none() || to.is_none()) && md.file_type().is_non_surrogate_reparse_point() {
+                return Err(special_file());
+            }
             // ReFS refuses stream renames itself, with
             // STATUS_INVALID_PARAMETER or STATUS_OBJECT_TYPE_MISMATCH.
             if self.volume.refs {

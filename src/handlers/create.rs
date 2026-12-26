@@ -365,6 +365,7 @@ struct CreateArgs {
     /// FILE_NO_EA_KNOWLEDGE on a share with extended attributes, on an
     /// open of a file's default stream or of a directory.
     no_ea_knowledge: bool,
+    metadata_only: bool,
     opts: OpenOptions,
     sharing: Sharing,
     queries: ContextQueries,
@@ -546,6 +547,10 @@ impl CreateArgs {
             warn!(path = %path, "requested access exceeds tree access");
             return Err(ntstatus::STATUS_ACCESS_DENIED);
         };
+        let metadata_only =
+            open_access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE) == 0
+                && matches!(req.create_disposition, FILE_OPEN | FILE_OPEN_IF)
+                && named.is_none();
         if options & FILE_NO_INTERMEDIATE_BUFFERING != 0 {
             open_access &= !FILE_APPEND_DATA;
         }
@@ -617,6 +622,7 @@ impl CreateArgs {
             eas,
             stream_exta,
             no_ea_knowledge,
+            metadata_only,
             opts,
             sharing: Sharing {
                 access: open_access,
@@ -649,6 +655,7 @@ impl CreateArgs {
             eas: Ok(Vec::new()),
             stream_exta: false,
             no_ea_knowledge: false,
+            metadata_only: false,
             opts: OpenOptions {
                 read: !stream.write,
                 write: stream.write,
@@ -1247,7 +1254,7 @@ async fn attempt(
                         match open_reported(
                             &share,
                             &link,
-                            stream,
+                            args,
                             create,
                             false,
                             None,
@@ -1309,7 +1316,7 @@ async fn attempt(
         None => match open_reported(
             &share,
             &link,
-            stream,
+            args,
             args.opts,
             replaced.is_some(),
             reserved.as_ref(),
@@ -1615,13 +1622,14 @@ async fn attempt(
 async fn open_reported(
     share: &ShareBindings,
     link: &LinkPath,
-    stream: Option<&StreamName>,
+    args: &CreateArgs,
     opts: OpenOptions,
     eas_replaced: bool,
     reserved: Option<&FileRef>,
     claim: Option<&CreateClaim<'_>>,
 ) -> Result<(Box<dyn Handle>, OpenAction, bool), Failed> {
     let path = &link.path;
+    let stream = args.stream.as_ref();
     let names = if opts.directory {
         FILE_NOTIFY_CHANGE_DIR_NAME
     } else {
@@ -1650,7 +1658,7 @@ async fn open_reported(
             Some(file) => Some(file.time_lock().write().await),
             None => None,
         };
-        backend_open(share, link, stream, opts, claim).await
+        backend_open(share, link, stream, opts, args.metadata_only, claim).await
     };
     let action = opened.as_ref().ok().map(|(_, action)| *action);
     if opened.is_ok()
@@ -1801,12 +1809,13 @@ async fn backend_open(
     link: &LinkPath,
     stream: Option<&StreamName>,
     opts: OpenOptions,
+    metadata_only: bool,
     claim: Option<&CreateClaim<'_>>,
 ) -> (bool, Result<(Box<dyn Handle>, OpenAction), Failed>) {
     let path = &link.path;
     let backend = share.backend.as_ref();
     let Some(stream) = stream else {
-        let opened = backend.open(path, opts).await;
+        let opened = backend.open_with_mode(path, opts, metadata_only).await;
         // The host may deny write access before we can check delete-on-close.
         if matches!(opened, Err(SmbError::AccessDenied))
             && opts.delete_on_close
@@ -1930,7 +1939,7 @@ async fn open_if_read_only(
         write: false,
         ..args.opts
     };
-    let (handle, _) = match backend_open(share, link, args.stream.as_ref(), opts, None)
+    let (handle, _) = match backend_open(share, link, args.stream.as_ref(), opts, false, None)
         .await
         .1
     {
@@ -2063,9 +2072,13 @@ async fn probe_existing(
         write_attributes: false,
         ..probe
     };
-    let mut opened = backend_open(share, link, stream, read_only, None).await.1;
+    let mut opened = backend_open(share, link, stream, read_only, false, None)
+        .await
+        .1;
     if matches!(opened, Err(ref e) if !e.is_missing()) && probe.write {
-        opened = backend_open(share, link, stream, probe, None).await.1;
+        opened = backend_open(share, link, stream, probe, false, None)
+            .await
+            .1;
     }
     opened.map(|(handle, _)| handle)
 }
@@ -2427,6 +2440,16 @@ mod tests {
             path: &SmbPath,
             opts: OpenOptions,
         ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+            self.open_with_mode(path, opts, false).await
+        }
+
+        #[doc(hidden)]
+        async fn open_with_mode(
+            &self,
+            path: &SmbPath,
+            opts: OpenOptions,
+            metadata_only: bool,
+        ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
             if matches!(
                 opts.intent,
                 OpenIntent::Truncate | OpenIntent::OverwriteOrCreate
@@ -2434,7 +2457,7 @@ mod tests {
                 self.waiting.notify_one();
                 self.go.acquire().await.expect("gate").forget();
             }
-            self.inner.open(path, opts).await
+            self.inner.open_with_mode(path, opts, metadata_only).await
         }
 
         async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
@@ -2447,6 +2470,19 @@ mod tests {
 
         async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
             self.inner.rename(from, to, replace).await
+        }
+
+        #[doc(hidden)]
+        async fn rename_open_entry(
+            &self,
+            from: &SmbPath,
+            to: &SmbPath,
+            replace: bool,
+            expected_source_index: u64,
+        ) -> SmbResult<crate::RenameOutcome> {
+            self.inner
+                .rename_open_entry(from, to, replace, expected_source_index)
+                .await
         }
 
         fn capabilities(&self) -> BackendCapabilities {
@@ -2840,7 +2876,17 @@ mod tests {
             path: &SmbPath,
             opts: OpenOptions,
         ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-            self.0.open(path, opts).await
+            self.open_with_mode(path, opts, false).await
+        }
+
+        #[doc(hidden)]
+        async fn open_with_mode(
+            &self,
+            path: &SmbPath,
+            opts: OpenOptions,
+            metadata_only: bool,
+        ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+            self.0.open_with_mode(path, opts, metadata_only).await
         }
 
         async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
@@ -2853,6 +2899,19 @@ mod tests {
 
         async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
             self.0.rename(from, to, replace).await
+        }
+
+        #[doc(hidden)]
+        async fn rename_open_entry(
+            &self,
+            from: &SmbPath,
+            to: &SmbPath,
+            replace: bool,
+            expected_source_index: u64,
+        ) -> SmbResult<crate::RenameOutcome> {
+            self.0
+                .rename_open_entry(from, to, replace, expected_source_index)
+                .await
         }
 
         fn capabilities(&self) -> BackendCapabilities {
@@ -2888,7 +2947,7 @@ mod tests {
         let link = LinkPath::from(&path);
         let open = || async {
             let claim = share.files.begin_create(&link);
-            backend_open(&share, &link, Some(&stream), opts, Some(&claim)).await
+            backend_open(&share, &link, Some(&stream), opts, false, Some(&claim)).await
         };
         let (created, opened) = open().await;
         assert!(!created);

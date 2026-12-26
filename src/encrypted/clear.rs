@@ -58,13 +58,23 @@ fn inner_options(opts: OpenOptions) -> OpenOptions {
 }
 
 impl<B: ShareBackend> EncryptedBackend<B> {
+    #[cfg(test)]
+    pub(super) async fn open_handle(&self, path: &SmbPath, opts: OpenOptions) -> OpenResult<B> {
+        self.open_handle_with_mode(path, opts, false).await
+    }
+
     /// Opens or creates `path`. The call holds the tree lock shared from here
     /// to the end, and nothing below it takes the lock again.
-    pub(super) async fn open_handle(&self, path: &SmbPath, opts: OpenOptions) -> OpenResult<B> {
+    pub(super) async fn open_handle_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> OpenResult<B> {
         let encrypt_names = self.shared.settings.encrypt_names;
         if encrypt_names && let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
             let _tree = self.shared.locks.tree.read().await;
-            return self.open_entry(&parent, name, opts).await;
+            return self.open_entry(&parent, name, opts, metadata_only).await;
         }
         let names = self.shared.name_match();
         if !encrypt_names && is_marker(path, names) {
@@ -78,7 +88,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             .parent()
             .map(|parent| self.shared.locks.directory(path_key(&parent, names)));
         let _held = acquire_some(dir.as_deref(), |dir| dir.acquire(creates(opts.intent))).await;
-        self.open_at(path, opts, names).await
+        self.open_at(path, opts, names, metadata_only).await
     }
 
     /// Opens the entry at the stored path `path`, whose directory lock the
@@ -88,11 +98,12 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         path: &SmbPath,
         opts: OpenOptions,
         names: NameMatch,
+        metadata_only: bool,
     ) -> OpenResult<B> {
         if !path.is_root() && truncates(opts.intent) {
             return self.overwrite(path, opts, names).await;
         }
-        self.open_new(path, opts, names).await
+        self.open_new(path, opts, names, metadata_only).await
     }
 
     /// Opens the entry at the stored path `path` in the inner backend as
@@ -102,8 +113,13 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         path: &SmbPath,
         opts: OpenOptions,
         names: NameMatch,
+        metadata_only: bool,
     ) -> OpenResult<B> {
-        let (inner, action) = self.shared.inner.open(path, inner_options(opts)).await?;
+        let (inner, action) = self
+            .shared
+            .inner
+            .open_with_mode(path, inner_options(opts), metadata_only)
+            .await?;
         let handle = self.wrap(inner, path, action, names).await?;
         Ok((handle, action))
     }
@@ -127,7 +143,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         let check = match inner.open(path, existing).await {
             Ok((check, _)) => check,
             Err(SmbError::NotFound) if opts.intent == OpenIntent::OverwriteOrCreate => {
-                return self.open_new(path, opts, names).await;
+                return self.open_new(path, opts, names, false).await;
             }
             Err(error) => return Err(error),
         };
@@ -234,6 +250,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         from: &SmbPath,
         to: &SmbPath,
         replace_if_exists: bool,
+        expected_source_index: u64,
     ) -> SmbResult<RenameOutcome> {
         let (Some(from_parent), Some(from_name), Some(to_parent), Some(to_name)) =
             (from.parent(), from.file_name(), to.parent(), to.file_name())
@@ -249,6 +266,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
                     &to_parent,
                     to_name,
                     replace_if_exists,
+                    expected_source_index,
                 )
                 .await;
         }
@@ -263,7 +281,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         let outcome = self
             .shared
             .inner
-            .rename_entry(from, to, replace_if_exists)
+            .rename_open_entry(from, to, replace_if_exists, expected_source_index)
             .await?;
         self.shared.nodes.renamed(from, to, names);
         Ok(outcome)

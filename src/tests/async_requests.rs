@@ -716,6 +716,16 @@ impl crate::ShareBackend for LateFile {
         path: &crate::SmbPath,
         opts: crate::OpenOptions,
     ) -> crate::SmbResult<(Box<dyn crate::Handle>, crate::OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &crate::SmbPath,
+        opts: crate::OpenOptions,
+        metadata_only: bool,
+    ) -> crate::SmbResult<(Box<dyn crate::Handle>, crate::OpenAction)> {
         let miss = opts.intent == crate::OpenIntent::Open
             && self
                 .misses
@@ -728,7 +738,7 @@ impl crate::ShareBackend for LateFile {
         if miss {
             return Err(crate::SmbError::NotFound);
         }
-        self.inner.open(path, opts).await
+        self.inner.open_with_mode(path, opts, metadata_only).await
     }
 
     async fn can_delete(&self, path: &crate::SmbPath) -> crate::SmbResult<()> {
@@ -746,6 +756,19 @@ impl crate::ShareBackend for LateFile {
         replace: bool,
     ) -> crate::SmbResult<()> {
         self.inner.rename(from, to, replace).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &crate::SmbPath,
+        to: &crate::SmbPath,
+        replace: bool,
+        expected_source_index: u64,
+    ) -> crate::SmbResult<crate::RenameOutcome> {
+        self.inner
+            .rename_open_entry(from, to, replace, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> crate::BackendCapabilities {

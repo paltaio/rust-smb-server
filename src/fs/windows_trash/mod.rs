@@ -89,7 +89,18 @@ impl Trash {
     /// file. Once it returns Ok, the name is gone from its directory and
     /// free to be made again, whatever handles of the entry stay open.
     pub(super) fn remove(&self, root: &Dir, rel: &Path, is_dir: bool) -> io::Result<()> {
+        self.remove_checked(root, rel, is_dir, None)
+    }
+
+    pub(super) fn remove_checked(
+        &self,
+        root: &Dir,
+        rel: &Path,
+        is_dir: bool,
+        expected: Option<(u64, u64)>,
+    ) -> io::Result<()> {
         let removal = root.open_removal(rel, is_dir)?;
+        removal.check_identity(expected)?;
         if !self.posix_refused.load(Ordering::Relaxed) {
             match removal.delete_posix() {
                 Ok(()) => return Ok(()),

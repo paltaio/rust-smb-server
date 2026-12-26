@@ -20,6 +20,8 @@
 //! - On Windows, directory handles share delete access, so a client can
 //!   rename or delete a directory it or another client has open.
 
+#[cfg(unix)]
+use std::fs::File as LocalFile;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +42,8 @@ use crate::path::{SmbPath, same_path};
 use crate::stream::StreamName;
 use crate::utils::{FILETIME_OFFSET, system_time_to_filetime};
 
+#[cfg(windows)]
+use super::dir::File as LocalFile;
 use super::dir::{Dir, Metadata, OpenOptions as DirOpenOptions, ambient_authority};
 use super::volume;
 use crate::backend::VolumeInfo;
@@ -1140,10 +1144,7 @@ fn local_handle(handle: &dyn Handle) -> Option<&LocalHandle> {
 /// source no `LocalFsBackend` gave is on another device; a destination of a
 /// read-only backend is refused.
 #[cfg(any(target_os = "linux", windows))]
-fn local_files(
-    src: &dyn Handle,
-    dst: &dyn Handle,
-) -> SmbResult<(Arc<std::fs::File>, Arc<std::fs::File>)> {
+fn local_files(src: &dyn Handle, dst: &dyn Handle) -> SmbResult<(Arc<LocalFile>, Arc<LocalFile>)> {
     let Some(LocalHandle::File {
         file: dst,
         read_only,
@@ -1474,8 +1475,8 @@ fn is_dir_entry(md: &Metadata) -> bool {
     }
 }
 
-/// Windows opens reparse points and entries without a file ID. If the open
-/// fails, the entry still has the metadata from the directory scan.
+/// Windows opens reparse points, entries without a file ID and files open
+/// for writing. If the open fails, the directory scan still supplies metadata.
 #[cfg_attr(unix, expect(unused_variables, reason = "dir is used on Windows only"))]
 fn entry_metadata(dir: &Dir, entry: &super::dir::DirEntry) -> io::Result<Metadata> {
     #[cfg(unix)]
@@ -1485,7 +1486,7 @@ fn entry_metadata(dir: &Dir, entry: &super::dir::DirEntry) -> io::Result<Metadat
     #[cfg(windows)]
     {
         let md = entry.metadata()?;
-        if md.file_index().is_some() {
+        if md.file_index().is_some() && !dir.has_writer(entry) {
             return Ok(md);
         }
         Ok(dir.symlink_metadata(entry.file_name()).unwrap_or(md))
@@ -1499,7 +1500,12 @@ fn entry_metadata(dir: &Dir, entry: &super::dir::DirEntry) -> io::Result<Metadat
     unix,
     expect(unused_variables, reason = "write_attributes is used on Windows only")
 )]
-fn open_dir_handle(root: &Dir, rel: &Path, write_attributes: bool) -> io::Result<Dir> {
+fn open_dir_handle(
+    root: &Dir,
+    rel: &Path,
+    write_attributes: bool,
+    metadata_only: bool,
+) -> io::Result<Dir> {
     #[cfg(unix)]
     {
         root.open_dir(rel)
@@ -1512,7 +1518,9 @@ fn open_dir_handle(root: &Dir, rel: &Path, write_attributes: bool) -> io::Result
 
         let mut opts = DirOpenOptions::new();
         opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-        if write_attributes {
+        if metadata_only {
+            opts.access_mode(attribute_access(write_attributes));
+        } else if write_attributes {
             opts.access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES);
         }
         root.open_dir(rel, &opts)
@@ -2161,16 +2169,21 @@ type OpenStreamsOf = ();
 
 /// What the extended attribute calls of a handle work on.
 enum EaTarget {
-    File(Arc<std::fs::File>),
+    File(Arc<LocalFile>),
     Dir(Arc<Dir>),
 }
 
 impl EaTarget {
     /// A file handle on it; a directory is opened again for one.
-    fn file(&self) -> io::Result<Arc<std::fs::File>> {
+    fn file(&self) -> io::Result<Arc<LocalFile>> {
         match self {
             EaTarget::File(file) => Ok(Arc::clone(file)),
-            EaTarget::Dir(dir) => dir_as_file(dir).map(Arc::new),
+            EaTarget::Dir(dir) => {
+                let file = dir_as_file(dir)?;
+                #[cfg(windows)]
+                let file = LocalFile::from(file);
+                Ok(Arc::new(file))
+            }
         }
     }
 }
@@ -2242,6 +2255,7 @@ impl LocalFsBackend {
         path: &SmbPath,
         located: Located,
         opts: OpenOptions,
+        metadata_only: bool,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         // 1. Read-only check: any open that requests creation, write access,
         //    truncation, or overwrite is rejected up front. Pure read opens
@@ -2272,7 +2286,13 @@ impl LocalFsBackend {
             .map_err(io_to_smb)?
             .map_err(io_to_smb)?
         };
-        if existing.is_some_and(|ty| is_special(&ty)) {
+        let special = existing.is_some_and(|ty| is_special(&ty));
+        if special
+            && !(cfg!(windows)
+                && metadata_only
+                && !opts.write
+                && matches!(opts.intent, OpenIntent::Open | OpenIntent::OpenOrCreate))
+        {
             return Err(SmbError::SpecialFile);
         }
 
@@ -2314,7 +2334,7 @@ impl LocalFsBackend {
                         return Err(io::Error::from(io::ErrorKind::InvalidInput));
                     }
                 };
-                let dir = open_dir_handle(&root, &rel, write_attributes)?;
+                let dir = open_dir_handle(&root, &rel, write_attributes, special)?;
                 at.verify(&dir)?;
                 #[cfg(target_os = "linux")]
                 let dir = {
@@ -2367,21 +2387,37 @@ impl LocalFsBackend {
                 located.verify(&file)?;
                 return Ok((file, action));
             }
+            #[cfg(windows)]
+            if special {
+                let mut options = DirOpenOptions::new();
+                options.access_mode(attribute_access(write_attributes));
+                let file = root.open_with(&rel, &options)?;
+                located.verify(&file)?;
+                return Ok((file, OpenAction::Opened));
+            }
             let (file, action) = open_file(&root, &rel, opts)?;
             located.verify(&file)?;
-            Ok::<_, io::Error>((file.into_std(), action))
+            #[cfg(unix)]
+            let file = file.into_std();
+            #[cfg(windows)]
+            let file = if writes(&opts) {
+                file.track_writer(&root)?
+            } else {
+                file
+            };
+            Ok::<_, io::Error>((file, action))
         })
         .await
         .map_err(join_to_io)
         .map_err(io_to_smb)?;
         #[cfg(windows)]
         let opened = self.discard_collided(&at, false, opened).await;
-        let (std_file, action) = opened.map_err(open_to_smb)?;
+        let (file, action) = opened.map_err(open_to_smb)?;
 
         let handle: Box<dyn Handle> = Box::new(LocalHandle::File {
             name: file_name_for(path),
             root_dev: self.root_dev,
-            file: Arc::new(std_file),
+            file: Arc::new(file),
             read_only,
             eas: self.eas,
             #[cfg(target_os = "linux")]
@@ -2391,6 +2427,12 @@ impl LocalFsBackend {
         });
         Ok((handle, action))
     }
+}
+
+#[cfg(windows)]
+fn attribute_access(write: bool) -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES};
+    FILE_READ_ATTRIBUTES | if write { FILE_WRITE_ATTRIBUTES } else { 0 }
 }
 
 /// Entries refused before opening, including for an exclusive create
@@ -2739,6 +2781,16 @@ impl ShareBackend for LocalFsBackend {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         let refused = match opts.intent {
             OpenIntent::Open | OpenIntent::Truncate => SmbError::NotFound,
             _ => SmbError::AccessDenied,
@@ -2758,7 +2810,7 @@ impl ShareBackend for LocalFsBackend {
             if let Some(f) = &self.after_locate {
                 f();
             }
-            match self.open_entry(path, located, opts).await {
+            match self.open_entry(path, located, opts, metadata_only).await {
                 // The last name changed after it was looked up.
                 Err(SmbError::Io(e)) if is_changed(&e) && tries == 0 => tries += 1,
                 Err(SmbError::Io(e)) if is_changed(&e) => break Err(SmbError::NotFound),
@@ -2802,7 +2854,7 @@ impl ShareBackend for LocalFsBackend {
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
-        crate::backend::rename_result(self.rename_entry(from, to, replace_if_exists).await)
+        crate::backend::rename_with_retry(self, from, to, replace_if_exists).await
     }
 
     async fn rename_entry(
@@ -2810,6 +2862,17 @@ impl ShareBackend for LocalFsBackend {
         from: &SmbPath,
         to: &SmbPath,
         replace_if_exists: bool,
+    ) -> SmbResult<RenameOutcome> {
+        self.rename_open_entry(from, to, replace_if_exists, 0).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
     ) -> SmbResult<RenameOutcome> {
         if self.read_only {
             return Err(SmbError::AccessDenied);
@@ -2858,20 +2921,28 @@ impl ShareBackend for LocalFsBackend {
         // On Windows the target of a case-only rename is the source itself,
         // and a stat of it would open it under the target's spelling.
         let target_checked = !(cfg!(windows) && same_name);
+        let root_dev = self.root_dev;
         #[cfg(all(test, target_os = "linux"))]
         let after_locate = self.after_locate.clone();
 
         let result = spawn_blocking(move || -> io::Result<RenameOutcome> {
             let from_md = root.symlink_metadata(&from)?;
+            let from_key = file_key(&from_md);
+            if expected_source_index != 0 && file_index(root_dev, from_key) != expected_source_index
+            {
+                return Err(io::ErrorKind::NotFound.into());
+            }
             let to_md = if target_checked {
                 to_root.symlink_metadata(&to_path)
             } else {
                 Err(io::ErrorKind::NotFound.into())
             };
+            #[cfg(unix)]
             let rename = || root.rename(&from, &to_root, &to_path);
+            #[cfg(windows)]
+            let rename = || root.rename_checked(&from, &to_root, &to_path, from_key);
             match to_md {
                 Ok(to_md) => {
-                    let from_key = file_key(&from_md);
                     let same_file = from_key.is_some() && from_key == file_key(&to_md);
                     // Different parent spellings can reach the same directory.
                     let same_name = same_name
@@ -2911,7 +2982,7 @@ impl ShareBackend for LocalFsBackend {
                                 return Err(io::ErrorKind::NotFound.into());
                             }
                             #[cfg(windows)]
-                            trash.remove(&root, &from, is_dir_entry(&from_md))?;
+                            trash.remove_checked(&root, &from, is_dir_entry(&from_md), from_key)?;
                             #[cfg(unix)]
                             root.remove_file(&from)?;
                             return Ok(RenameOutcome::KeptDestination);
@@ -2923,7 +2994,7 @@ impl ShareBackend for LocalFsBackend {
                     // single entry and goes through the rename.
                     if same_file && !same_name && link_count(&from_md) > Some(1) {
                         #[cfg(windows)]
-                        trash.remove(&root, &from, false)?;
+                        trash.remove_checked(&root, &from, false, from_key)?;
                         #[cfg(unix)]
                         root.remove_file(&from)?;
                         return Ok(RenameOutcome::KeptDestination);
@@ -3199,7 +3270,7 @@ enum LocalHandle {
     File {
         name: String,
         root_dev: Option<u64>,
-        file: Arc<std::fs::File>,
+        file: Arc<LocalFile>,
         read_only: bool,
         /// The share stores extended attributes.
         eas: bool,

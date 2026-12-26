@@ -5,7 +5,8 @@
 //! through validated `SmbPath`s and the small structs below.
 
 use async_trait::async_trait;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+use tokio::time::Instant;
 
 use crate::ea::Ea;
 use crate::error::{SmbError, SmbResult};
@@ -326,6 +327,30 @@ impl RetryRename {
     }
 }
 
+/// Direct callers can wait here. SET_INFO calls `rename_open_entry` once
+/// per attempt and releases the share lock before waiting.
+#[cfg(any(feature = "localfs", feature = "encryption"))]
+pub(crate) async fn rename_with_retry(
+    backend: &impl ShareBackend,
+    from: &SmbPath,
+    to: &SmbPath,
+    replace_if_exists: bool,
+) -> SmbResult<()> {
+    let mut wait = RenameWait::default();
+    loop {
+        let result = backend.rename_entry(from, to, replace_if_exists).await;
+        if result.as_ref().is_err_and(RetryRename::matches)
+            && let Some(pause) = wait.pause()
+        {
+            tokio::time::sleep(pause).await;
+            if !wait.expired() {
+                continue;
+            }
+        }
+        return rename_result(result);
+    }
+}
+
 #[cfg(any(feature = "localfs", feature = "encryption", test))]
 pub(crate) fn rename_result(result: SmbResult<RenameOutcome>) -> SmbResult<()> {
     match result {
@@ -344,8 +369,17 @@ pub(crate) struct RenameWait {
 }
 
 impl RenameWait {
-    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.deadline.map(Into::into)
+    pub(crate) async fn elapsed(&self) {
+        match self.deadline {
+            Some(end) => tokio::time::sleep_until(end).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn exclude_wait(&mut self, duration: Duration) {
+        if let Some(end) = &mut self.deadline {
+            *end += duration;
+        }
     }
 
     pub(crate) fn expired(&self) -> bool {
@@ -361,7 +395,7 @@ impl RenameWait {
             _ => Duration::from_millis(50),
         };
         self.pauses += 1;
-        (!left.is_zero()).then_some(pause.min(left))
+        (left > pause).then_some(pause)
     }
 }
 
@@ -408,6 +442,17 @@ pub trait ShareBackend: Send + Sync + 'static {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)>;
+
+    /// An attributes-only open may inspect entries that refuse data access.
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        _metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.open(path, opts).await
+    }
 
     /// Resolve the parent and inspect the last entry without opening its data.
     /// A missing last entry leaves the entry fields at their defaults.
@@ -481,6 +526,18 @@ pub trait ShareBackend: Send + Sync + 'static {
     ) -> SmbResult<RenameOutcome> {
         self.rename(from, to, replace_if_exists).await?;
         Ok(RenameOutcome::Moved)
+    }
+
+    /// Rename the entry held by the open. Zero means the backend supplied no ID.
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        _expected_source_index: u64,
+    ) -> SmbResult<RenameOutcome> {
+        self.rename_entry(from, to, replace_if_exists).await
     }
 
     /// Static capabilities. TREE_CONNECT clamps access to read-only when

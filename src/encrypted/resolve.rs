@@ -49,9 +49,10 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         parent: &SmbPath,
         name: &str,
         opts: OpenOptions,
+        metadata_only: bool,
     ) -> OpenResult<B> {
         self.in_parent(parent, &|dir| {
-            Box::pin(async move { self.open_in(&dir, name, opts).await })
+            Box::pin(async move { self.open_in(&dir, name, opts, metadata_only).await })
         })
         .await
     }
@@ -137,9 +138,15 @@ impl<B: ShareBackend> EncryptedBackend<B> {
 
     /// Opens `name` in the directory `dir`. An intent that creates goes to
     /// `create_in`; the others hold the lock of `dir` shared.
-    async fn open_in(&self, dir: &Dir, name: &str, opts: OpenOptions) -> OpenResult<B> {
+    async fn open_in(
+        &self,
+        dir: &Dir,
+        name: &str,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> OpenResult<B> {
         if creates(opts.intent) {
-            return self.create_in(dir, name, opts).await;
+            return self.create_in(dir, name, opts, metadata_only).await;
         }
         let lock = self
             .shared
@@ -148,11 +155,14 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         let _held = lock.acquire(false).await;
         let exact = self.stored_name(name)?;
         let at = dir.stored.join(&exact)?;
-        match self.open_stored(&at, &dir.plain.join(name)?, opts).await {
+        match self
+            .open_stored(&at, &dir.plain.join(name)?, opts, metadata_only)
+            .await
+        {
             Err(SmbError::NotFound) if self.shared.settings.case_insensitive => {}
             opened => return opened,
         }
-        self.open_listed(dir, &lock, name, &exact, opts)
+        self.open_listed(dir, &lock, name, &exact, opts, metadata_only)
             .await
             .unwrap_or(Err(SmbError::NotFound))
     }
@@ -176,6 +186,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         name: &str,
         canonical: &str,
         opts: OpenOptions,
+        metadata_only: bool,
     ) -> Option<OpenResult<B>> {
         let mut contradicted = false;
         loop {
@@ -193,7 +204,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             let opened = async {
                 let at = dir.stored.join(&found.stored)?;
                 let plain = dir.plain.join(&found.plain)?;
-                self.open_stored(&at, &plain, OpenOptions { intent, ..opts })
+                self.open_stored(&at, &plain, OpenOptions { intent, ..opts }, metadata_only)
                     .await
             }
             .await;
@@ -252,9 +263,10 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         stored: &SmbPath,
         plain: &SmbPath,
         opts: OpenOptions,
+        metadata_only: bool,
     ) -> OpenResult<B> {
         let names = self.shared.name_match();
-        let (handle, action) = self.open_at(stored, opts, names).await?;
+        let (handle, action) = self.open_at(stored, opts, names, metadata_only).await?;
         Ok((handle.with_plaintext(plain.clone()), action))
     }
 

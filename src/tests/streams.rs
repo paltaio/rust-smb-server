@@ -73,7 +73,7 @@ pub(crate) struct Create<'a> {
     share: u32,
     disposition: u32,
     options: u32,
-    lease: bool,
+    lease: u32,
 }
 
 impl<'a> Create<'a> {
@@ -84,7 +84,7 @@ impl<'a> Create<'a> {
             share: SHARE_ALL,
             disposition: FILE_OPEN,
             options: 0,
-            lease: false,
+            lease: 0,
         }
     }
 
@@ -112,12 +112,12 @@ impl<'a> Create<'a> {
         let mut padded = name.clone();
         padded.resize(padded.len().next_multiple_of(8), 0);
         let mut list = Vec::new();
-        if self.lease {
+        if self.lease != 0 {
             list.push(CreateContext {
                 name: CreateContext::NAME_RQLS.to_vec(),
                 data: LeaseContext {
                     key: [0x5C; 16],
-                    state: 0x7,
+                    state: self.lease,
                     ..LeaseContext::default()
                 }
                 .encode(),
@@ -129,7 +129,7 @@ impl<'a> Create<'a> {
         CreateRequest {
             structure_size: 57,
             security_flags: 0,
-            requested_oplock_level: if self.lease { 0xFF } else { 0 },
+            requested_oplock_level: if self.lease != 0 { 0xFF } else { 0 },
             impersonation_level: 2,
             smb_create_flags: 0,
             reserved: 0,
@@ -178,7 +178,7 @@ impl Client {
         (status(&reply), reply[SMB2_HEADER_LEN..].to_vec())
     }
 
-    async fn create(&mut self, create: Create<'_>) -> Result<CreateResponse, u32> {
+    pub(crate) async fn create(&mut self, create: Create<'_>) -> Result<CreateResponse, u32> {
         match self.send(Command::Create, &create.body()).await {
             (0, body) => Ok(CreateResponse::parse(&body).expect("create response")),
             (status, _) => Err(status),
@@ -269,7 +269,7 @@ impl Client {
         self.send(Command::Write, &body).await.0
     }
 
-    async fn set_info(&mut self, file_id: FileId, class: u8, buffer: Vec<u8>) -> u32 {
+    pub(crate) async fn set_info(&mut self, file_id: FileId, class: u8, buffer: Vec<u8>) -> u32 {
         let mut body = Vec::new();
         SetInfoRequest {
             structure_size: 33,
@@ -329,7 +329,7 @@ impl Client {
         (status, buffer)
     }
 
-    async fn file_info(&mut self, file_id: FileId, class: u8) -> Vec<u8> {
+    pub(crate) async fn file_info(&mut self, file_id: FileId, class: u8) -> Vec<u8> {
         let (status, buffer) = self.query(file_id, 1, class, 4096).await;
         assert_eq!(status, 0, "class {class}");
         buffer
@@ -1134,6 +1134,195 @@ async fn a_backend_access_denial_is_not_retried() {
     client.close(file).await;
 }
 
+#[cfg(feature = "localfs")]
+async fn consecutive_renames(backend: impl ShareBackend) {
+    let state = server_on(Share::new("home", backend).public());
+    let mut owner = Client::new(&state).await;
+    let file = owner.open(Create::new("f").access(DELETE, SHARE_ALL)).await;
+    for to in ["a much longer name.txt", "second.txt", "last.txt"] {
+        assert_eq!(
+            owner.rename(file, to, false).await,
+            ntstatus::STATUS_SUCCESS,
+            "{to}"
+        );
+    }
+    owner.close(file).await;
+}
+
+#[cfg(feature = "localfs")]
+#[tokio::test]
+async fn consecutive_renames_follow_a_changing_file_id() {
+    use crate::tests::file_ids::FileIds;
+
+    let td = tempfile::tempdir().unwrap();
+    std::fs::write(td.path().join("f"), b"original").unwrap();
+    let local = crate::LocalFsBackend::new(td.path()).unwrap();
+    consecutive_renames(FileIds::changing_on_rename(local)).await;
+    assert_eq!(
+        std::fs::read(td.path().join("last.txt")).unwrap(),
+        b"original"
+    );
+}
+
+#[cfg(all(windows, feature = "localfs"))]
+#[tokio::test]
+async fn consecutive_renames_on_a_local_volume() {
+    let td = crate::tests::util::scratch_dir();
+    std::fs::write(td.path().join("f"), b"original").unwrap();
+    consecutive_renames(crate::LocalFsBackend::new(td.path()).unwrap()).await;
+    assert_eq!(
+        std::fs::read(td.path().join("last.txt")).unwrap(),
+        b"original"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_handle_stat_still_protects_a_replacement_at_the_source() {
+    use crate::tests::faulty::Faulty;
+    use crate::tests::file_ids::FileIds;
+    use crate::tests::util::path;
+
+    let files = MemFsBackend::new()
+        .with_file("f", b"original")
+        .with_file("other", b"replacement");
+    let ids = FileIds::new(files.clone());
+    let backend = Faulty::new(ids.clone());
+    let state = server_on(Share::new("home", backend.clone()).public());
+    let mut owner = Client::new(&state).await;
+    let file = owner.open(Create::new("f").access(DELETE, SHARE_ALL)).await;
+    ids.rename(&path("f"), &path("moved"), false).await.unwrap();
+    ids.rename(&path("other"), &path("f"), false).await.unwrap();
+    backend.fail_stat(1, crate::SmbError::AccessDenied);
+    assert_eq!(
+        owner.rename(file, "g", false).await,
+        ntstatus::STATUS_OBJECT_NAME_NOT_FOUND
+    );
+    owner.close(file).await;
+    assert_eq!(files.contents("f").unwrap(), b"replacement");
+    assert_eq!(files.contents("moved").unwrap(), b"original");
+}
+
+mod rename_retries {
+    use super::*;
+    use crate::backend::{RENAME_WAIT, RetryRename};
+    use crate::tests::faulty::Faulty;
+    use crate::tests::gated::{Gated, Op};
+
+    fn files() -> Faulty<MemFsBackend> {
+        let files = Faulty::new(
+            MemFsBackend::new()
+                .with_file("f", b"x")
+                .with_file("g", b"y"),
+        );
+        files.fail_rename(1, crate::SmbError::Io(std::io::Error::other(RetryRename)));
+        files
+    }
+
+    async fn cached(holder: &mut Client) -> FileId {
+        let opened = holder
+            .create(Create {
+                lease: 3,
+                ..Create::new("g").access(READ, SHARE_ALL)
+            })
+            .await
+            .unwrap();
+        assert_eq!(opened.oplock_level, 0xff);
+        opened.file_id
+    }
+
+    async fn handle_break(holder: &mut Client) {
+        let frame = holder.peer.next().await;
+        let notice = LeaseBreakNotification::parse(&frame[SMB2_HEADER_LEN..]).unwrap();
+        assert_eq!((notice.current_lease_state, notice.new_lease_state), (3, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_during_backoff_stops_pending_rename() {
+        let files = files();
+        let backend = Gated::new(files.clone());
+        let refused = backend.arm_after(Op::Rename);
+        let state = server_on(Share::new("home", backend).public());
+        let mut owner = Client::new(&state).await;
+        let mut holder = Client::from_client(&state, Uuid::from_u128(1)).await;
+        let file = owner.open(Create::new("f").access(DELETE, SHARE_ALL)).await;
+        let target = cached(&mut holder).await;
+        assert_eq!(
+            owner.rename(file, "g", true).await,
+            ntstatus::STATUS_PENDING
+        );
+        handle_break(&mut holder).await;
+        holder.close(target).await;
+        refused.reached().await;
+        refused.release();
+        tokio::task::yield_now().await;
+        let cancel = owner
+            .peer
+            .message_with(Command::Cancel, 2, 1, &[4, 0, 0, 0]);
+        assert!(owner.peer.dispatch(&state, &cancel).await.is_none());
+        let reply = owner.peer.next().await;
+        assert_eq!(status(&reply), ntstatus::STATUS_CANCELLED);
+        assert_eq!(files.renames(), 1);
+        owner.close(file).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handle_break_after_refusal_has_its_own_timeout() {
+        let files = files();
+        let backend = Gated::new(files.clone());
+        let refused = backend.arm_after(Op::Rename);
+        let state = server_on(Share::new("home", backend).public());
+        let mut owner = Client::new(&state).await;
+        let mut holder = Client::from_client(&state, Uuid::from_u128(1)).await;
+        let file = owner.open(Create::new("f").access(DELETE, SHARE_ALL)).await;
+        let open = async {
+            refused.reached().await;
+            refused.release();
+            cached(&mut holder).await
+        };
+        let (interim, target) = tokio::join!(owner.rename(file, "g", true), open);
+        assert_eq!(interim, ntstatus::STATUS_PENDING);
+        // The continuation can sit in the run queue before its first poll.
+        tokio::time::advance(RENAME_WAIT).await;
+        handle_break(&mut holder).await;
+        tokio::time::sleep(RENAME_WAIT + std::time::Duration::from_millis(150)).await;
+        holder.close(target).await;
+        assert_eq!(status(&owner.peer.next().await), ntstatus::STATUS_SUCCESS);
+        assert_eq!(files.renames(), 2);
+        owner.close(file).await;
+    }
+
+    #[tokio::test]
+    async fn retry_timeout_releases_the_lock_during_a_stalled_probe() {
+        let files = files();
+        let backend = Gated::new(files.clone());
+        let refused = backend.arm_after(Op::Rename);
+        let state = server_on(Share::new("home", backend.clone()).public());
+        let mut owner = Client::new(&state).await;
+        let file = owner.open(Create::new("f").access(DELETE, SHARE_ALL)).await;
+        let stall = async {
+            refused.reached().await;
+            let probe = backend.arm_at(Op::Resolve, "g");
+            refused.release();
+            probe.reached().await;
+            probe
+        };
+        let (result, _probe) = tokio::time::timeout(RENAME_WAIT * 2, async {
+            tokio::join!(owner.rename(file, "g", true), stall)
+        })
+        .await
+        .expect("the retry expires during the probe");
+        assert_eq!(result, ntstatus::STATUS_ACCESS_DENIED);
+        assert_eq!(files.renames(), 1);
+        let share = state.find_share("home").await.unwrap();
+        drop(
+            tokio::time::timeout(RENAME_WAIT, share.files.rename_lock())
+                .await
+                .unwrap(),
+        );
+        owner.close(file).await;
+    }
+}
+
 #[tokio::test]
 async fn a_rename_retry_expires_while_a_create_holds_the_lock() {
     use crate::backend::{RENAME_WAIT, RetryRename};
@@ -1490,8 +1679,18 @@ impl ShareBackend for Picky {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         self.check(&opts)?;
-        self.inner.open(path, opts).await
+        self.inner.open_with_mode(path, opts, metadata_only).await
     }
 
     async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
@@ -1504,6 +1703,19 @@ impl ShareBackend for Picky {
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
         self.inner.rename(from, to, replace).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        self.inner
+            .rename_open_entry(from, to, replace, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -1764,7 +1976,7 @@ async fn a_lease_on_the_default_stream_breaks_when_its_data_moves() {
     let mut a = Client::from_client(&state, Uuid::from_u128(1)).await;
     let leased = a
         .create(Create {
-            lease: true,
+            lease: 7,
             ..Create::new("f.txt").access(RW | DELETE, SHARE_ALL)
         })
         .await
@@ -2879,7 +3091,17 @@ impl ShareBackend for Unfinished {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-        self.0.open(path, opts).await
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.0.open_with_mode(path, opts, metadata_only).await
     }
 
     async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
@@ -2892,6 +3114,19 @@ impl ShareBackend for Unfinished {
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
         self.0.rename(from, to, replace).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        self.0
+            .rename_open_entry(from, to, replace, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -2910,7 +3145,17 @@ impl ShareBackend for Unrenamed {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-        self.0.open(path, opts).await
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.0.open_with_mode(path, opts, metadata_only).await
     }
 
     async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
@@ -2923,6 +3168,19 @@ impl ShareBackend for Unrenamed {
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
         self.0.rename(from, to, replace).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        self.0
+            .rename_open_entry(from, to, replace, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {

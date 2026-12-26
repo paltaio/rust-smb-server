@@ -82,6 +82,9 @@ impl SmbError {
             SmbError::Sharing => ntstatus::STATUS_SHARING_VIOLATION,
             SmbError::NotSupported => ntstatus::STATUS_NOT_SUPPORTED,
             SmbError::NotSameDevice => ntstatus::STATUS_NOT_SAME_DEVICE,
+            SmbError::Io(_) if crate::backend::RetryRename::matches(self) => {
+                ntstatus::STATUS_ACCESS_DENIED
+            }
             SmbError::Io(_) => ntstatus::STATUS_UNEXPECTED_IO_ERROR,
             SmbError::DiskFull => ntstatus::STATUS_DISK_FULL,
             SmbError::QuotaExceeded => ntstatus::STATUS_DISK_QUOTA_EXCEEDED,
@@ -96,6 +99,12 @@ impl SmbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_rename_maps_to_access_denied() {
+        let error = SmbError::Io(std::io::Error::other(crate::backend::RetryRename));
+        assert_eq!(error.to_nt_status(), crate::ntstatus::STATUS_ACCESS_DENIED);
+    }
 
     #[test]
     fn maps_each_variant_to_nt_status() {

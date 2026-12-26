@@ -1639,7 +1639,17 @@ impl smb_server::ShareBackend for Slow {
         path: &smb_server::SmbPath,
         opts: smb_server::OpenOptions,
     ) -> smb_server::SmbResult<(Box<dyn smb_server::Handle>, smb_server::OpenAction)> {
-        let opened = self.inner.open(path, opts).await;
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &smb_server::SmbPath,
+        opts: smb_server::OpenOptions,
+        metadata_only: bool,
+    ) -> smb_server::SmbResult<(Box<dyn smb_server::Handle>, smb_server::OpenAction)> {
+        let opened = self.inner.open_with_mode(path, opts, metadata_only).await;
         if matches!(&opened, Ok((_, action)) if *action != smb_server::OpenAction::Opened) {
             tokio::time::sleep(self.delay).await;
         }
@@ -1663,6 +1673,22 @@ impl smb_server::ShareBackend for Slow {
         replace_if_exists: bool,
     ) -> smb_server::SmbResult<()> {
         let renamed = self.inner.rename(from, to, replace_if_exists).await;
+        tokio::time::sleep(self.delay).await;
+        renamed
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &smb_server::SmbPath,
+        to: &smb_server::SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> smb_server::SmbResult<smb_server::RenameOutcome> {
+        let renamed = self
+            .inner
+            .rename_open_entry(from, to, replace_if_exists, expected_source_index)
+            .await;
         tokio::time::sleep(self.delay).await;
         renamed
     }
@@ -1720,8 +1746,18 @@ impl smb_server::ShareBackend for Racing {
         path: &smb_server::SmbPath,
         opts: smb_server::OpenOptions,
     ) -> smb_server::SmbResult<(Box<dyn smb_server::Handle>, smb_server::OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &smb_server::SmbPath,
+        opts: smb_server::OpenOptions,
+        metadata_only: bool,
+    ) -> smb_server::SmbResult<(Box<dyn smb_server::Handle>, smb_server::OpenAction)> {
         if opts.intent != smb_server::OpenIntent::Create {
-            return self.inner.open(path, opts).await;
+            return self.inner.open_with_mode(path, opts, metadata_only).await;
         }
         let on_disk: std::path::PathBuf = path.components().iter().collect();
         std::fs::create_dir(self.root.join(on_disk)).unwrap();
@@ -1745,6 +1781,19 @@ impl smb_server::ShareBackend for Racing {
         replace_if_exists: bool,
     ) -> smb_server::SmbResult<()> {
         self.inner.rename(from, to, replace_if_exists).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &smb_server::SmbPath,
+        to: &smb_server::SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> smb_server::SmbResult<smb_server::RenameOutcome> {
+        self.inner
+            .rename_open_entry(from, to, replace_if_exists, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> smb_server::BackendCapabilities {

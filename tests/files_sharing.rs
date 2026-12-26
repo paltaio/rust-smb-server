@@ -1162,7 +1162,17 @@ mod replacement_symlink {
             path: &SmbPath,
             opts: OpenOptions,
         ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-            self.0.open(path, opts).await
+            self.open_with_mode(path, opts, false).await
+        }
+
+        #[doc(hidden)]
+        async fn open_with_mode(
+            &self,
+            path: &SmbPath,
+            opts: OpenOptions,
+            metadata_only: bool,
+        ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+            self.0.open_with_mode(path, opts, metadata_only).await
         }
 
         async fn resolve_path(&self, path: &SmbPath) -> SmbResult<PathResolution> {
@@ -1179,6 +1189,19 @@ mod replacement_symlink {
 
         async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
             self.0.rename(from, to, replace).await
+        }
+
+        #[doc(hidden)]
+        async fn rename_open_entry(
+            &self,
+            from: &SmbPath,
+            to: &SmbPath,
+            replace: bool,
+            expected_source_index: u64,
+        ) -> SmbResult<smb_server::RenameOutcome> {
+            self.0
+                .rename_open_entry(from, to, replace, expected_source_index)
+                .await
         }
 
         fn capabilities(&self) -> BackendCapabilities {

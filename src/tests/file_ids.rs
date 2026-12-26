@@ -1,4 +1,4 @@
-//! A backend wrapper that gives every file a stable file id.
+//! A backend wrapper that assigns file ids.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -23,8 +23,8 @@ use crate::stream::{StreamInfo, StreamName};
 /// A table maps each path to its id. A create gives its path a new id, an
 /// open that finds the path takes its id, an unlink drops it, and a rename
 /// moves the ids of the entry and of everything below it to the new path
-/// and drops those of the entry it replaces. A handle keeps the id it was
-/// opened with, so it reports the same id after a rename. A listing gives
+/// and drops those of the entry it replaces. By default a handle keeps
+/// the same id after a rename. A listing gives
 /// each entry the id of the path of the directory handle plus the entry's
 /// name; a directory handle lists under the path it was opened with.
 ///
@@ -46,9 +46,22 @@ pub(crate) struct FileIds<B> {
 struct Ids {
     last: u64,
     by_path: HashMap<String, u64>,
+    reassigned: Option<HashMap<u64, u64>>,
 }
 
 impl Ids {
+    fn current(&self, id: u64) -> u64 {
+        self.reassigned
+            .as_ref()
+            .and_then(|ids| ids.get(&id).copied())
+            .unwrap_or(id)
+    }
+
+    fn index(&mut self, path: &str) -> u64 {
+        let id = self.get(path);
+        self.current(id)
+    }
+
     /// The id of `path`, given one if it has none.
     fn get(&mut self, path: &str) -> u64 {
         match self.by_path.get(path) {
@@ -84,6 +97,12 @@ impl Ids {
             return;
         }
         self.forget(to);
+        if let Some(ids) = &mut self.reassigned
+            && let Some(&id) = self.by_path.get(from)
+        {
+            self.last += 1;
+            ids.insert(id, self.last);
+        }
         let below = format!("{from}\\");
         self.by_path = std::mem::take(&mut self.by_path)
             .into_iter()
@@ -109,6 +128,13 @@ fn child(dir: &str, name: &str) -> String {
 }
 
 impl<B: ShareBackend> FileIds<B> {
+    #[cfg(feature = "localfs")]
+    pub(crate) fn changing_on_rename(inner: B) -> Self {
+        let backend = Self::new(inner);
+        backend.ids.lock().unwrap().reassigned = Some(HashMap::new());
+        backend
+    }
+
     pub(crate) fn new(inner: B) -> Self {
         Self {
             inner,
@@ -133,7 +159,17 @@ impl<B: ShareBackend> ShareBackend for FileIds<B> {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-        let (handle, action) = self.inner.open(path, opts).await?;
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        let (handle, action) = self.inner.open_with_mode(path, opts, metadata_only).await?;
         let path = path.display_backslash();
         let id = {
             let mut ids = self.ids.lock().unwrap();
@@ -163,6 +199,30 @@ impl<B: ShareBackend> ShareBackend for FileIds<B> {
             .unwrap()
             .rename(&from.display_backslash(), &to.display_backslash());
         Ok(())
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        if expected_source_index != 0
+            && self.ids.lock().unwrap().index(&from.display_backslash()) != expected_source_index
+        {
+            return Err(crate::SmbError::NotFound);
+        }
+        let outcome = self
+            .inner
+            .rename_open_entry(from, to, replace_if_exists, 0)
+            .await?;
+        self.ids
+            .lock()
+            .unwrap()
+            .rename(&from.display_backslash(), &to.display_backslash());
+        Ok(outcome)
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -261,7 +321,7 @@ impl FileIdsHandle {
     fn indexed(&self, mut entries: Vec<DirEntry>) -> Vec<DirEntry> {
         let mut ids = self.ids.lock().unwrap();
         for entry in &mut entries {
-            entry.info.file_index = ids.get(&child(&self.path, &entry.info.name));
+            entry.info.file_index = ids.index(&child(&self.path, &entry.info.name));
         }
         entries
     }
@@ -287,7 +347,7 @@ impl Handle for FileIdsHandle {
 
     async fn stat(&self) -> SmbResult<FileInfo> {
         let mut info = self.inner.stat().await?;
-        info.file_index = self.id;
+        info.file_index = self.ids.lock().unwrap().current(self.id);
         Ok(info)
     }
 

@@ -123,6 +123,9 @@ discovery = [
 ]
 encryption = ["dep:aes-siv", "dep:zeroize", "aes/zeroize", "aes-gcm/zeroize"]
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = "0.3"

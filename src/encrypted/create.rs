@@ -60,6 +60,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         dir: &Dir,
         name: &str,
         opts: OpenOptions,
+        metadata_only: bool,
     ) -> OpenResult<B> {
         let lock = self
             .shared
@@ -69,12 +70,13 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         let stored = self.stored_form(name)?;
         if self.shared.settings.case_insensitive
             && let Some(opened) = self
-                .open_listed(dir, &lock, name, &stored.entry, opts)
+                .open_listed(dir, &lock, name, &stored.entry, opts, metadata_only)
                 .await
         {
             return opened;
         }
-        self.create_entry(dir, &lock, name, &stored, opts).await
+        self.create_entry(dir, &lock, name, &stored, opts, metadata_only)
+            .await
     }
 
     /// Makes the entry `name`, stored as `stored`, in `dir`. The caller holds
@@ -95,6 +97,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         name: &str,
         stored: &StoredName,
         opts: OpenOptions,
+        metadata_only: bool,
     ) -> OpenResult<B> {
         let at = dir.stored.join(&stored.entry)?;
         let plain = dir.plain.join(name)?;
@@ -107,9 +110,9 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             armed: listed,
         };
         let (handle, action) = if listed {
-            self.open_new(&at, opts, names).await?
+            self.open_new(&at, opts, names, metadata_only).await?
         } else {
-            self.open_at(&at, opts, names).await?
+            self.open_at(&at, opts, names, metadata_only).await?
         };
         if action == OpenAction::Created {
             let entry = Entry {

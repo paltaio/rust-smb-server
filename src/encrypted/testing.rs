@@ -761,11 +761,21 @@ impl<B: ShareBackend> ShareBackend for Reporting<B> {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         let writes = opts.write || opts.write_attributes || opts.delete_on_close;
         if self.caps.is_read_only && (writes || opts.intent != OpenIntent::Open) {
             return Err(SmbError::AccessDenied);
         }
-        self.inner.open(path, opts).await
+        self.inner.open_with_mode(path, opts, metadata_only).await
     }
 
     async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
@@ -778,6 +788,19 @@ impl<B: ShareBackend> ShareBackend for Reporting<B> {
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
         self.inner.rename(from, to, replace_if_exists).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        self.inner
+            .rename_open_entry(from, to, replace_if_exists, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -812,7 +835,17 @@ impl<B: ShareBackend> ShareBackend for Strict<B> {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-        self.inner.open(path, opts).await
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.inner.open_with_mode(path, opts, metadata_only).await
     }
 
     async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
@@ -832,6 +865,19 @@ impl<B: ShareBackend> ShareBackend for Strict<B> {
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
         self.inner.rename(from, to, replace_if_exists).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        self.inner
+            .rename_open_entry(from, to, replace_if_exists, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -1049,8 +1095,18 @@ impl ShareBackend for Hidden {
         at: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.open_with_mode(at, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        at: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         self.refusal(at)?;
-        self.inner.open(at, opts).await
+        self.inner.open_with_mode(at, opts, metadata_only).await
     }
 
     async fn can_delete(&self, at: &SmbPath) -> SmbResult<()> {
@@ -1065,6 +1121,20 @@ impl ShareBackend for Hidden {
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
         self.refusal(from)?;
         self.inner.rename(from, to, replace).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        self.refusal(from)?;
+        self.inner
+            .rename_open_entry(from, to, replace, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {

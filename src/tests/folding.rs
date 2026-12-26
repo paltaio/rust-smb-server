@@ -54,7 +54,20 @@ impl<B: ShareBackend> ShareBackend for Folding<B> {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-        let (handle, action) = self.inner.open(&fold(path)?, opts).await?;
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        let (handle, action) = self
+            .inner
+            .open_with_mode(&fold(path)?, opts, metadata_only)
+            .await?;
         Ok((Self::wrap(handle), action))
     }
 
@@ -69,6 +82,24 @@ impl<B: ShareBackend> ShareBackend for Folding<B> {
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
         self.inner
             .rename(&fold(from)?, &fold(to)?, replace_if_exists)
+            .await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<crate::RenameOutcome> {
+        self.inner
+            .rename_open_entry(
+                &fold(from)?,
+                &fold(to)?,
+                replace_if_exists,
+                expected_source_index,
+            )
             .await
     }
 

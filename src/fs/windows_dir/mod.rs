@@ -37,9 +37,9 @@
 //! Each listing reads a handle of the directory of its own, so listings of
 //! one open directory do not share a position.
 //!
-//! A rename refused with STATUS_ACCESS_DENIED, as a directory rename is
-//! while something has an entry below it open, is retried by SET_INFO
-//! after it releases the share lock.
+//! SET_INFO releases the share lock before retrying a directory rename
+//! blocked by an open child. A read-only replacement file or missing destination
+//! rights fail the rename immediately.
 //!
 //! The SMB client of Windows can send a create as the open of another
 //! spelling of the name that another program has open, and can drop a
@@ -50,18 +50,18 @@
 //! `~smb-<32 hex digits>` in its directory, then to the name asked for, as
 //! [`RootVolume::settle`] says.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsHandle, AsRawHandle as _, BorrowedHandle, FromRawHandle as _};
 use std::path::{Component, Path};
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tracing::{debug, error, warn};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -76,14 +76,15 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED,
-    STATUS_CANNOT_DELETE, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID, UNICODE_STRING,
+    GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_INVALID_INFO_CLASS,
+    STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_BASIC_INFO, FILE_DELETE_CHILD, FILE_DISPOSITION_INFO, FILE_EXECUTE,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileAttributeTagInfo, FileIdInfo,
@@ -104,8 +105,14 @@ use crate::utils::utf16le_to_units;
 /// Every kind of sharing.
 pub(crate) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-const DATA_ACCESS: u32 =
-    GENERIC_READ | GENERIC_WRITE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA;
+const DATA_ACCESS: u32 = GENERIC_ALL
+    | GENERIC_EXECUTE
+    | FILE_EXECUTE
+    | GENERIC_READ
+    | GENERIC_WRITE
+    | FILE_READ_DATA
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA;
 
 /// The access a lookup holds each directory on its way with. FILE_TRAVERSE
 /// is outside GENERIC_READ, so an SMB client cannot serve the open from
@@ -380,7 +387,15 @@ fn attribute_tag(file: &fs::File) -> io::Result<FileType> {
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        // FAT rejects FileAttributeTagInfo. Only reparse points need a tag.
+        if error.raw_os_error() != Some(ERROR_INVALID_PARAMETER) {
+            return Err(error);
+        }
+        info.FileAttributes = file.metadata()?.file_attributes();
+        if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(error);
+        }
     }
     let tag = if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         info.ReparseTag
@@ -759,6 +774,8 @@ pub(crate) struct RootVolume {
     no_normalized_names: AtomicBool,
     /// The volume refused a rename with POSIX semantics.
     no_posix_renames: AtomicBool,
+    // NTFS can report an old size in a directory scan until the last writer closes.
+    writers: Mutex<HashMap<(u32, u64), usize>>,
     /// Names corrected so far.
     #[cfg(test)]
     corrections: AtomicUsize,
@@ -779,12 +796,17 @@ pub(crate) struct RootVolume {
 pub(crate) type RenameHook = Box<dyn Fn(&Path, &OsStr, bool) -> Option<fs::File> + Send + Sync>;
 
 impl RootVolume {
+    fn writers(&self) -> MutexGuard<'_, HashMap<(u32, u64), usize>> {
+        self.writers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The volume of the share root `root` is open on.
     fn of(root: &fs::File) -> io::Result<Self> {
         Ok(Self {
             remote: is_remote(root)?,
             no_normalized_names: AtomicBool::new(false),
             no_posix_renames: AtomicBool::new(false),
+            writers: Mutex::default(),
             #[cfg(test)]
             corrections: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1313,9 +1335,12 @@ impl<'a> Walk<'a> {
                 disposition,
                 options | FILE_OPEN_REPARSE_POINT,
             )?;
-            if follow && name.is_some() && check_open(&file, access)?.is_symlink() {
-                self.follow(&file)?;
-                continue;
+            if access & DATA_ACCESS != 0 || (follow && name.is_some()) {
+                let ty = check_open(&file, access)?;
+                if follow && name.is_some() && ty.is_symlink() {
+                    self.follow(&file)?;
+                    continue;
+                }
             }
             let volume = &self.start.volume;
             if done == FILE_CREATED && volume.remote && name.is_some() {
@@ -1541,7 +1566,7 @@ impl Dir {
         options: &OpenOptions,
     ) -> io::Result<File> {
         let (file, _) = self.open_file(path.as_ref(), options)?;
-        Ok(File(file))
+        Ok(File::from(file))
     }
 
     /// Opens the directory `path` names as `options` say, a link there
@@ -1675,20 +1700,31 @@ impl Dir {
         })
     }
 
-    /// Renames what `from` names, a link there itself, to what `to` names
-    /// below `to_dir`, replacing a file there.
-    ///
-    /// A target the plain rename refuses with ERROR_ACCESS_DENIED, such as
-    /// a file open elsewhere, is replaced with POSIX semantics where the
-    /// volume has them. A rename refused with STATUS_ACCESS_DENIED, as a
-    /// directory rename is while something has an entry below it open, is
-    /// reported as [`RetryRename`]. On a remote root the entry gets the
-    /// name asked for, as [`RootVolume::settle`] says.
+    #[cfg(test)]
     pub(crate) fn rename(
         &self,
         from: impl AsRef<Path>,
         to_dir: &Dir,
         to: impl AsRef<Path>,
+    ) -> io::Result<()> {
+        self.rename_checked(from, to_dir, to, None)
+    }
+
+    /// Renames what `from` names, a link there itself, to what `to` names
+    /// below `to_dir`, replacing a file there.
+    ///
+    /// A target the plain rename refuses with ERROR_ACCESS_DENIED, such as
+    /// a file open elsewhere, is replaced with POSIX semantics where the
+    /// volume has them. A refusal with STATUS_ACCESS_DENIED carries
+    /// [`RetryRename`] unless the destination denies adding or replacing
+    /// the entry. On a remote root the entry gets the name asked for,
+    /// as [`RootVolume::settle`] says.
+    pub(crate) fn rename_checked(
+        &self,
+        from: impl AsRef<Path>,
+        to_dir: &Dir,
+        to: impl AsRef<Path>,
+        expected: Option<(u64, u64)>,
     ) -> io::Result<()> {
         let mut source = Walk::new(self, from.as_ref())?;
         let from_name = source.reach_name()?;
@@ -1715,10 +1751,26 @@ impl Dir {
             FILE_OPEN,
             WALK_OPTIONS,
         )?;
+        check_identity(&file, expected)?;
         self.volume
             .rename(&file, target.dir(), &to_name, true)
             .map_err(|status| match status {
                 STATUS_ACCESS_DENIED => {
+                    let access = match attribute_tag(&file) {
+                        Ok(ty) if ty.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 => {
+                            FILE_ADD_SUBDIRECTORY
+                        }
+                        Ok(_) => FILE_ADD_FILE,
+                        Err(e) => return e,
+                    };
+                    if let Err(e) = reopen(target.dir_file(), access)
+                        && e.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+                    {
+                        return e;
+                    }
+                    if replacement_denied(&file, target.dir_file(), &to_name) {
+                        return nt_error(status);
+                    }
                     io::Error::new(io::ErrorKind::PermissionDenied, RetryRename)
                 }
                 _ => nt_error(status),
@@ -1739,6 +1791,12 @@ impl Dir {
             deletable: true,
         };
         self.volume.settle(&names, made, &to_name, &file)
+    }
+
+    pub(super) fn has_writer(&self, entry: &DirEntry) -> bool {
+        entry
+            .key
+            .is_some_and(|key| self.volume.writers().contains_key(&key))
     }
 
     /// The entries of this directory, without `.` and `..`.
@@ -1762,6 +1820,37 @@ impl AsHandle for Dir {
     }
 }
 
+fn replacement_denied(source: &fs::File, dir: &fs::File, name: &[u16]) -> bool {
+    let open = |access| {
+        nt_open(
+            dir.as_raw_handle(),
+            name.to_vec(),
+            access,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+        )
+    };
+    match open(FILE_READ_ATTRIBUTES) {
+        Ok((file, _)) => {
+            if same_file(source, &file).unwrap_or(false) {
+                return false;
+            }
+            if let Ok(ty) = attribute_tag(&file)
+                && ty.attributes & FILE_ATTRIBUTE_READONLY != 0
+                && !ty.is_dir()
+            {
+                return true;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        _ => {}
+    }
+    // Either right permits removal of the existing entry.
+    let denied = |e: io::Error| e.raw_os_error() == Some(ERROR_ACCESS_DENIED);
+    reopen(dir, FILE_DELETE_CHILD).is_err_and(denied) && open(DELETE).is_err_and(denied)
+}
+
 /// An entry [`Dir::open_removal`] opened to delete it, with DELETE access,
 /// sharing all access.
 pub(crate) struct Removal<'a> {
@@ -1773,7 +1862,18 @@ pub(crate) struct Removal<'a> {
     is_dir: bool,
 }
 
+fn check_identity(file: &fs::File, expected: Option<(u64, u64)>) -> io::Result<()> {
+    if expected.is_some() && super::local::file_key(&Metadata::from_file(file)?) != expected {
+        return Err(moved());
+    }
+    Ok(())
+}
+
 impl Removal<'_> {
+    pub(crate) fn check_identity(&self, expected: Option<(u64, u64)>) -> io::Result<()> {
+        check_identity(&self.file, expected)
+    }
+
     /// Deletes the entry with POSIX semantics: its name goes at once, while
     /// other handles of it stay open, a read-only file included. A volume
     /// without them refuses as [`refuses_posix`](crate::host::refuses_posix)
@@ -1828,11 +1928,44 @@ pub(crate) fn entries_of(dir: &fs::File) -> io::Result<Entries> {
 }
 
 /// A file [`Dir::open_with`] opened.
-pub(crate) struct File(fs::File);
+pub(crate) struct File {
+    file: fs::File,
+    writer: Option<Writer>,
+}
+
+struct Writer {
+    volume: Arc<RootVolume>,
+    key: (u32, u64),
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let mut writers = self.volume.writers();
+        let count = writers.get_mut(&self.key).expect("registered writer");
+        *count -= 1;
+        if *count == 0 {
+            writers.remove(&self.key);
+        }
+    }
+}
+
+impl From<fs::File> for File {
+    fn from(file: fs::File) -> Self {
+        Self { file, writer: None }
+    }
+}
 
 impl File {
+    pub(super) fn track_writer(mut self, dir: &Dir) -> io::Result<Self> {
+        let key = file_index_of(&self.file)?;
+        let volume = Arc::clone(&dir.volume);
+        *volume.writers().entry(key).or_default() += 1;
+        self.writer = Some(Writer { volume, key });
+        Ok(self)
+    }
+
     pub(crate) fn into_std(self) -> fs::File {
-        self.0
+        self.file
     }
 }
 
@@ -1840,7 +1973,7 @@ impl std::ops::Deref for File {
     type Target = fs::File;
 
     fn deref(&self) -> &fs::File {
-        &self.0
+        &self.file
     }
 }
 

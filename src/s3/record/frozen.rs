@@ -18,7 +18,7 @@ pending-marker 0
 base-key doc.txt
 base-etag %22abc-1%22
 base-size 1234
-base-modified 1600000000000000250
+base-modified 1600000000000000200
 base-user mtime 1700000000.5
 base-user note a%20b%2Bc%25d%C3%A9%0A
 base-system content-type text%2Fplain%3B%20charset%3Dutf-8
@@ -45,7 +45,7 @@ pending-marker 0
 base-key doc.txt
 base-etag %22abc-1%22
 base-size 1234
-base-modified 1600000000000000250
+base-modified 1600000000000000200
 base-user mtime 1700000000.5
 base-user note a%20b%2Bc%25d%C3%A9%0A
 base-system content-type text%2Fplain%3B%20charset%3Dutf-8
@@ -74,7 +74,7 @@ pending-marker 0
 base-key doc.txt
 base-etag %22abc-1%22
 base-size 1234
-base-modified 1600000000000000250
+base-modified 1600000000000000200
 base-user mtime 1700000000.5
 base-user note a%20b%2Bc%25d%C3%A9%0A
 base-system content-type text%2Fplain%3B%20charset%3Dutf-8

@@ -571,15 +571,25 @@ mod tests {
             at: &SmbPath,
             opts: OpenOptions,
         ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+            self.open_with_mode(at, opts, false).await
+        }
+
+        #[doc(hidden)]
+        async fn open_with_mode(
+            &self,
+            at: &SmbPath,
+            opts: OpenOptions,
+            metadata_only: bool,
+        ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
             if !at.file_name().is_some_and(|name| name.ends_with(".n")) {
-                return self.inner.open(at, opts).await;
+                return self.inner.open_with_mode(at, opts, metadata_only).await;
             }
             let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             for _ in 0..4 {
                 tokio::task::yield_now().await;
             }
-            let opened = self.inner.open(at, opts).await;
+            let opened = self.inner.open_with_mode(at, opts, metadata_only).await;
             self.now.fetch_sub(1, Ordering::SeqCst);
             opened
         }
@@ -594,6 +604,19 @@ mod tests {
 
         async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
             self.inner.rename(from, to, replace).await
+        }
+
+        #[doc(hidden)]
+        async fn rename_open_entry(
+            &self,
+            from: &SmbPath,
+            to: &SmbPath,
+            replace: bool,
+            expected_source_index: u64,
+        ) -> SmbResult<crate::RenameOutcome> {
+            self.inner
+                .rename_open_entry(from, to, replace, expected_source_index)
+                .await
         }
 
         fn capabilities(&self) -> BackendCapabilities {

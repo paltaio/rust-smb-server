@@ -935,11 +935,21 @@ impl ShareBackend for Probe {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+        metadata_only: bool,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         self.counters.open_attempts.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = &self.counters.open_gate {
             gate.acquire().await.expect("gate").forget();
         }
-        let (inner, action) = self.inner.open(path, opts).await?;
+        let (inner, action) = self.inner.open_with_mode(path, opts, metadata_only).await?;
         self.counters.opens.fetch_add(1, Ordering::SeqCst);
         if action == OpenAction::Created
             && let Some(gate) = &self.counters.created_gate
@@ -993,8 +1003,21 @@ impl ShareBackend for Probe {
         to: &SmbPath,
         replace_if_exists: bool,
     ) -> SmbResult<smb_server::RenameOutcome> {
+        self.rename_open_entry(from, to, replace_if_exists, 0).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace_if_exists: bool,
+        expected_source_index: u64,
+    ) -> SmbResult<smb_server::RenameOutcome> {
         self.wait_for_rename().await;
-        self.inner.rename_entry(from, to, replace_if_exists).await
+        self.inner
+            .rename_open_entry(from, to, replace_if_exists, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> BackendCapabilities {

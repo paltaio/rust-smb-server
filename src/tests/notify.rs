@@ -758,8 +758,18 @@ impl crate::ShareBackend for ClaimsCreated {
         path: &crate::SmbPath,
         opts: crate::OpenOptions,
     ) -> crate::SmbResult<(Box<dyn crate::Handle>, crate::OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &crate::SmbPath,
+        opts: crate::OpenOptions,
+        metadata_only: bool,
+    ) -> crate::SmbResult<(Box<dyn crate::Handle>, crate::OpenAction)> {
         let claims = !opts.directory && opts.intent == crate::OpenIntent::OpenOrCreate;
-        let (handle, action) = self.0.open(path, opts).await?;
+        let (handle, action) = self.0.open_with_mode(path, opts, metadata_only).await?;
         Ok((
             handle,
             if claims {
@@ -785,6 +795,19 @@ impl crate::ShareBackend for ClaimsCreated {
         replace: bool,
     ) -> crate::SmbResult<()> {
         self.0.rename(from, to, replace).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &crate::SmbPath,
+        to: &crate::SmbPath,
+        replace: bool,
+        expected_source_index: u64,
+    ) -> crate::SmbResult<crate::RenameOutcome> {
+        self.0
+            .rename_open_entry(from, to, replace, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> crate::BackendCapabilities {
@@ -1034,6 +1057,16 @@ impl crate::ShareBackend for Gated {
         path: &crate::SmbPath,
         opts: crate::OpenOptions,
     ) -> crate::SmbResult<(Box<dyn crate::Handle>, crate::OpenAction)> {
+        self.open_with_mode(path, opts, false).await
+    }
+
+    #[doc(hidden)]
+    async fn open_with_mode(
+        &self,
+        path: &crate::SmbPath,
+        opts: crate::OpenOptions,
+        metadata_only: bool,
+    ) -> crate::SmbResult<(Box<dyn crate::Handle>, crate::OpenAction)> {
         if self.blind && opts.directory && opts.intent == crate::OpenIntent::Open {
             return Err(crate::SmbError::AccessDenied);
         }
@@ -1044,7 +1077,7 @@ impl crate::ShareBackend for Gated {
         {
             gate.pass().await;
         }
-        let (handle, action) = self.inner.open(path, opts).await?;
+        let (handle, action) = self.inner.open_with_mode(path, opts, metadata_only).await?;
         let stat = self.stat.as_ref().filter(|_| gated).map(Arc::clone);
         if stat.is_none() && !self.drop_creation {
             return Ok((handle, action));
@@ -1074,6 +1107,21 @@ impl crate::ShareBackend for Gated {
         self.renames
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.rename(from, to, replace).await
+    }
+
+    #[doc(hidden)]
+    async fn rename_open_entry(
+        &self,
+        from: &crate::SmbPath,
+        to: &crate::SmbPath,
+        replace: bool,
+        expected_source_index: u64,
+    ) -> crate::SmbResult<crate::RenameOutcome> {
+        self.renames
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .rename_open_entry(from, to, replace, expected_source_index)
+            .await
     }
 
     fn capabilities(&self) -> crate::BackendCapabilities {
