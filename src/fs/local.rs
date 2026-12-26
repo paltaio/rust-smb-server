@@ -190,9 +190,10 @@ use crate::wildcard::Pattern;
 /// directories, and a rename or delete of a directory a lookup is passing
 /// through fails with STATUS_SHARING_VIOLATION.
 ///
-/// On Windows, a rename refused with STATUS_ACCESS_DENIED, as a directory
-/// rename is while another program has an entry below it open, is tried
-/// again for up to one second before it fails.
+/// On Windows, another program holding a file open can prevent a directory
+/// rename. [`ShareBackend::rename`] returns [`SmbError::AccessDenied`] on
+/// refusal. SET_INFO retries the Windows rename for up to one second,
+/// releasing the share lock between attempts.
 ///
 /// On Windows, where the share root is on another machine, the SMB client
 /// of Windows can store a new name in the case another program uses to
@@ -1060,6 +1061,13 @@ pub(super) fn io_to_smb(err: io::Error) -> SmbError {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if err.get_ref().is_some_and(|inner| inner.is::<Special>()) {
         return SmbError::SpecialFile;
+    }
+    #[cfg(windows)]
+    if err
+        .get_ref()
+        .is_some_and(|inner| inner.is::<crate::backend::RetryRename>())
+    {
+        return SmbError::Io(err);
     }
     #[cfg(windows)]
     if err.raw_os_error() == Some(super::windows_dir::ERROR_SHARING_VIOLATION)
@@ -2791,9 +2799,7 @@ impl ShareBackend for LocalFsBackend {
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
-        self.rename_entry(from, to, replace_if_exists)
-            .await
-            .map(|_| ())
+        crate::backend::rename_result(self.rename_entry(from, to, replace_if_exists).await)
     }
 
     async fn rename_entry(

@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::backend::{FILE_ATTRIBUTE_HIDDEN, OpenIntent, ShareBackend};
+use crate::backend::{FILE_ATTRIBUTE_HIDDEN, OpenIntent, RENAME_WAIT, ShareBackend};
 use crate::error::SmbError;
 use crate::fs::LocalFsBackend;
 use crate::fs::local::io_to_smb;
+use crate::tests::gated::{Gated, Op};
+use crate::tests::streams::{Client, Create, server_on};
 use crate::tests::util::{dir_opts, on_admin_share, opts, path, scratch_dir};
 
 /// How a test reaches the directory it works in.
@@ -1032,62 +1034,89 @@ async fn a_rename_of_a_path_to_itself_gives_the_entry_its_case() {
     .await;
 }
 
-/// Holds `path` open from another thread until a moment `after` the
-/// returned sender sends.
-fn release_after(
-    path: &Path,
-    after: Duration,
-) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
-    let held = std::fs::File::open(path).unwrap();
-    let (go, signal) = std::sync::mpsc::channel::<()>();
-    let releaser = std::thread::spawn(move || {
-        signal.recv().unwrap();
-        std::thread::sleep(after);
-        drop(held);
-    });
-    (go, releaser)
+fn rename_source() -> Create<'static> {
+    Create::new("d")
+        .access(DELETE, SHARE_ALL)
+        .options(FILE_DIRECTORY_FILE)
 }
 
-/// A directory rename refused while a file below it is open succeeds once
-/// the file closes, and fails with access denied after [`RENAME_WAIT`]
-/// while it stays open, with nothing renamed.
-#[test]
-fn a_directory_rename_waits_for_a_file_open_below_it() {
-    on_each_root(|root| {
-        let td = scratch_dir();
-        std::fs::create_dir(td.path().join("d")).unwrap();
-        std::fs::write(td.path().join("d").join("f"), b"x").unwrap();
-        let dir = open_dir(&reach(td.path(), root));
-        let (go, releaser) =
-            release_after(&td.path().join("d").join("f"), Duration::from_millis(100));
-        go.send(()).unwrap();
-        let started = Instant::now();
-        dir.rename("d", &dir, "e").unwrap();
-        let took = started.elapsed();
-        releaser.join().unwrap();
-        assert!(took >= Duration::from_millis(50), "{took:?}");
-        assert_eq!(host_names(td.path()), ["e"]);
+#[tokio::test]
+async fn refused_rename_retry_does_not_block_concurrent_create() {
+    let td = scratch_dir();
+    std::fs::create_dir(td.path().join("d")).unwrap();
+    std::fs::write(td.path().join("d/f"), b"data").unwrap();
+    let held = std::fs::File::open(td.path().join("d/f")).unwrap();
+    let backend = Gated::new(LocalFsBackend::new(td.path()).unwrap());
+    let first = backend.arm(Op::Rename);
+    let state = server_on(crate::Share::new("home", backend).public());
+    let mut owner = Client::new(&state).await;
+    let mut other = Client::new(&state).await;
+    let dir = owner.open(rename_source()).await;
 
-        let td = scratch_dir();
-        std::fs::create_dir(td.path().join("d")).unwrap();
-        std::fs::write(td.path().join("d").join("f"), b"x").unwrap();
-        let dir = open_dir(&reach(td.path(), root));
-        let held = std::fs::File::open(td.path().join("d").join("f")).unwrap();
+    let create = async {
+        first.reached().await;
+        first.release();
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let started = Instant::now();
-        let refused = dir.rename("d", &dir, "e").unwrap_err();
+        let file = other
+            .open(Create::new("other").disposition(FILE_CREATE))
+            .await;
         let took = started.elapsed();
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
-        assert!(took >= RENAME_WAIT, "{took:?}");
         drop(held);
-        assert_eq!(host_names(td.path()), ["d"]);
-        assert_eq!(host_names(&td.path().join("d")), ["f"]);
-    });
+        other.close(file).await;
+        took
+    };
+    let (status, took) = tokio::join!(owner.rename(dir, "e", false), create);
+    assert!(took < Duration::from_millis(250), "CREATE took {took:?}");
+    assert_eq!(status, crate::ntstatus::STATUS_SUCCESS);
+    owner.close(dir).await;
+    assert_eq!(std::fs::read(td.path().join("e/f")).unwrap(), b"data");
+    assert!(!td.path().join("d").exists());
 }
 
-/// The same through the encryption layer, with names in the clear and
-/// encrypted, over a share root on a UNC path: the layer's rename of a
-/// directory waits for a file below it to close, and fails with access
-/// denied while it stays open.
+#[tokio::test]
+async fn a_directory_rename_waits_for_a_file_open_below_it() {
+    on_each_root_async(|root| async move {
+        let td = scratch_dir();
+        std::fs::create_dir(td.path().join("d")).unwrap();
+        std::fs::write(td.path().join("d/f"), b"x").unwrap();
+        let held = std::fs::File::open(td.path().join("d/f")).unwrap();
+        let backend = LocalFsBackend::new(reach(td.path(), root)).unwrap();
+        let started = Instant::now();
+        let refused = backend.rename(&path("d"), &path("e"), false).await;
+        let took = started.elapsed();
+        assert!(
+            matches!(refused, Err(SmbError::AccessDenied)),
+            "{refused:?}"
+        );
+        assert!(took < Duration::from_millis(250), "{took:?}");
+
+        let state = server_on(crate::Share::new("home", backend).public());
+        let mut owner = Client::new(&state).await;
+        let dir = owner.open(rename_source()).await;
+        let started = Instant::now();
+        let refused = owner.rename(dir, "e", false).await;
+        let took = started.elapsed();
+        assert_eq!(refused, crate::ntstatus::STATUS_ACCESS_DENIED);
+        assert!(
+            (RENAME_WAIT..RENAME_WAIT + Duration::from_millis(500)).contains(&took),
+            "{took:?}"
+        );
+        assert!(!td.path().join("e").exists());
+        assert_eq!(std::fs::read(td.path().join("d/f")).unwrap(), b"x");
+
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        };
+        let (status, ()) = tokio::join!(owner.rename(dir, "e", false), release);
+        assert_eq!(status, crate::ntstatus::STATUS_SUCCESS);
+        owner.close(dir).await;
+        assert_eq!(std::fs::read(td.path().join("e/f")).unwrap(), b"x");
+    })
+    .await;
+}
+
 #[cfg(feature = "encryption")]
 #[tokio::test]
 async fn a_layered_directory_rename_waits_for_a_file_open_below_it() {
@@ -1097,10 +1126,10 @@ async fn a_layered_directory_rename_waits_for_a_file_open_below_it() {
         for released in [true, false] {
             let td = scratch_dir();
             let inner = LocalFsBackend::new(on_admin_share(td.path())).unwrap();
-            let backend: Box<dyn ShareBackend> = if encrypted {
-                Box::new(names_over(inner).await)
+            let backend = if encrypted {
+                names_over(inner).await
             } else {
-                Box::new(clear_over(inner).await)
+                clear_over(inner).await
             };
             let (made, _) = backend
                 .open(&path("d"), dir_opts(OpenIntent::Create))
@@ -1129,28 +1158,40 @@ async fn a_layered_directory_rename_waits_for_a_file_open_below_it() {
             let names = host_names(stored);
 
             let what = format!("encrypted names {encrypted}, released {released}");
+            let held = std::fs::File::open(&child).unwrap();
             let started = Instant::now();
+            let refused = backend.rename(&path("d"), &path("e"), false).await;
+            let took = started.elapsed();
+            assert!(
+                matches!(refused, Err(SmbError::AccessDenied)),
+                "{what}: {refused:?}"
+            );
+            assert!(took < Duration::from_millis(250), "{what}: {took:?}");
+
+            let backend = Gated::new(backend);
+            let first = backend.arm_after(Op::Rename);
+            let state = server_on(crate::Share::new("home", backend).public());
+            let mut owner = Client::new(&state).await;
+            let dir = owner.open(rename_source()).await;
             if released {
-                let (go, releaser) = release_after(&child, Duration::from_millis(100));
-                go.send(()).unwrap();
-                let renamed = backend.rename(&path("d"), &path("e"), false).await;
-                let took = started.elapsed();
-                releaser.join().unwrap();
-                assert!(renamed.is_ok(), "{what}: {renamed:?}");
-                assert!(took >= Duration::from_millis(50), "{what}: {took:?}");
+                let release = async {
+                    first.reached().await;
+                    drop(held);
+                    first.release();
+                };
+                let (status, ()) = tokio::join!(owner.rename(dir, "e", false), release);
+                assert_eq!(status, crate::ntstatus::STATUS_SUCCESS, "{what}");
                 assert!(!stored.exists(), "{what}");
             } else {
-                let held = std::fs::File::open(&child).unwrap();
-                let renamed = backend.rename(&path("d"), &path("e"), false).await;
-                let took = started.elapsed();
+                first.release();
+                let started = Instant::now();
+                let status = owner.rename(dir, "e", false).await;
+                assert_eq!(status, crate::ntstatus::STATUS_ACCESS_DENIED, "{what}");
+                assert!(started.elapsed() >= RENAME_WAIT, "{what}");
                 drop(held);
-                assert!(
-                    matches!(renamed, Err(SmbError::AccessDenied)),
-                    "{what}: {renamed:?}"
-                );
-                assert!(took >= RENAME_WAIT, "{what}: {took:?}");
                 assert_eq!(host_names(stored), names, "{what}");
             }
+            owner.close(dir).await;
         }
     }
 }

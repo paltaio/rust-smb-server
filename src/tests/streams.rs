@@ -67,7 +67,7 @@ const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
 /// A CREATE request, opening an existing file for reading and writing and
 /// sharing everything unless set otherwise.
 #[derive(Clone, Copy)]
-struct Create<'a> {
+pub(crate) struct Create<'a> {
     name: &'a str,
     access: u32,
     share: u32,
@@ -77,7 +77,7 @@ struct Create<'a> {
 }
 
 impl<'a> Create<'a> {
-    fn new(name: &'a str) -> Self {
+    pub(crate) fn new(name: &'a str) -> Self {
         Self {
             name,
             access: RW,
@@ -88,7 +88,7 @@ impl<'a> Create<'a> {
         }
     }
 
-    fn access(self, access: u32, share: u32) -> Self {
+    pub(crate) fn access(self, access: u32, share: u32) -> Self {
         Self {
             access,
             share,
@@ -96,14 +96,14 @@ impl<'a> Create<'a> {
         }
     }
 
-    fn disposition(self, disposition: u32) -> Self {
+    pub(crate) fn disposition(self, disposition: u32) -> Self {
         Self {
             disposition,
             ..self
         }
     }
 
-    fn options(self, options: u32) -> Self {
+    pub(crate) fn options(self, options: u32) -> Self {
         Self { options, ..self }
     }
 
@@ -156,13 +156,13 @@ impl<'a> Create<'a> {
 }
 
 /// One connection to the share `home` of `state`.
-struct Client {
+pub(crate) struct Client {
     peer: Peer,
     state: Arc<ServerState>,
 }
 
 impl Client {
-    async fn new(state: &Arc<ServerState>) -> Self {
+    pub(crate) async fn new(state: &Arc<ServerState>) -> Self {
         Self::from_client(state, Uuid::nil()).await
     }
 
@@ -185,7 +185,7 @@ impl Client {
         }
     }
 
-    async fn open(&mut self, create: Create<'_>) -> FileId {
+    pub(crate) async fn open(&mut self, create: Create<'_>) -> FileId {
         let name = create.name;
         match self.create(create).await {
             Ok(created) => created.file_id,
@@ -212,7 +212,7 @@ impl Client {
             .file_attributes
     }
 
-    async fn close(&mut self, file_id: FileId) {
+    pub(crate) async fn close(&mut self, file_id: FileId) {
         let mut body = Vec::new();
         CloseRequest {
             structure_size: 24,
@@ -288,7 +288,7 @@ impl Client {
     }
 
     /// Renames `file_id` to `to` with FileRenameInformation.
-    async fn rename(&mut self, file_id: FileId, to: &str, replace: bool) -> u32 {
+    pub(crate) async fn rename(&mut self, file_id: FileId, to: &str, replace: bool) -> u32 {
         let buffer = if replace {
             rename_over(to)
         } else {
@@ -484,7 +484,7 @@ fn entry(name: &str, size: u64) -> (String, u64, u64) {
     (name.to_string(), size, size)
 }
 
-fn server_on(share: Share) -> Arc<ServerState> {
+pub(crate) fn server_on(share: Share) -> Arc<ServerState> {
     SmbServer::builder()
         .listen("127.0.0.1:0".parse().unwrap())
         .share(share)
@@ -1112,6 +1112,65 @@ fn rename_over(to: &str) -> Vec<u8> {
     let mut buffer = rename_to(to);
     buffer[0] = 1;
     buffer
+}
+
+#[tokio::test]
+async fn a_backend_access_denial_is_not_retried() {
+    let backend = crate::tests::faulty::Faulty::new(MemFsBackend::new().with_file("f", b"x"));
+    backend.fail_rename(1, crate::SmbError::AccessDenied);
+    let state = server_on(Share::new("home", backend.clone()).public());
+    let mut client = Client::new(&state).await;
+    let file = client
+        .open(Create::new("f").access(DELETE, SHARE_ALL))
+        .await;
+    let status = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        client.rename(file, "g", false),
+    )
+    .await
+    .expect("ordinary access denial returns immediately");
+    assert_eq!(status, ntstatus::STATUS_ACCESS_DENIED);
+    assert_eq!(backend.renames(), 1);
+    client.close(file).await;
+}
+
+#[tokio::test]
+async fn a_rename_retry_expires_while_a_create_holds_the_lock() {
+    use crate::backend::{RENAME_WAIT, RetryRename};
+    use crate::tests::faulty::Faulty;
+    use crate::tests::gated::{Gated, Op};
+
+    let files = Faulty::new(MemFsBackend::new().with_file("f", b"x"));
+    files.fail_rename(1, crate::SmbError::Io(std::io::Error::other(RetryRename)));
+    let backend = Gated::new(files.clone());
+    let refused = backend.arm_after(Op::Rename);
+    let opening = backend.arm_at(Op::Open, "other");
+    let state = server_on(Share::new("home", backend).public());
+    let mut owner = Client::new(&state).await;
+    let mut other = Client::new(&state).await;
+    let file = owner.open(Create::new("f").access(DELETE, SHARE_ALL)).await;
+
+    let rename = async {
+        let started = std::time::Instant::now();
+        let status = tokio::time::timeout(RENAME_WAIT * 2, owner.rename(file, "g", false))
+            .await
+            .expect("the rename expires while CREATE is still waiting");
+        assert!(started.elapsed() >= RENAME_WAIT);
+        opening.release();
+        status
+    };
+    let create = async {
+        refused.reached().await;
+        refused.release();
+        other
+            .open(Create::new("other").disposition(FILE_CREATE))
+            .await
+    };
+    let (status, created) = tokio::join!(rename, create);
+    assert_eq!(status, ntstatus::STATUS_ACCESS_DENIED);
+    assert_eq!(files.renames(), 1);
+    other.close(created).await;
+    owner.close(file).await;
 }
 
 #[tokio::test]

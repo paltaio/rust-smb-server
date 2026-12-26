@@ -230,7 +230,6 @@ impl<B: ShareBackend> Faulty<B> {
     }
 
     /// Fails the `nth` rename from now (1 is the next one) with `error`.
-    #[cfg(feature = "encryption")]
     pub(crate) fn fail_rename(&self, nth: usize, error: SmbError) {
         self.state.lock().unwrap().rename_fault = Some(Fault::new(nth, error));
     }
@@ -417,9 +416,7 @@ impl<B: ShareBackend> ShareBackend for Faulty<B> {
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
-        self.rename_entry(from, to, replace_if_exists)
-            .await
-            .map(|_| ())
+        crate::backend::rename_result(self.rename_entry(from, to, replace_if_exists).await)
     }
 
     async fn rename_entry(

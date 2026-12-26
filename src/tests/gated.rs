@@ -217,9 +217,7 @@ impl<B: ShareBackend> ShareBackend for Gated<B> {
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
-        self.rename_entry(from, to, replace_if_exists)
-            .await
-            .map(|_| ())
+        crate::backend::rename_result(self.rename_entry(from, to, replace_if_exists).await)
     }
 
     async fn rename_entry(

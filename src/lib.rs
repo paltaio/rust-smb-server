@@ -157,9 +157,9 @@ SmbServer::builder()
 //!   remains, the rename fails with STATUS_ACCESS_DENIED, and so does a
 //!   rename of the share root. Otherwise the rename calls
 //!   [`ShareBackend::rename`] and then moves the path of every open of the
-//!   old name. Renames on one share run
-//!   one at a time, and a CREATE or a delete waits for a rename in
-//!   progress. The backend keeps those handles working on the renamed file.
+//!   old name. Rename attempts on one share run one at a time. A CREATE
+//!   or delete waits for the current attempt and can run between retries.
+//!   The backend keeps those handles working on the renamed file.
 //! - A CREATE that makes or overwrites a file passes the attributes it asks
 //!   for to [`Handle::set_attributes`] when they differ from what
 //!   [`Handle::stat`] reports. If that returns [`SmbError::NotSupported`],

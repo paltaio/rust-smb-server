@@ -5,7 +5,7 @@
 //! through validated `SmbPath`s and the small structs below.
 
 use async_trait::async_trait;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::ea::Ea;
 use crate::error::{SmbError, SmbResult};
@@ -313,6 +313,56 @@ pub enum RenameOutcome {
     Moved,
     /// The source was unlinked and the destination entry survived.
     KeptDestination,
+}
+
+/// Only a refused Windows rename that has not moved the entry carries this error.
+#[derive(Debug, thiserror::Error)]
+#[error("Windows refused the rename")]
+pub(crate) struct RetryRename;
+
+impl RetryRename {
+    pub(crate) fn matches(error: &SmbError) -> bool {
+        matches!(error, SmbError::Io(e) if e.get_ref().is_some_and(|inner| inner.is::<Self>()))
+    }
+}
+
+#[cfg(any(feature = "localfs", feature = "encryption", test))]
+pub(crate) fn rename_result(result: SmbResult<RenameOutcome>) -> SmbResult<()> {
+    match result {
+        Err(e) if RetryRename::matches(&e) => Err(SmbError::AccessDenied),
+        other => other.map(|_| ()),
+    }
+}
+
+pub(crate) const RENAME_WAIT: Duration = Duration::from_secs(1);
+
+/// Back off from the first refusal, doubling from 1 ms up to 50 ms.
+#[derive(Default)]
+pub(crate) struct RenameWait {
+    deadline: Option<Instant>,
+    pauses: u32,
+}
+
+impl RenameWait {
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline.map(Into::into)
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.deadline.is_some_and(|end| Instant::now() >= end)
+    }
+
+    pub(crate) fn pause(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let end = self.deadline.get_or_insert(now + RENAME_WAIT);
+        let left = end.checked_duration_since(now)?;
+        let pause = match self.pauses {
+            n @ 0..=5 => Duration::from_millis(1 << n),
+            _ => Duration::from_millis(50),
+        };
+        self.pauses += 1;
+        (!left.is_zero()).then_some(pause.min(left))
+    }
 }
 
 #[doc(hidden)]

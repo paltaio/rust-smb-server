@@ -897,6 +897,13 @@ pub struct Probe {
 }
 
 impl Probe {
+    async fn wait_for_rename(&self) {
+        self.counters.renames.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.counters.rename_gate {
+            gate.acquire().await.expect("gate").forget();
+        }
+    }
+
     async fn wait_for_unlink(&self) {
         if let Some(gate) = &self.counters.unlink_gate {
             self.counters.unlink_started.notify_one();
@@ -976,9 +983,8 @@ impl ShareBackend for Probe {
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
-        self.rename_entry(from, to, replace_if_exists)
-            .await
-            .map(|_| ())
+        self.wait_for_rename().await;
+        self.inner.rename(from, to, replace_if_exists).await
     }
 
     async fn rename_entry(
@@ -987,10 +993,7 @@ impl ShareBackend for Probe {
         to: &SmbPath,
         replace_if_exists: bool,
     ) -> SmbResult<smb_server::RenameOutcome> {
-        self.counters.renames.fetch_add(1, Ordering::SeqCst);
-        if let Some(gate) = &self.counters.rename_gate {
-            gate.acquire().await.expect("gate").forget();
-        }
+        self.wait_for_rename().await;
         self.inner.rename_entry(from, to, replace_if_exists).await
     }
 

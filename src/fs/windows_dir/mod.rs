@@ -38,8 +38,8 @@
 //! one open directory do not share a position.
 //!
 //! A rename refused with STATUS_ACCESS_DENIED, as a directory rename is
-//! while something has an entry below it open, is tried again for up to
-//! [`RENAME_WAIT`].
+//! while something has an entry below it open, is retried by SET_INFO
+//! after it releases the share lock.
 //!
 //! The SMB client of Windows can send a create as the open of another
 //! spelling of the name that another program has open, and can drop a
@@ -62,7 +62,6 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use tracing::{debug, error, warn};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -93,6 +92,8 @@ use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 
 use super::local::{filetime_to_system_time, is_hidden, special_file};
+pub(crate) use crate::backend::RenameWait as Wait;
+use crate::backend::RetryRename;
 pub(crate) use crate::host::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, nt_error, refuses_posix,
 };
@@ -159,10 +160,6 @@ const FILE_REMOTE_DEVICE: u32 = 0x10;
 
 /// Longest path FileNormalizedNameInformation reports, in UTF-16 units.
 const MAX_PATH_UNITS: usize = 32767;
-
-/// Longest time a rename refused with STATUS_ACCESS_DENIED is tried again,
-/// from its first refusal.
-pub(crate) const RENAME_WAIT: Duration = Duration::from_secs(1);
 
 const ERROR_ACCESS_DENIED: i32 = 5;
 pub(crate) const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -839,8 +836,7 @@ impl RootVolume {
     ///
     /// A plain rename refused with ERROR_ACCESS_DENIED, such as one onto a
     /// file open elsewhere, is tried with POSIX semantics too, unless the
-    /// volume refused those before. A refusal with STATUS_ACCESS_DENIED is
-    /// tried again as [`Wait`] says, then fails.
+    /// volume refused those before.
     fn rename(
         &self,
         file: &fs::File,
@@ -853,33 +849,28 @@ impl RootVolume {
         } else {
             0
         };
-        let mut wait = Wait::default();
-        loop {
-            let refused = match set_name(file, dir, name, FileRenameInformation, flags) {
-                Err(status) if dos_error(status) == ERROR_ACCESS_DENIED => status,
-                renamed => return renamed,
-            };
-            if !self.no_posix_renames.load(Ordering::Relaxed) {
-                let posix = set_name(
-                    file,
-                    dir,
-                    name,
-                    FileRenameInformationEx,
-                    flags | FILE_RENAME_POSIX_SEMANTICS,
-                );
-                match posix {
-                    Ok(()) => return Ok(()),
-                    Err(status) if dos_error(status) == ERROR_DIR_NOT_EMPTY => return Err(status),
-                    Err(status) if refuses_posix(status) => {
-                        self.no_posix_renames.store(true, Ordering::Relaxed);
-                    }
-                    Err(_) => {}
+        let refused = match set_name(file, dir, name, FileRenameInformation, flags) {
+            Err(status) if dos_error(status) == ERROR_ACCESS_DENIED => status,
+            renamed => return renamed,
+        };
+        if !self.no_posix_renames.load(Ordering::Relaxed) {
+            let posix = set_name(
+                file,
+                dir,
+                name,
+                FileRenameInformationEx,
+                flags | FILE_RENAME_POSIX_SEMANTICS,
+            );
+            match posix {
+                Ok(()) => return Ok(()),
+                Err(status) if dos_error(status) == ERROR_DIR_NOT_EMPTY => return Err(status),
+                Err(status) if refuses_posix(status) => {
+                    self.no_posix_renames.store(true, Ordering::Relaxed);
                 }
-            }
-            if refused != STATUS_ACCESS_DENIED || !wait.again() {
-                return Err(refused);
+                Err(_) => {}
             }
         }
+        Err(refused)
     }
 
     /// Makes the name the file system stored for what `file` made or
@@ -1037,9 +1028,17 @@ impl Names for EntryNames<'_> {
     }
 
     fn rename(&self, file: &fs::File, name: &[u16]) -> io::Result<()> {
-        self.volume
-            .rename(file, self.dir.as_raw_handle(), name, false)
-            .map_err(nt_error)
+        // Once the entry has a temporary name, finish the correction here.
+        let mut wait = Wait::default();
+        loop {
+            match self
+                .volume
+                .rename(file, self.dir.as_raw_handle(), name, false)
+            {
+                Err(STATUS_ACCESS_DENIED) if wait.again() => {}
+                renamed => return renamed.map_err(nt_error),
+            }
+        }
     }
 }
 
@@ -1064,33 +1063,12 @@ pub(crate) fn collided(e: &io::Error) -> Option<&Collided> {
     e.get_ref()?.downcast_ref::<Collided>()
 }
 
-/// The pauses between the tries of a refused call: 1, 2, 4, 8, 16 and
-/// 32 ms, then 50 ms each, until [`RENAME_WAIT`] has passed since the
-/// first refusal. Each pause sleeps the thread the call runs on.
-#[derive(Default)]
-pub(crate) struct Wait {
-    first: Option<Instant>,
-    pauses: u32,
-}
-
 impl Wait {
-    /// Called after each refusal: sleeps until the next try and returns
-    /// true, or returns false once [`RENAME_WAIT`] has passed since the
-    /// first refusal.
     pub(crate) fn again(&mut self) -> bool {
-        let first = *self.first.get_or_insert_with(Instant::now);
-        let Some(left) = RENAME_WAIT
-            .checked_sub(first.elapsed())
-            .filter(|left| !left.is_zero())
-        else {
+        let Some(pause) = self.pause() else {
             return false;
         };
-        let pause = match self.pauses {
-            n @ 0..=5 => Duration::from_millis(1 << n),
-            _ => Duration::from_millis(50),
-        };
-        self.pauses += 1;
-        std::thread::sleep(pause.min(left));
+        std::thread::sleep(pause);
         true
     }
 }
@@ -1691,8 +1669,8 @@ impl Dir {
     /// a file open elsewhere, is replaced with POSIX semantics where the
     /// volume has them. A rename refused with STATUS_ACCESS_DENIED, as a
     /// directory rename is while something has an entry below it open, is
-    /// tried again for up to [`RENAME_WAIT`]. On a remote root the entry
-    /// gets the name asked for, as [`RootVolume::settle`] says.
+    /// reported as [`RetryRename`]. On a remote root the entry gets the
+    /// name asked for, as [`RootVolume::settle`] says.
     pub(crate) fn rename(
         &self,
         from: impl AsRef<Path>,
@@ -1726,7 +1704,12 @@ impl Dir {
         )?;
         self.volume
             .rename(&file, target.dir(), &to_name, true)
-            .map_err(nt_error)?;
+            .map_err(|status| match status {
+                STATUS_ACCESS_DENIED => {
+                    io::Error::new(io::ErrorKind::PermissionDenied, RetryRename)
+                }
+                _ => nt_error(status),
+            })?;
         if !remote {
             return Ok(());
         }
