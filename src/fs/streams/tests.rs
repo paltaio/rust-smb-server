@@ -934,6 +934,94 @@ fn is_root() -> bool {
 }
 
 #[tokio::test]
+async fn sweep_detaches_copied_spilled_streams_safely() {
+    use std::sync::atomic::Ordering;
+
+    if !alone_in_child("sweep_detaches_copied_spilled_streams_safely") {
+        return;
+    }
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let data = pattern(70_000);
+    create(&backend, "orig", "s", &data).await;
+    let orig = td.path().join("orig");
+    let copy = td.path().join("copy");
+    let shared = entry(&td, "orig");
+    let copy_file = || {
+        std::fs::copy(&orig, &copy).unwrap();
+        copy_record(&td, "orig", "copy");
+        assert_ne!(id(&td, "orig"), id(&td, "copy"));
+        assert_eq!(entry(&td, "copy"), shared);
+    };
+
+    copy_file();
+    assert_eq!(backend.sweep_streams().await.unwrap(), 0);
+    let detached = entry(&td, "copy");
+    assert!(detached.is_dir());
+    assert!(!detached.join("unreferenced").exists());
+    create(&backend, "orig", "s", b"edit").await;
+    let (h, _) = open(&backend, "copy", "s", OpenIntent::Open).await.unwrap();
+    let bytes = h.read(0, data.len() as u32).await.unwrap();
+    assert_eq!(&bytes[..4], &data[..4], "the original changed the copy");
+    assert_eq!(bytes[..], data);
+    assert_ne!(detached, shared);
+    h.close().await.unwrap();
+
+    // Reclaim the detached entry while a second copy fails to detach.
+    std::fs::remove_file(&copy).unwrap();
+    assert_eq!(backend.sweep_streams().await.unwrap(), 0);
+    create(&backend, "orig", "s", &data).await;
+    copy_file();
+    std::fs::hard_link(&copy, td.path().join("alias")).unwrap();
+    let record = xattr(&copy, "user.smb-server.streams").unwrap();
+    spill::FAIL_RENAME_SYNC.store(true, Ordering::SeqCst);
+    assert_eq!(backend.sweep_streams().await.unwrap(), 1);
+    assert!(!spill::FAIL_RENAME_SYNC.load(Ordering::SeqCst));
+    assert_eq!(xattr(&copy, "user.smb-server.streams").unwrap(), record);
+    let entries: Vec<_> = std::fs::read_dir(td.path().join(".smb-streams"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(entries, [shared]);
+    for path in ["orig", "copy"] {
+        let (h, _) = open(&backend, path, "s", OpenIntent::Open).await.unwrap();
+        assert_eq!(h.read(0, data.len() as u32).await.unwrap()[..], data);
+        h.close().await.unwrap();
+    }
+
+    std::fs::remove_file(td.path().join("alias")).unwrap();
+    std::fs::remove_file(orig).unwrap();
+    assert_eq!(backend.sweep_streams().await.unwrap(), 0);
+    assert_eq!(xattr(&copy, "user.smb-server.streams").unwrap(), record);
+    assert_eq!(std::fs::read(spilled(&td, "copy", "s")).unwrap(), data);
+}
+
+#[tokio::test]
+async fn a_sweep_preserves_a_concurrent_write_to_a_copy() {
+    let Some((td, backend)) = backend() else {
+        return;
+    };
+    let data = pattern(70_000);
+    create(&backend, "orig", "s", &data).await;
+    let other = LocalFsBackend::new(td.path()).unwrap();
+    std::fs::create_dir(td.path().join("d")).unwrap();
+    std::fs::copy(td.path().join("orig"), td.path().join("d/copy")).unwrap();
+    copy_record(&td, "orig", "d/copy");
+    std::fs::hard_link(td.path().join("d/copy"), td.path().join("link")).unwrap();
+    let (h, _) = open(&backend, "link", "s", OpenIntent::Open).await.unwrap();
+    let (sweep, write) = tokio::join!(other.sweep_streams(), h.write(0, b"copy"));
+    assert_eq!(sweep.unwrap(), 0);
+    assert_eq!(write.unwrap(), 4);
+    assert_eq!(&h.read(0, 4).await.unwrap()[..], b"copy");
+    assert_eq!(entry(&td, "link"), entry(&td, "d/copy"));
+    assert_ne!(entry(&td, "link"), entry(&td, "orig"));
+    assert_eq!(std::fs::read(spilled(&td, "orig", "s")).unwrap(), data);
+    h.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn removed_files_leave_their_streams_for_a_sweep() {
     let Some((td, backend)) = backend() else {
         return;

@@ -94,15 +94,16 @@ use crate::wildcard::Pattern;
 /// a random id that the file keeps in the extended attribute
 /// `user.smb-server.streams` (its record) with its identity, so its streams
 /// follow it through renames and hard links. A file that carries another
-/// file's record, as a copy with its extended attributes does, reads that
-/// file's streams, and gets an id of its own with a copy of them before any
-/// of them changes. The identity is the file handle where the filesystem
-/// gives one, else the inode number and birth time; on filesystems whose
-/// inode numbers or handles change, such as some FUSE filesystems, every
-/// file looks like a copy and copies its streams once more each time, and a
-/// file in a snapshot reads the live file's streams in the store. A record
-/// of another store is left alone, and that file's streams stay in extended
-/// attributes. Removed files leave their streams in the store until
+/// file's record, as a copy with its extended attributes does, sees
+/// changes to the original's stored streams until the copy gets its own
+/// entry. This happens when the copy changes a stored stream or a sweep
+/// finds both files and copies the streams. The identity is the file
+/// handle where available, else the inode number and birth time. On
+/// filesystems whose inode numbers or handles change, such as some FUSE
+/// filesystems, every file looks like a copy and copies its streams once
+/// more each time. A record of another store is left alone, and that
+/// file's streams stay in extended attributes. Removed files leave their
+/// streams in the store until
 /// [`LocalFsBackend::sweep_streams`] removes them. A stream whose name
 /// takes more than 126 bytes in UTF-8 cannot move to the store, and a
 /// write past what its extended attribute holds fails with
@@ -408,6 +409,11 @@ impl LocalFsBackend {
     /// deleted, through the server or on the host, or replaced without
     /// their extended attributes. Returns how many files' streams went.
     ///
+    /// When the walk finds both a file and a copy with the same record,
+    /// the sweep gives the copy its own entry with the current streams.
+    /// If copying fails, the sweep logs a warning and continues. The copy
+    /// still shares the original's stored streams.
+    ///
     /// An entry of the store goes once two sweeps in a row found no file
     /// referring to it and no request used it in between, so a file moved
     /// while one sweep walked the share keeps its streams; space a deleted
@@ -416,11 +422,10 @@ impl LocalFsBackend {
     /// holds nothing; the pass over the store that follows makes stream
     /// requests that use the store wait until it is done, a pause that
     /// grows with the number of entries and with the size of those it
-    /// removes. Any `user.smb-server.streams` attribute keeps the entry it
-    /// names. A file or directory the walk cannot read fails the sweep
-    /// before anything is removed; a failure in the pass over the store
-    /// leaves the entries it had not reached yet. Linux only; elsewhere it
-    /// removes nothing.
+    /// copies or removes. Any `user.smb-server.streams` attribute keeps
+    /// the entry it names. If the walk cannot read a file or directory,
+    /// the sweep fails before removing anything. An error during cleanup
+    /// leaves the remaining entries in place. The sweep runs only on Linux.
     pub async fn sweep_streams(&self) -> io::Result<usize> {
         #[cfg(target_os = "linux")]
         {

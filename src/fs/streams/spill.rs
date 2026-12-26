@@ -11,16 +11,15 @@
 //! handle where the filesystem gives one, else its inode number and birth
 //! time.
 //!
-//! A record whose identity is not the file's own makes the file a copy of
-//! that file, or a file put in its place: it reads that file's spilled
-//! streams, and gets an entry of its own, with a copy of them, before any
-//! of its spilled streams change. A file whose identity changes, as after
-//! a restore from backup, copies its streams once that way; a file in a
-//! snapshot reads the spilled streams of the live file until it changes
-//! them. A record of another store, or one naming an entry whose `owner`
-//! file holds another record, is left alone, and the file keeps its
-//! streams in extended attributes only. A record of this store naming an
-//! entry it no longer has gets a new entry when a stream spills.
+//! A file carrying another file's record shares its spilled streams.
+//! A write to the copy's spilled streams gives it a separate entry, as
+//! does a sweep that finds both files. A file restored from backup with
+//! a new identity also counts as a copy.
+//!
+//! A record from another store, or one that differs from the entry's
+//! `owner` file, stays untouched. The file keeps its streams in extended
+//! attributes only. If this store has lost the entry a record names, the
+//! next spill creates a new entry.
 //!
 //! The store, its entries and their files are opened one name at a time
 //! without following symlinks, and used only when they belong to the
@@ -129,13 +128,13 @@ fn foreign() -> io::Error {
 
 /// What a record says identifies a file: kind 1 is a file handle (type,
 /// then handle bytes), kind 0 an inode number and birth time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Identity(Vec<u8>);
 
 /// A record: the entry id, the id of the store it is in, the layout
 /// version, then the identity of the file it was made for. A sweep reads
 /// the first 16 bytes of any record as the id of an entry it keeps.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Record {
     id: [u8; 16],
     store: [u8; 16],
@@ -251,22 +250,6 @@ fn read_record(fd: &impl AsFd) -> io::Result<Found> {
         Ok(len) => Ok(Record::decode(&buf[..len]).map_or(Found::Unreadable, Found::Record)),
         Err(Errno::NODATA | Errno::NOTSUP) => Ok(Found::None),
         Err(Errno::RANGE) => Ok(Found::Unreadable),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// The entry id at the start of the record of the file `fd` is open on,
-/// whatever layout the rest has.
-fn record_id(fd: &impl AsFd) -> io::Result<Option<[u8; 16]>> {
-    let mut buf = [0u8; 256];
-    match rustix::fs::fgetxattr(fd, RECORD_ATTR, &mut buf[..]) {
-        Ok(len) if len >= 16 => Ok(Some(buf[..16].try_into().unwrap())),
-        Ok(_) | Err(Errno::NODATA | Errno::NOTSUP) => Ok(None),
-        Err(Errno::RANGE) => {
-            let mut value = vec![0u8; 65536];
-            let len = rustix::fs::fgetxattr(fd, RECORD_ATTR, &mut value[..])?;
-            Ok((len >= 16).then(|| value[..16].try_into().unwrap()))
-        }
         Err(e) => Err(e.into()),
     }
 }
@@ -454,8 +437,8 @@ fn names(dir: &Dir, max: usize) -> io::Result<Vec<StreamName>> {
 // ---------------------------------------------------------------------------
 
 /// Held shared by every use of a store, and exclusively by a sweep while
-/// it removes entries. One per store directory in the process, so backends
-/// sharing a store share it.
+/// it copies or removes entries. All backends in the process that use
+/// the same store directory share this lock.
 #[derive(Default)]
 struct SweepLock {
     state: Mutex<(usize, bool)>,
@@ -557,11 +540,15 @@ enum At {
 
 /// The store directory, open and in use: entries are not removed while it
 /// is held.
-pub(in crate::fs) struct Held {
+pub(super) struct Held {
+    pub(super) store: StoreDir,
+    _shared: Shared,
+}
+
+pub(super) struct StoreDir {
     dir: Dir,
     /// The store's id, which its records carry.
     id: [u8; 16],
-    _shared: Shared,
 }
 
 /// The spilled streams of one file: the store entry they are in and their
@@ -579,9 +566,12 @@ enum Standing {
     Foreign,
     /// A record of this store naming an entry it no longer has.
     Lost,
-    /// A record naming an entry of this store, given to this file
-    /// (`owned`) or to the file it is a copy of.
-    Entry { dir: Dir, owned: bool },
+    /// A verified record and the identity of the file carrying it.
+    Entry {
+        dir: Dir,
+        record: Record,
+        identity: Identity,
+    },
 }
 
 /// The id of the store `dir`. A store without one takes the id its
@@ -841,7 +831,7 @@ impl Store {
 
     /// The store directory, made with `create` and held. `None` if it is
     /// missing.
-    pub(in crate::fs) fn hold(&self, create: bool) -> io::Result<Option<Held>> {
+    pub(super) fn hold(&self, create: bool) -> io::Result<Option<Held>> {
         let Some(PrivateDir { dir, key }) = self.dir(create)? else {
             return Ok(None);
         };
@@ -853,21 +843,22 @@ impl Store {
             refused()
         })?;
         Ok(Some(Held {
-            dir,
-            id,
+            store: StoreDir { dir, id },
             _shared: shared,
         }))
     }
+}
 
+impl StoreDir {
     /// What the record of the file `fd` is open on means here.
-    fn standing(&self, held: &Held, fd: &File) -> io::Result<Standing> {
+    fn standing(&self, fd: &File) -> io::Result<Standing> {
         let record = match read_record(fd)? {
             Found::None => return Ok(Standing::None),
             Found::Unreadable => return Ok(Standing::Foreign),
-            Found::Record(record) if record.store != held.id => return Ok(Standing::Foreign),
+            Found::Record(record) if record.store != self.id => return Ok(Standing::Foreign),
             Found::Record(record) => record,
         };
-        let dir = match open_entry(&held.dir, &record.dir_name()) {
+        let dir = match open_entry(&self.dir, &record.dir_name()) {
             Ok(Some(dir)) => dir,
             Ok(None) => return Ok(Standing::Lost),
             Err(e) if not_ours(&e) => return Ok(Standing::Foreign),
@@ -888,20 +879,18 @@ impl Store {
         if let Err(e) = remove_if_there(&dir, UNREFERENCED) {
             debug!(error = %e, "store entry in use left marked unreferenced");
         }
-        let owned = record.of == identity_of(fd)?;
-        Ok(Standing::Entry { dir, owned })
+        Ok(Standing::Entry {
+            dir,
+            record,
+            identity: identity_of(fd)?,
+        })
     }
 
     /// The spilled streams of the file `fd` is open on, at most `max`,
     /// where its record points, also when the file is a copy that has no
     /// entry of its own yet.
-    pub(in crate::fs) fn find(
-        &self,
-        held: &Held,
-        fd: &File,
-        max: usize,
-    ) -> io::Result<Option<Spilled>> {
-        match self.standing(held, fd)? {
+    pub(super) fn find(&self, fd: &File, max: usize) -> io::Result<Option<Spilled>> {
+        match self.standing(fd)? {
             Standing::Entry { dir, .. } => {
                 let names = names(&dir, max)?;
                 Ok(Some(Spilled { dir, names }))
@@ -913,21 +902,21 @@ impl Store {
     /// Makes an entry for the file `fd` is open on, with the identity
     /// `of`, and returns it with its record, which the file does not carry
     /// yet.
-    fn make_entry(&self, held: &Held, of: Identity) -> io::Result<(Record, Dir)> {
+    fn make_entry(&self, of: Identity) -> io::Result<(Record, Dir)> {
         loop {
             let record = Record {
                 id: new_id()?,
-                store: held.id,
+                store: self.id,
                 of: of.clone(),
             };
             let name = record.dir_name();
-            match rustix::fs::mkdirat(&held.dir, &name, Mode::RWXU) {
+            match rustix::fs::mkdirat(&self.dir, &name, Mode::RWXU) {
                 Ok(()) => {}
                 Err(Errno::EXIST) => continue,
                 Err(e) => return Err(e.into()),
             }
             let made = (|| {
-                let dir = open_entry(&held.dir, &name)?.ok_or(io::ErrorKind::NotFound)?;
+                let dir = open_entry(&self.dir, &name)?.ok_or(io::ErrorKind::NotFound)?;
                 let owner = open_file(
                     &dir,
                     OWNER_FILE,
@@ -937,13 +926,13 @@ impl Store {
                 owner.write_all_at(&record.encode(), 0)?;
                 owner.sync_all()?;
                 rustix::fs::fsync(&dir)?;
-                rustix::fs::fsync(&held.dir)?;
+                rustix::fs::fsync(&self.dir)?;
                 Ok(dir)
             })();
             return match made {
                 Ok(dir) => Ok((record, dir)),
                 Err(e) => {
-                    let _ = held.dir.remove_dir_all(&name);
+                    let _ = self.dir.remove_dir_all(&name);
                     Err(e)
                 }
             };
@@ -952,17 +941,24 @@ impl Store {
 
     /// Gives the file `fd` is open on an entry of its own when it reads
     /// another file's: a new id, with a copy of the streams there. Called
-    /// before any of the file's spilled streams change.
-    fn claim(&self, held: &Held, fd: &File) -> io::Result<()> {
+    /// before a write or by a sweep that saw the same record on its owner.
+    fn claim(
+        &self,
+        fd: &File,
+        expected: Option<(&Record, &Identity)>,
+    ) -> io::Result<Option<[u8; 16]>> {
         let Standing::Entry {
             dir: source,
-            owned: false,
-            ..
-        } = self.standing(held, fd)?
+            record,
+            identity,
+        } = self.standing(fd)?
         else {
-            return Ok(());
+            return Ok(None);
         };
-        let (mine, dir) = self.make_entry(held, identity_of(fd)?)?;
+        if identity == record.of || expected.is_some_and(|pair| pair != (&record, &identity)) {
+            return Ok(Some(record.id));
+        }
+        let (mine, dir) = self.make_entry(identity)?;
         let copied = (|| {
             let spilled = Spilled {
                 dir,
@@ -972,34 +968,37 @@ impl Store {
                 let from = open_file(&source, &file_name(&stream)?, OFlags::RDONLY)?;
                 spilled.put(&stream, |to| fill(to, &from, None).map(drop))?;
             }
-            write_record(fd, &mine, XattrFlags::REPLACE)
+            if !matches!(read_record(fd)?, Found::Record(current) if current == record) {
+                return Err(Errno::AGAIN.into());
+            }
+            write_record(fd, &mine, XattrFlags::REPLACE)?;
+            Ok(Some(mine.id))
         })();
-        if copied.is_err() {
-            let _ = held.dir.remove_dir_all(mine.dir_name());
+        if copied.is_err()
+            && let Err(e) = self.dir.remove_dir_all(mine.dir_name())
+        {
+            warn!(error = %e, "could not remove incomplete stream entry");
         }
         copied
     }
 
     /// The spilled streams of the file `fd` is open on, in an entry of its
     /// own: a copy claims one first.
-    pub(in crate::fs) fn find_own(
-        &self,
-        held: &Held,
-        fd: &File,
-        max: usize,
-    ) -> io::Result<Option<Spilled>> {
-        self.claim(held, fd)?;
-        self.find(held, fd, max)
+    pub(super) fn find_own(&self, fd: &File, max: usize) -> io::Result<Option<Spilled>> {
+        self.claim(fd, None)?;
+        self.find(fd, max)
     }
 
     /// The entry of the file `fd` is open on, its own, made when it has
     /// none. Fails for a file whose record belongs to someone else.
-    pub(in crate::fs) fn own(&self, held: &Held, fd: &File, max: usize) -> io::Result<Spilled> {
-        self.claim(held, fd)?;
-        let flags = match self.standing(held, fd)? {
+    pub(super) fn own(&self, fd: &File, max: usize) -> io::Result<Spilled> {
+        self.claim(fd, None)?;
+        let flags = match self.standing(fd)? {
             Standing::Entry {
-                dir, owned: true, ..
-            } => {
+                dir,
+                record,
+                identity,
+            } if identity == record.of => {
                 let names = names(&dir, max)?;
                 return Ok(Spilled { dir, names });
             }
@@ -1007,9 +1006,9 @@ impl Store {
             Standing::None => XattrFlags::CREATE,
             Standing::Lost => XattrFlags::REPLACE,
         };
-        let (record, dir) = self.make_entry(held, identity_of(fd)?)?;
+        let (record, dir) = self.make_entry(identity_of(fd)?)?;
         if let Err(e) = write_record(fd, &record, flags) {
-            let _ = held.dir.remove_dir_all(record.dir_name());
+            let _ = self.dir.remove_dir_all(record.dir_name());
             return Err(match e.raw_os_error().map(Errno::from_raw_os_error) {
                 Some(Errno::EXIST | Errno::NODATA) => foreign(),
                 _ => e,
@@ -1020,10 +1019,12 @@ impl Store {
             names: Vec::new(),
         })
     }
+}
 
-    /// Removes the store entries that no record names, two sweeps in a row
-    /// and with no use in between, and the leftovers of writes that did
-    /// not finish. Returns how many entries went.
+impl Store {
+    /// Detaches copies whose owners are present, then removes the store
+    /// entries that no record names for two sweeps in a row
+    /// with no use in between. Returns the number of entries removed.
     ///
     /// The walk of the share holds nothing; only the pass over the store
     /// holds it, and stream requests that use the store wait for it. A
@@ -1034,8 +1035,11 @@ impl Store {
         let Some(store) = self.dir(false)? else {
             return Ok(0);
         };
-        let used = referenced(root, store.key)?;
+        let mut refs = referenced(root, store.key)?;
         let _all = Exclusive::take(sweep_lock(store.key));
+        if let Err(e) = refs.detach(root, &store.dir) {
+            warn!(error = %e, "could not open stream store to detach copies");
+        }
         let mut removed = 0;
         for entry in store.dir.entries()? {
             let name = entry?.file_name();
@@ -1048,7 +1052,7 @@ impl Store {
             let Some(dir) = open_entry(&store.dir, name)? else {
                 continue;
             };
-            if used.contains(id.as_slice()) {
+            if refs.used.contains(id.as_slice()) {
                 remove_if_there(&dir, UNREFERENCED)?;
                 drop_leftovers(&dir)?;
             } else if exists(&dir, UNREFERENCED) {
@@ -1066,18 +1070,99 @@ impl Store {
     }
 }
 
-/// The ids the records of the files and directories below `root` name.
-/// Directories are walked by path, each opened one name at a time without
-/// following symlinks, so the walk holds two descriptors at most.
-fn referenced(root: &Dir, store_key: (u64, u64)) -> io::Result<HashSet<Vec<u8>>> {
-    let mut used = HashSet::new();
-    let mut note = |fd: &dyn AsFd| -> io::Result<()> {
-        if let Some(id) = record_id(&fd.as_fd())? {
-            used.insert(id.to_vec());
+#[derive(Default)]
+struct References {
+    used: HashSet<[u8; 16]>,
+    owners: HashSet<Record>,
+    // Hard links get one attempt per sweep, even when the first attempt fails.
+    copies: HashMap<(Record, Identity), Vec<OsString>>,
+}
+
+impl References {
+    fn note(
+        &mut self,
+        fd: &impl AsFd,
+        path: &[OsString],
+        name: Option<OsString>,
+    ) -> io::Result<()> {
+        let mut buf = [0u8; 256];
+        let mut large;
+        let value = match rustix::fs::fgetxattr(fd, RECORD_ATTR, &mut buf[..]) {
+            Ok(len) => &buf[..len],
+            Err(Errno::NODATA | Errno::NOTSUP) => return Ok(()),
+            Err(Errno::RANGE) => {
+                large = vec![0u8; super::MAX_VALUE];
+                let len = rustix::fs::fgetxattr(fd, RECORD_ATTR, &mut large[..])?;
+                &large[..len]
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // Even a record of an unknown version keeps its entry alive.
+        if let Some(id) = value.first_chunk::<16>() {
+            self.used.insert(*id);
+        }
+        let Some(record) = Record::decode(value) else {
+            return Ok(());
+        };
+        match identity_of(fd) {
+            Ok(of) if of == record.of => {
+                self.owners.insert(record);
+            }
+            Ok(of) => {
+                self.copies.entry((record, of)).or_insert_with(|| {
+                    let mut path = path.to_vec();
+                    path.extend(name);
+                    path
+                });
+            }
+            Err(e) => warn!(error = %e, "could not identify file with stored streams"),
         }
         Ok(())
+    }
+
+    /// Runs under the exclusive store lock. A request may have claimed
+    /// the copy between the walk and the lock.
+    fn detach(&mut self, root: &Dir, dir: &Dir) -> io::Result<()> {
+        self.copies
+            .retain(|(record, _), _| self.owners.contains(record));
+        if self.copies.is_empty() {
+            return Ok(());
+        }
+        let store = StoreDir {
+            dir: dir.try_clone()?,
+            id: store_id(dir)?,
+        };
+        for ((record, of), path) in &self.copies {
+            match reopen(root, path).and_then(|fd| store.claim(&fd, Some((record, of)))) {
+                Ok(Some(id)) => {
+                    self.used.insert(id);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(error = %e, entry = %record.dir_name(), "could not detach copied streams")
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Opens each component without following symlinks, including the last
+/// one, which can be a file or a directory.
+fn reopen(root: &Dir, path: &[OsString]) -> io::Result<File> {
+    let Some((name, parent)) = path.split_last() else {
+        return super::super::local::dir_as_file(root);
     };
-    note(&super::super::local::dir_as_file(root)?)?;
+    let dir = open_path(root, parent)?.ok_or(io::ErrorKind::NotFound)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let fd = rustix::fs::openat(&dir, name, flags, Mode::empty())?;
+    Ok(File::from(fd))
+}
+
+/// Walk by path to keep the descriptor count independent of tree size.
+fn referenced(root: &Dir, store_key: (u64, u64)) -> io::Result<References> {
+    let mut refs = References::default();
+    refs.note(&super::super::local::dir_as_file(root)?, &[], None)?;
     let mut pending: Vec<Vec<OsString>> = vec![Vec::new()];
     while let Some(path) = pending.pop() {
         let Some(dir) = open_path(root, &path)? else {
@@ -1087,7 +1172,7 @@ fn referenced(root: &Dir, store_key: (u64, u64)) -> io::Result<HashSet<Vec<u8>>>
             continue;
         }
         if !path.is_empty() {
-            note(&dir)?;
+            refs.note(&dir, &path, None)?;
         }
         for entry in dir.entries()? {
             let entry = entry?;
@@ -1104,14 +1189,14 @@ fn referenced(root: &Dir, store_key: (u64, u64)) -> io::Result<HashSet<Vec<u8>>>
             } else if file_type.is_file() {
                 let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
                 match rustix::fs::openat(&dir, &name, flags, Mode::empty()) {
-                    Ok(fd) => note(&fd)?,
+                    Ok(fd) => refs.note(&fd, &path, Some(name))?,
                     Err(Errno::NOENT | Errno::LOOP) => {}
                     Err(e) => return Err(e.into()),
                 }
             }
         }
     }
-    Ok(used)
+    Ok(refs)
 }
 
 /// Opens the directory `path` below `root` one name at a time without
@@ -1220,6 +1305,8 @@ impl Spilled {
             write(&file)?;
             file.sync_all()?;
             rustix::fs::renameat(&self.dir, &temp, &self.dir, &name)?;
+            #[cfg(test)]
+            crate::tests::faulty::check_fsync(&FAIL_RENAME_SYNC)?;
             rustix::fs::fsync(&self.dir)?;
             Ok(file)
         })();

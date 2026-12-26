@@ -415,9 +415,9 @@ impl<'a> Access<'a> {
 
     /// The store, held, made with `create`. `None` when it is missing, or
     /// for reading (`!create`) when it cannot be used.
-    fn held(&self, create: bool) -> io::Result<Option<&spill::Held>> {
+    fn held(&self, create: bool) -> io::Result<Option<&spill::StoreDir>> {
         if let Some(held) = self.held.get() {
-            return Ok(Some(held));
+            return Ok(Some(&held.store));
         }
         let held = match self.store.hold(create) {
             Ok(held) => held,
@@ -432,14 +432,14 @@ impl<'a> Access<'a> {
             }
             Err(e) => return Err(e),
         };
-        Ok(held.map(|held| self.held.get_or_init(|| held)))
+        Ok(held.map(|held| &self.held.get_or_init(|| held).store))
     }
 
     /// The streams as stored, the spilled ones where the file's record
     /// points, also for a copy without an entry of its own.
     fn view(&self) -> io::Result<View> {
         let spilled = match self.held(false)? {
-            Some(held) => self.store.find(held, self.fd, MAX_STREAMS)?,
+            Some(held) => held.find(self.fd, MAX_STREAMS)?,
             None => None,
         };
         View::load(self.fd, spilled)
@@ -449,7 +449,7 @@ impl<'a> Access<'a> {
     /// own: a copy claims one first.
     fn own_view(&self) -> io::Result<View> {
         let spilled = match self.held(false)? {
-            Some(held) => self.store.find_own(held, self.fd, MAX_STREAMS)?,
+            Some(held) => held.find_own(self.fd, MAX_STREAMS)?,
             None => None,
         };
         View::load(self.fd, spilled)
@@ -458,7 +458,7 @@ impl<'a> Access<'a> {
     /// The file's own store entry, made if it has none.
     fn own(&self) -> io::Result<Spilled> {
         let held = self.held(true)?.ok_or(io::ErrorKind::NotFound)?;
-        self.store.own(held, self.fd, MAX_STREAMS)
+        held.own(self.fd, MAX_STREAMS)
     }
 
     /// Moves the stream `stream`, an attribute holding `data`, to the
