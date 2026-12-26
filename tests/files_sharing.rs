@@ -79,6 +79,91 @@ async fn refused_overwrite_leaves_the_file_alone() {
     a.close(fa).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_enforced_under_root_and_new_create() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = tempdir().unwrap();
+    let path = td.path().join("f.txt");
+    std::fs::write(&path, b"keep").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let server = Server::public(local(td.path())).await;
+    let mut c = server.client().await;
+
+    for (disposition, access) in [
+        (FILE_OPEN, FILE_WRITE_DATA),
+        (FILE_OPEN_IF, FILE_APPEND_DATA),
+        (FILE_OVERWRITE, FILE_READ_DATA),
+        (FILE_OVERWRITE_IF, RW),
+        (FILE_SUPERSEDE, FILE_READ_DATA),
+    ] {
+        let result = c
+            .create(Create {
+                name: "f.txt",
+                disposition,
+                access,
+                ..Create::default()
+            })
+            .await;
+        assert_eq!(
+            result.map(|r| r.file_id),
+            Err(ntstatus::STATUS_ACCESS_DENIED),
+            "disposition {disposition}, access {access:#x}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    }
+
+    let attrs = c
+        .open("f.txt", FILE_WRITE_ATTRIBUTES, SHARE_ALL)
+        .await
+        .unwrap();
+    let set_attrs = async |client: &mut Client, attributes: u32| {
+        let mut data = vec![0; 40];
+        data[32..36].copy_from_slice(&attributes.to_le_bytes());
+        assert_eq!(
+            client.set_info(attrs, FILE_BASIC_INFORMATION, data).await,
+            0
+        );
+    };
+    set_attrs(&mut c, FILE_ATTRIBUTE_NORMAL).await;
+    let writer = c.open("f.txt", FILE_WRITE_DATA, SHARE_ALL).await.unwrap();
+    c.close(writer).await;
+    set_attrs(&mut c, FILE_ATTRIBUTE_READONLY).await;
+    c.close(attrs).await;
+    for disposition in [FILE_OPEN, FILE_OVERWRITE_IF] {
+        let status = c
+            .create(Create {
+                name: "f.txt",
+                access: RW | DELETE,
+                disposition,
+                options: FILE_DELETE_ON_CLOSE,
+                ..Create::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status, ntstatus::STATUS_CANNOT_DELETE);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    }
+
+    let new = c
+        .create(Create {
+            name: "new.txt",
+            disposition: FILE_CREATE,
+            attributes: FILE_ATTRIBUTE_READONLY,
+            ..Create::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(c.write(new.file_id, 0, b"fresh").await, Ok(5));
+    c.close(new.file_id).await;
+    assert_eq!(
+        c.open("new.txt", FILE_WRITE_DATA, SHARE_ALL).await,
+        Err(ntstatus::STATUS_ACCESS_DENIED)
+    );
+    assert_eq!(std::fs::read(td.path().join("new.txt")).unwrap(), b"fresh");
+}
+
 #[tokio::test]
 async fn overwrite_implied_access_only_at_admit() {
     let td = tempdir().unwrap();

@@ -682,12 +682,16 @@ impl Reserved {
     /// Check it before replacing attributes or truncating by name.
     async fn matches_path(&self, share: &ShareBindings, args: &CreateArgs) -> Result<bool, Failed> {
         let handle = probe_existing(share, &args.path, args.stream.as_ref(), args.opts).await?;
-        let result = handle
-            .stat()
-            .await
-            .map(|info| self.file.is_for(&info, &args.path));
+        let result = handle.stat().await;
         let _ = handle.close().await;
-        result.map_err(Failed::from)
+        let info = result?;
+        if !self.file.is_for(&info, &args.path) {
+            return Ok(false);
+        }
+        if let Some(status) = read_only_refusal(&info, args.opts) {
+            return Err(Failed::Refused(status));
+        }
+        Ok(true)
     }
 }
 
@@ -1128,7 +1132,6 @@ async fn attempt(
                 }
                 let request = open_request(true, break_handles);
                 let checks = Checks {
-                    delete_on_close: args.opts.delete_on_close,
                     no_ea_knowledge: args.no_ea_knowledge,
                     attributes: stream.is_none().then_some(args.new_attributes),
                 };
@@ -1220,10 +1223,11 @@ async fn attempt(
             return fail(e.to_nt_status());
         }
     };
-    // MS-FSA 2.1.5.1.2.1: a read-only file cannot be opened for deletion.
-    if args.delete_on_close && info.read_only {
+    if action == OpenAction::Opened
+        && let Some(status) = read_only_refusal(&info, args.opts)
+    {
         let _ = handle.close().await;
-        return fail(ntstatus::STATUS_CANNOT_DELETE);
+        return fail(status);
     }
     if action == OpenAction::Opened
         && args.no_ea_knowledge
@@ -1614,6 +1618,18 @@ async fn backend_open(
     let backend = share.backend.as_ref();
     let Some(stream) = stream else {
         let opened = backend.open(path, opts).await;
+        // The host may deny write access before we can check delete-on-close.
+        if matches!(opened, Err(SmbError::AccessDenied))
+            && opts.delete_on_close
+            && opts.write
+            && let Ok((file, _)) = backend.open(path, OpenOptions::default()).await
+        {
+            let info = file.stat().await;
+            let _ = file.close().await;
+            if info.is_ok_and(|info| info.read_only) {
+                return (false, Err(Failed::Refused(ntstatus::STATUS_CANNOT_DELETE)));
+            }
+        }
         let created = matches!(opened, Ok((_, OpenAction::Created)));
         return (created, opened.map_err(Failed::from));
     };
@@ -1695,6 +1711,20 @@ async fn backend_open(
             (false, Err(failed))
         }
     }
+}
+
+fn read_only_refusal(info: &FileInfo, opts: OpenOptions) -> Option<u32> {
+    if !info.read_only {
+        return None;
+    }
+    if opts.delete_on_close {
+        return Some(ntstatus::STATUS_CANNOT_DELETE);
+    }
+    let overwrite = matches!(
+        opts.intent,
+        OpenIntent::Truncate | OpenIntent::OverwriteOrCreate
+    );
+    (!info.is_directory && (opts.write || overwrite)).then_some(ntstatus::STATUS_ACCESS_DENIED)
 }
 
 /// Why the share refuses to open the named stream `stream` of the file
@@ -1835,9 +1865,7 @@ async fn reserve_existing(
         Ok(info) if checks.attributes.is_some_and(|asked| dropped(&info, asked)) => {
             Err(ntstatus::STATUS_ACCESS_DENIED.into())
         }
-        Ok(info) if checks.delete_on_close && info.read_only => {
-            Err(ntstatus::STATUS_CANNOT_DELETE.into())
-        }
+        Ok(info) if let Some(status) = read_only_refusal(&info, opts) => Err(status.into()),
         Ok(info) => {
             let needed = if checks.no_ea_knowledge {
                 refuse_needed_eas(handle.as_ref()).await
@@ -1859,8 +1887,6 @@ async fn reserve_existing(
 /// its place in the table.
 #[derive(Clone, Copy)]
 struct Checks {
-    /// The open asks for delete-on-close, which a read-only file refuses.
-    delete_on_close: bool,
     /// The open asks for FILE_NO_EA_KNOWLEDGE.
     no_ea_knowledge: bool,
     /// The attributes of an open that overwrites or supersedes the file
@@ -2210,6 +2236,33 @@ mod tests {
         req.write_to(&mut body)
             .expect("encoding into a Vec cannot fail");
         body
+    }
+
+    #[tokio::test]
+    async fn a_read_only_file_refuses_writes_before_the_backend_truncates() {
+        use crate::tests::peer::{Peer, status};
+
+        let files = MemFsBackend::new().with_file("f.txt", b"keep");
+        let (file, _) = files
+            .open(&"f.txt".parse().unwrap(), OpenOptions::default())
+            .await
+            .unwrap();
+        file.set_attributes(FILE_ATTRIBUTE_READONLY).await.unwrap();
+        file.close().await.unwrap();
+        let state = SmbServer::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .share(Share::new("home", files.clone()).public())
+            .build()
+            .unwrap()
+            .state();
+        let mut peer = Peer::new(&state, false).await;
+        for disposition in [FILE_OPEN, FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE] {
+            let body = create_body("f.txt", disposition);
+            let (_, reply) = peer.request(&state, Command::Create, &body).await;
+            assert_eq!(status(&reply), ntstatus::STATUS_ACCESS_DENIED);
+            assert_eq!(files.contents("f.txt").unwrap(), b"keep");
+            assert_eq!(files.open_handles(), 0);
+        }
     }
 
     #[tokio::test]

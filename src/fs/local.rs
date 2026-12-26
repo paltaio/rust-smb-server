@@ -1774,17 +1774,29 @@ fn is_special(ty: &super::dir::FileType) -> bool {
     }
 }
 
-/// Fails as changed unless `fd` is open on a regular file, as a name
-/// replaced since it was checked may not be, then clears the O_NONBLOCK
-/// the open used, so reads and writes of the file block as usual.
+/// Check the opened file before truncating it. A privileged open can
+/// succeed even when the file has no write bits.
 #[cfg(unix)]
-fn check_regular_and_clear_nonblock(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
+fn finish_file_open(
+    fd: &impl std::os::fd::AsFd,
+    opts: OpenOptions,
+    action: OpenAction,
+) -> io::Result<()> {
     use rustix::fs::{FileType, OFlags};
-    if FileType::from_raw_mode(rustix::fs::fstat(fd)?.st_mode) != FileType::RegularFile {
+    let mode = rustix::fs::fstat(fd)?.st_mode;
+    if FileType::from_raw_mode(mode) != FileType::RegularFile {
         return Err(changed());
+    }
+    if mode & 0o222 == 0
+        && (action == OpenAction::Overwritten || (action == OpenAction::Opened && opts.write))
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
     let flags = rustix::fs::fcntl_getfl(fd)?;
     rustix::fs::fcntl_setfl(fd, flags.difference(OFlags::NONBLOCK))?;
+    if action == OpenAction::Overwritten {
+        rustix::fs::ftruncate(fd, 0)?;
+    }
     Ok(())
 }
 
@@ -1854,10 +1866,6 @@ fn open_file(
     created.read(opts.read).write(true).create_new(true);
     let mut truncated = DirOpenOptions::new();
     truncated.read(opts.read).write(true);
-    // Windows refuses to truncate a HIDDEN or SYSTEM file as it opens it;
-    // the file is emptied once open instead.
-    #[cfg(unix)]
-    truncated.truncate(true);
     #[cfg(unix)]
     for options in [&mut created, &mut truncated] {
         use cap_std::fs::OpenOptionsExt as _;
@@ -1905,9 +1913,10 @@ fn open_file(
         }
     };
     #[cfg(unix)]
-    check_regular_and_clear_nonblock(&file)?;
+    finish_file_open(&file, opts, action)?;
     #[cfg(windows)]
     if action == OpenAction::Overwritten {
+        // Windows refuses to truncate a HIDDEN or SYSTEM file as it opens it.
         file.set_len(0)?;
     }
     Ok((file, action))
@@ -1937,7 +1946,7 @@ fn open_file_nofollow(
             OFlags::RDONLY
         };
     let created = base | access(true) | OFlags::CREATE | OFlags::EXCL;
-    let truncated = base | access(true) | OFlags::TRUNC;
+    let truncated = base | access(true);
     let open = |flags: OFlags| -> io::Result<std::fs::File> {
         match rustix::fs::openat(dir, name, flags, Mode::from_raw_mode(0o666)) {
             Ok(fd) => Ok(std::fs::File::from(fd)),
@@ -1987,7 +1996,7 @@ fn open_file_nofollow(
             }
         }
     };
-    check_regular_and_clear_nonblock(&file)?;
+    finish_file_open(&file, opts, action)?;
     Ok((file, action))
 }
 
@@ -3836,6 +3845,42 @@ pub(super) mod tests {
             for result in opened.unwrap() {
                 assert!(result.is_err_and(|e| is_changed(&e)), "{name}");
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_file_refuses_writes_and_truncation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tempdir().unwrap();
+        let path = td.path().join("f");
+        std::fs::write(&path, b"keep").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        for intent in [
+            OpenIntent::Open,
+            OpenIntent::OpenOrCreate,
+            OpenIntent::Truncate,
+            OpenIntent::OverwriteOrCreate,
+        ] {
+            let opts = OpenOptions {
+                intent,
+                write: matches!(intent, OpenIntent::Open | OpenIntent::OpenOrCreate),
+                ..opts_open_ro()
+            };
+            assert!(matches!(
+                backend.open(&p("f"), opts).await,
+                Err(SmbError::AccessDenied)
+            ));
+            #[cfg(target_os = "linux")]
+            {
+                let name = Path::new("f");
+                let denied = |e: io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+                assert!(open_file(&backend.root, name, opts).is_err_and(denied));
+                assert!(open_file_nofollow(&backend.root, name, opts).is_err_and(denied));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         }
     }
 
