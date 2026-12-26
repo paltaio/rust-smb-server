@@ -32,6 +32,7 @@ const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
 const FILE_OVERWRITE_IF: u32 = 5;
 const FILE_DIRECTORY_FILE: u32 = 0x1;
+const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
 
 const R: u32 = 0x1;
 const RH: u32 = 0x3;
@@ -662,6 +663,33 @@ async fn an_overwrite_of_the_file_breaks_stream_handle_caching_at_once() {
     }
     b.close(overwrite.file_id).await;
     assert!(files.stream_names("f.txt").is_empty());
+}
+
+#[tokio::test]
+async fn delete_on_close_breaks_handle_caching_only_on_the_deleted_stream() {
+    let files = MemFsBackend::new();
+    let state = server(&files).await;
+    let mut a = Client::new(&state, 1).await;
+    let mut b = Client::new(&state, 2).await;
+    let s = a.open(Create::new("f.txt:s").lease(1, RWH)).await;
+    let t = a.open(Create::new("f.txt:t").lease(2, RH)).await;
+    assert_eq!(lease(&t), Some(RH));
+    b.create_waiting(Create {
+        options: FILE_DELETE_ON_CLOSE,
+        ..Create::new("f.txt:s").access(DELETE, SHARE_ALL)
+    })
+    .await;
+    a.breaks(1, RWH, RH).await;
+    a.ack(1, RH).await;
+    let (status, body) = b.finish().await;
+    let flagged = created(status, &body).unwrap();
+    b.close(flagged.file_id).await;
+    a.breaks(1, RH, R).await;
+    a.ack(1, R).await;
+    a.quiet().await;
+    a.close(s.file_id).await;
+    assert_eq!(files.stream_names("f.txt"), ["t"]);
+    a.close(t.file_id).await;
 }
 
 #[tokio::test]

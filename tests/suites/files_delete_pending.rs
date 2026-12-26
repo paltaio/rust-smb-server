@@ -1,12 +1,16 @@
 //! A pending link stays visible until its last open closes and unlink finishes.
 
-use smb_server::ntstatus;
 use smb_server::wire::messages::FileId;
+use smb_server::{Share, SmbServer, ntstatus};
 use tempfile::tempdir;
 use tokio::sync::Semaphore;
 
 use crate::common::client::*;
+use crate::common::durable::{SignIn, contexts, dhnq, durable_reply, lease_v1, user_client};
 use crate::common::instances::Instance;
+use crate::common::lease::{
+    LEASE_HANDLE_CACHING, LEASE_READ_CACHING, lease_reply, leased, rqls_v1,
+};
 use crate::instances;
 
 const ACCESS: u32 = RW | DELETE;
@@ -343,6 +347,66 @@ async fn delete_on_close_waits_for_the_other_opens() {
     assert!(!path.exists());
 }
 
+async fn delete_on_close_breaks_handle_lease() {
+    const RH: u32 = LEASE_READ_CACHING | LEASE_HANDLE_CACHING;
+    let td = tempdir().unwrap();
+    let path = td.path().join("f.txt");
+    let second = td.path().join("f2.txt");
+    std::fs::write(&path, b"data").unwrap();
+    std::fs::write(&second, b"data").unwrap();
+    let (backend, counters) = Probe::new(td.path(), Counters::default());
+    let server = Server::start(
+        SmbServer::builder()
+            .user("alice", "password")
+            .share(Share::new("share", backend).public()),
+    )
+    .await;
+    let mut a = user_client(server.addr, SignIn::default()).await;
+    let mut b = server.client().await;
+
+    let key = [0xA1; 16];
+    let held = a.create(leased("f.txt", rqls_v1(key, RH))).await.unwrap();
+    assert_eq!(lease_reply(&held).unwrap().state, RH);
+    let flagged = b
+        .open_with_options("f.txt", DELETE, FILE_DELETE_ON_CLOSE)
+        .await
+        .unwrap();
+    assert!(a.drain_breaks().await.is_empty());
+    b.close(flagged).await;
+    let notice = a
+        .next_break(std::time::Duration::from_secs(5))
+        .await
+        .expect("handle lease break on close");
+    assert_eq!(notice.lease_key, key);
+    assert_eq!(notice.current_lease_state, RH);
+    assert_eq!(notice.new_lease_state, LEASE_READ_CACHING);
+    assert_eq!(a.ack(key, LEASE_READ_CACHING).await, 0);
+    assert!(path.exists());
+    a.close(held.file_id).await;
+    assert!(!path.exists());
+
+    let durable = a
+        .create(leased(
+            "f2.txt",
+            contexts(&[lease_v1([0xA2; 16], RH), dhnq()]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(lease_reply(&durable).unwrap().state, RH);
+    assert!(durable_reply(&durable).is_some());
+    assert_eq!(a.logoff().await, 0);
+    drop(a);
+    let handles = || Counters::get(&counters.opens) - Counters::get(&counters.closes);
+    assert_eq!(handles(), 1, "durable handle kept after disconnect");
+    let flagged = b
+        .open_with_options("f2.txt", DELETE, FILE_DELETE_ON_CLOSE)
+        .await
+        .unwrap();
+    assert_eq!(handles(), 2);
+    b.close(flagged).await;
+    assert!(eventually(|| handles() == 0 && !second.exists()).await);
+}
+
 async fn delete_on_close_of_a_read_only_file_leaves_it_whole() {
     let td = tempdir().unwrap();
     let path = td.path().join("ro.txt");
@@ -438,6 +502,7 @@ instances! {
         queued_hard_link_rename_keeps_the_target_pending_until_last_close,
         clearing_the_disposition_through_another_open_keeps_the_file,
         delete_on_close_waits_for_the_other_opens,
+        delete_on_close_breaks_handle_lease,
         delete_on_close_of_a_read_only_file_leaves_it_whole,
         #[cfg(target_os = "linux")] delete_on_close_keeps_a_directory_with_hidden_entries,
     ],

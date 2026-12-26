@@ -1843,18 +1843,17 @@ impl FileRef {
     }
 
     fn detach(&mut self, delete_on_close: bool) -> Option<PendingDelete> {
-        let mut doomed = Notices::default();
-        let pending = self.detach_entry(delete_on_close, &mut doomed);
-        drop(doomed);
+        let mut notices = Notices::default();
+        let pending = self.detach_entry(delete_on_close, &mut notices);
+        drop(notices);
         pending
     }
 
-    /// [`FileRef::detach`] under the table's locks; the kept opens it
-    /// dooms go to `doomed`, to close once the locks are released.
+    /// Queue lease breaks and durable closes for delivery after both locks are released.
     fn detach_entry(
         &mut self,
         delete_on_close: bool,
-        doomed: &mut Notices,
+        notices: &mut Notices,
     ) -> Option<PendingDelete> {
         if std::mem::replace(&mut self.released, true) {
             return None;
@@ -1879,11 +1878,13 @@ impl FileRef {
         }
         let entry = entry?;
         if delete_on_close {
+            let on = On::Stream(entry.stream.as_ref());
+            *notices = state.break_for(Trigger::Handle, entry.lease, on).0;
             match &entry.stream {
                 Some(stream) => state.mark_stream(stream.clone()),
                 None => {
                     state.mark_link(entry.path.clone());
-                    doomed.close(state.doom_kept_on_streams(true));
+                    notices.close(state.doom_kept_on_streams(true));
                 }
             }
         }
