@@ -1092,6 +1092,50 @@ fn same_parent(a: &Dir, from: &Path, b: &Dir, to: &Path) -> io::Result<bool> {
     Ok(parent_key(a, from)? == parent_key(b, to)?)
 }
 
+// A relative link can lead above its parent. Follow it from the share
+// root before deciding whether a rename would replace its own target.
+#[cfg(unix)]
+fn same_symlink_target(
+    share: &Arc<Dir>,
+    from: &Path,
+    to: &Path,
+    to_md: &Metadata,
+    #[cfg(target_os = "linux")] store: Option<(u64, u64)>,
+) -> io::Result<bool> {
+    let follow = |path: &Path| -> io::Result<Metadata> {
+        #[cfg(target_os = "linux")]
+        if store.is_some() {
+            let at = resolve(share, path, store, true, None)?;
+            return at.base.symlink_metadata(&at.rel);
+        }
+        share.metadata(path)
+    };
+    let target_key = |path: &Path| match follow(path) {
+        Ok(md) if md.file_type().is_symlink() => Err(changed()),
+        Ok(md) => Ok(file_key(&md)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::PermissionDenied
+            ) || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    };
+    let Some(source) = target_key(from)? else {
+        return Ok(false);
+    };
+    let target = if to_md.file_type().is_symlink() {
+        target_key(to)?
+    } else {
+        file_key(to_md)
+    };
+    Ok(Some(source) == target)
+}
+
 /// Number of hard links to a file. `None` if `md` does not carry it.
 pub(super) fn link_count(md: &Metadata) -> Option<u64> {
     #[cfg(unix)]
@@ -2386,6 +2430,10 @@ impl ShareBackend for LocalFsBackend {
             || (!case_sensitive
                 && from.file_name().map(str::to_lowercase)
                     == to.file_name().map(str::to_lowercase));
+        #[cfg(unix)]
+        let (share, src, dst) = (Arc::clone(&self.root), to_rel_path(from), to_rel_path(to));
+        #[cfg(target_os = "linux")]
+        let store = self.store.clone();
         let (root, from) = (from_at.base, from_at.rel);
         let (to_root, to_path) = (to_at.base, to_at.rel);
         #[cfg(windows)]
@@ -2411,6 +2459,10 @@ impl ShareBackend for LocalFsBackend {
                         || (same_file
                             && same_leaf
                             && same_parent(&root, &from, &to_root, &to_path)?);
+                    #[cfg(unix)]
+                    if same_file && same_name && from.file_name() == to_path.file_name() {
+                        return Ok(());
+                    }
                     // A target that is the source under the same name, such
                     // as a case-only rename on a case-insensitive host, is
                     // not a collision.
@@ -2420,6 +2472,23 @@ impl ShareBackend for LocalFsBackend {
                         }
                         if is_dir_entry(&to_md) {
                             return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                        #[cfg(unix)]
+                        if !same_file
+                            && from_md.file_type().is_symlink()
+                            && same_symlink_target(
+                                &share,
+                                &src,
+                                &dst,
+                                &to_md,
+                                #[cfg(target_os = "linux")]
+                                store.as_ref().and_then(|s| s.key()),
+                            )?
+                        {
+                            if file_key(&root.symlink_metadata(&from)?) != from_key {
+                                return Err(io::ErrorKind::NotFound.into());
+                            }
+                            return root.remove_file(&from);
                         }
                     }
                     // The host leaves both names in place when renaming one
@@ -3483,6 +3552,111 @@ pub(super) mod tests {
             .unwrap();
         assert!(!root.join("a.txt").exists());
         assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_over_target_and_hardlink_alias_preserve_data() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let target = root.join("target");
+        fs::write(&target, b"original").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        for (link, referent) in [("link", "target"), ("sub/link", "../target")] {
+            let path = root.join(link);
+            symlink(referent, &path).unwrap();
+            assert!(matches!(
+                backend.rename(&p(link), &p("target"), false).await,
+                Err(SmbError::Exists)
+            ));
+            assert_eq!(fs::read_link(&path).unwrap(), Path::new(referent));
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+
+            backend.rename(&p(link), &p("target"), true).await.unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            assert!(target.symlink_metadata().unwrap().is_file());
+            assert_eq!(
+                path.symlink_metadata().unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+
+        let dir = root.join("dir");
+        fs::create_dir(&dir).unwrap();
+        symlink("dir", root.join("alias")).unwrap();
+        symlink("../target", dir.join("link")).unwrap();
+        backend
+            .rename(&p(r"alias\link"), &p(r"dir\link"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_link(dir.join("link")).unwrap(),
+            Path::new("../target")
+        );
+        assert_eq!(fs::read(dir.join("link")).unwrap(), b"original");
+
+        fs::write(dir.join("f"), b"shared").unwrap();
+        fs::hard_link(dir.join("f"), dir.join("g")).unwrap();
+        for (from, to) in [(r"alias\f", r"dir\f"), (r"dir\f", r"alias\f")] {
+            backend.rename(&p(from), &p(to), true).await.unwrap();
+            assert_eq!(fs::read(dir.join("f")).unwrap(), b"shared");
+            assert_eq!(fs::read(dir.join("g")).unwrap(), b"shared");
+        }
+
+        fs::hard_link(dir.join("f"), root.join("sub/f")).unwrap();
+        backend
+            .rename(&p(r"sub\f"), &p(r"alias\f"), true)
+            .await
+            .unwrap();
+        assert!(!root.join("sub/f").exists());
+        backend
+            .rename(&p(r"dir\f"), &p(r"dir\F"), true)
+            .await
+            .unwrap();
+        assert!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .any(|e| e.unwrap().file_name() == "F")
+        );
+        assert_eq!(fs::read(dir.join("F")).unwrap(), b"shared");
+        assert_eq!(fs::read(dir.join("g")).unwrap(), b"shared");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_compares_symlink_targets_within_the_share() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let td = tempdir().unwrap();
+        let root = td.path().join("share");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        fs::hard_link(root.join("file"), root.join("other")).unwrap();
+        fs::hard_link(root.join("file"), td.path().join("outside")).unwrap();
+        let backend = LocalFsBackend::new(&root).unwrap();
+        let src = root.join("src");
+        let dst = root.join("dst");
+        symlink("file", &src).unwrap();
+        symlink("other", &dst).unwrap();
+        backend.rename(&p("src"), &p("dst"), true).await.unwrap();
+        assert!(!src.is_symlink());
+        assert_eq!(fs::read_link(&dst).unwrap(), Path::new("other"));
+        assert_eq!(fs::read(&dst).unwrap(), b"data");
+
+        fs::write(root.join("different"), b"new").unwrap();
+        for target in ["different", "missing", "../outside"] {
+            symlink(target, &src).unwrap();
+            fs::remove_file(&dst).unwrap();
+            fs::hard_link(root.join("file"), &dst).unwrap();
+            backend.rename(&p("src"), &p("dst"), true).await.unwrap();
+            assert!(!src.is_symlink());
+            assert_eq!(fs::read_link(&dst).unwrap(), Path::new(target));
+        }
     }
 
     #[cfg(target_os = "linux")]
