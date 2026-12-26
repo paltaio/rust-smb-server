@@ -700,7 +700,7 @@ impl std::fmt::Display for Special {
 impl std::error::Error for Special {}
 
 /// The error for an open of a FIFO, a socket or a device node, or on
-/// Windows of a link of a kind the share does not follow, which
+/// Windows of an unsupported reparse point, which
 /// [`io_to_smb`] makes [`SmbError::SpecialFile`].
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) fn special_file() -> io::Error {
@@ -2382,8 +2382,8 @@ impl LocalFsBackend {
     }
 }
 
-/// True for a FIFO, a socket or a device node. Opening one can block or
-/// act on a device, so such entries are refused before any open.
+/// Entries refused before opening, including for an exclusive create
+/// that would otherwise report a name collision.
 fn is_special(ty: &super::dir::FileType) -> bool {
     #[cfg(unix)]
     {
@@ -2392,8 +2392,7 @@ fn is_special(ty: &super::dir::FileType) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = ty;
-        false
+        ty.is_non_surrogate_reparse_point()
     }
 }
 

@@ -10,6 +10,7 @@ use super::*;
 use crate::backend::{FILE_ATTRIBUTE_HIDDEN, OpenIntent, ShareBackend};
 use crate::error::SmbError;
 use crate::fs::LocalFsBackend;
+use crate::fs::local::io_to_smb;
 use crate::tests::util::{dir_opts, on_admin_share, opts, path, scratch_dir};
 
 /// How a test reaches the directory it works in.
@@ -716,7 +717,6 @@ async fn calls_through_held_handles_leave_new_files_under_their_names_alone() {
 /// surrogate the share does not follow.
 fn lx_symlink(path: &Path, target: &str) {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
     const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
 
     let file = fs::OpenOptions::new()
@@ -733,6 +733,12 @@ fn lx_symlink(path: &Path, target: &str) {
     buf.extend_from_slice(&u16::try_from(data.len()).unwrap().to_le_bytes());
     buf.extend_from_slice(&[0, 0]);
     buf.extend_from_slice(&data);
+    set_reparse_point(&file, &buf);
+}
+
+fn set_reparse_point(file: &fs::File, buf: &[u8]) {
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+
     let mut returned = 0u32;
     // SAFETY: the handle is open for the call, `buf` is a live buffer of
     // the length passed, `returned` is a live local, and there is no
@@ -750,6 +756,79 @@ fn lx_symlink(path: &Path, target: &str) {
         )
     };
     assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+}
+
+#[test]
+fn reparse_tag_classification() {
+    const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+    let point = |reparse_tag| FileType {
+        attributes: FILE_ATTRIBUTE_REPARSE_POINT,
+        reparse_tag,
+    };
+    assert!(point(IO_REPARSE_TAG_DEDUP).is_non_surrogate_reparse_point());
+    assert!(point(0x42).is_non_surrogate_reparse_point());
+    assert!(!point(IO_REPARSE_TAG_SYMLINK).is_non_surrogate_reparse_point());
+    assert!(!point(IO_REPARSE_TAG_MOUNT_POINT).is_non_surrogate_reparse_point());
+    let regular = FileType {
+        attributes: FILE_ATTRIBUTE_NORMAL,
+        reparse_tag: 0,
+    };
+    assert!(!regular.is_non_surrogate_reparse_point());
+}
+
+#[tokio::test]
+async fn non_surrogate_reparse_data_open_refused() {
+    on_each_root_async(|root| async move {
+        let td = scratch_dir();
+        let mut file = fs::File::create_new(td.path().join("stub")).unwrap();
+        file.write_all(b"original").unwrap();
+        fs::write(td.path().join("stub:notes"), b"contents").unwrap();
+        // REPARSE_GUID_DATA_BUFFER with an application tag and no payload.
+        let mut buf = [0u8; 24];
+        buf[..4].copy_from_slice(&0x42u32.to_le_bytes());
+        buf[8..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        set_reparse_point(&file, &buf);
+        assert_eq!(attribute_tag(&file).unwrap().reparse_tag, 0x42);
+        drop(file);
+
+        let backend = LocalFsBackend::new(reach(td.path(), root)).unwrap();
+        for options in [
+            reading(),
+            opts(OpenIntent::Open),
+            opts(OpenIntent::Create),
+            opts(OpenIntent::OpenOrCreate),
+            opts(OpenIntent::Truncate),
+            opts(OpenIntent::OverwriteOrCreate),
+        ] {
+            let opened = backend.open(&path("stub"), options).await.map(drop);
+            assert!(
+                matches!(opened, Err(SmbError::SpecialFile)),
+                "{options:?}: {opened:?}"
+            );
+        }
+        assert_eq!(listed(&backend, "").await, ["stub"]);
+        backend
+            .rename(&path("stub"), &path("moved"), false)
+            .await
+            .unwrap();
+        assert_eq!(listed(&backend, "").await, ["moved"]);
+        let dir = open_dir(&reach(td.path(), root));
+        let err = dir
+            .open_with("moved", OpenOptions::new().read(true))
+            .map(drop)
+            .unwrap_err();
+        assert!(matches!(io_to_smb(err), SmbError::SpecialFile));
+        assert_eq!(dir.metadata("moved").unwrap().len(), 8);
+        let stream = "notes".parse().unwrap();
+        let peeked = crate::fs::windows_streams::peek_entries(
+            &dir,
+            &[("moved".to_owned(), vec![(stream, 8)])],
+        );
+        assert_eq!(peeked, [vec![None]]);
+        backend.unlink(&path("moved")).await.unwrap();
+        assert!(listed(&backend, "").await.is_empty());
+    })
+    .await;
 }
 
 #[tokio::test]

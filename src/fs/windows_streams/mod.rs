@@ -41,8 +41,8 @@ use super::local::{
 use super::volume::volume_of;
 use super::windows_dir::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION,
-    FILE_CREATED, Made, Names, RootVolume, SHARE_ALL, Wait, collided, last_component, moved,
-    nt_error, nt_open, reopen, same_file, upcase,
+    FILE_CREATED, Made, Names, RootVolume, SHARE_ALL, Wait, check_open, collided, last_component,
+    moved, nt_error, nt_open, reopen, same_file, upcase,
 };
 use crate::backend::{DirEntry, FileInfo, FileTimes, Handle, OpenAction, OpenIntent, OpenOptions};
 use crate::error::{SmbError, SmbResult};
@@ -144,6 +144,7 @@ fn open_relative(
     share: u32,
     disposition: u32,
 ) -> io::Result<(File, usize)> {
+    check_open(base, access)?;
     let (file, done) = nt_open(
         base.as_raw_handle() as HANDLE,
         object_name(stream),

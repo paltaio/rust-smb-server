@@ -31,8 +31,8 @@
 //! open on whatever has the old name now. [`reopen`] checks the new handle
 //! is open on the same file, and fails as not found if it is not.
 //!
-//! A link of a kind other than a symlink or a junction fails as a special
-//! file, which clients see as STATUS_IO_REPARSE_TAG_NOT_HANDLED.
+//! Unsupported links and data opens of reparse points without a name
+//! surrogate fail with STATUS_IO_REPARSE_TAG_NOT_HANDLED.
 //!
 //! Each listing reads a handle of the directory of its own, so listings of
 //! one open directory do not share a position.
@@ -81,12 +81,13 @@ use windows_sys::Win32::Foundation::{
     STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
-    FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, SYNCHRONIZE,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileAttributeTagInfo, FileIdInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -100,6 +101,9 @@ use crate::utils::utf16le_to_units;
 
 /// Every kind of sharing.
 pub(crate) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+const DATA_ACCESS: u32 =
+    GENERIC_READ | GENERIC_WRITE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA;
 
 /// The access a lookup holds each directory on its way with. FILE_TRAVERSE
 /// is outside GENERIC_READ, so an SMB client cannot serve the open from
@@ -363,7 +367,7 @@ fn u64_at(buf: &[u8], at: usize) -> Option<u64> {
 
 /// The attributes and the reparse tag of the file `file` is open on; the
 /// tag is 0 unless it is a reparse point.
-fn attribute_tag(file: &fs::File) -> io::Result<(u32, u32)> {
+fn attribute_tag(file: &fs::File) -> io::Result<FileType> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: `info` is a live local of the size passed, and the handle is
     // open for the call.
@@ -383,19 +387,27 @@ fn attribute_tag(file: &fs::File) -> io::Result<(u32, u32)> {
     } else {
         0
     };
-    Ok((info.FileAttributes, tag))
+    Ok(FileType {
+        attributes: info.FileAttributes,
+        reparse_tag: tag,
+    })
 }
 
-/// True for the attributes and reparse tag of a link to another name, such
-/// as a symlink or a junction.
-fn links(attributes: u32, tag: u32) -> bool {
-    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0
+/// Check the opened file before using its data or opening a stream on it.
+/// The raw handle can expose a stub. Reopening by name could follow a link
+/// that replaced it after the lookup.
+pub(super) fn check_open(file: &fs::File, access: u32) -> io::Result<FileType> {
+    let ty = attribute_tag(file)?;
+    if access & DATA_ACCESS != 0 && ty.is_non_surrogate_reparse_point() {
+        return Err(special_file());
+    }
+    Ok(ty)
 }
 
 /// True if `file` is open on a symlink or a junction itself.
+#[cfg(test)]
 pub(crate) fn is_link(file: &fs::File) -> io::Result<bool> {
-    let (attributes, tag) = attribute_tag(file)?;
-    Ok(links(attributes, tag))
+    Ok(attribute_tag(file)?.is_symlink())
 }
 
 /// The relative target of the symlink `link` is open on. A junction or a
@@ -496,7 +508,7 @@ pub(crate) fn delete_on_close(file: &fs::File) -> Result<(), NTSTATUS> {
         Err(STATUS_CANNOT_DELETE) => {}
         marked => return marked,
     }
-    let Ok((attributes, _)) = attribute_tag(file) else {
+    let Ok(FileType { attributes, .. }) = attribute_tag(file) else {
         return Err(STATUS_CANNOT_DELETE);
     };
     if attributes & FILE_ATTRIBUTE_READONLY == 0
@@ -1252,8 +1264,8 @@ impl<'a> Walk<'a> {
                 FILE_OPEN,
                 WALK_OPTIONS,
             )?;
-            let (attributes, tag) = attribute_tag(&next)?;
-            if links(attributes, tag) {
+            let ty = attribute_tag(&next)?;
+            if ty.is_symlink() {
                 if let Some(walk) = &mut trace {
                     let key = super::local::file_key(&Metadata::from_file(&next)?);
                     let id = super::local::file_index(walk.root_dev, key);
@@ -1262,7 +1274,7 @@ impl<'a> Walk<'a> {
                         .push((id, self.pending.len()));
                 }
                 self.follow(&next)?;
-            } else if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            } else if !ty.is_dir() {
                 return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
             } else {
                 if let Some(walk) = &mut trace {
@@ -1316,7 +1328,7 @@ impl<'a> Walk<'a> {
                 disposition,
                 options | FILE_OPEN_REPARSE_POINT,
             )?;
-            if follow && name.is_some() && is_link(&file)? {
+            if follow && name.is_some() && check_open(&file, access)?.is_symlink() {
                 self.follow(&file)?;
                 continue;
             }
@@ -1596,7 +1608,7 @@ impl Dir {
             access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_CREATE,
-            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
+            FILE_DIRECTORY_FILE | WALK_OPTIONS,
         )?;
         if remote {
             let names = EntryNames {
@@ -1626,7 +1638,7 @@ impl Dir {
             FILE_ATTRIBUTE_HIDDEN,
         )
         .map_err(nt_error)?;
-        let (attributes, _) = attribute_tag(&file)?;
+        let attributes = attribute_tag(&file)?.attributes;
         if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
             != FILE_ATTRIBUTE_DIRECTORY
         {
@@ -1922,7 +1934,13 @@ impl FileType {
 
     /// True for a symlink, a junction or another link to a name.
     pub(crate) fn is_symlink(&self) -> bool {
-        links(self.attributes, self.reparse_tag)
+        self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && self.reparse_tag & NAME_SURROGATE != 0
+    }
+
+    pub(super) fn is_non_surrogate_reparse_point(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && self.reparse_tag & NAME_SURROGATE == 0
     }
 }
 
@@ -1973,7 +1991,7 @@ impl Metadata {
             return Err(io::Error::last_os_error());
         }
         let reparse_tag = if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            attribute_tag(file)?.1
+            attribute_tag(file)?.reparse_tag
         } else {
             0
         };
