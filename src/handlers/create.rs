@@ -677,6 +677,20 @@ struct Reserved {
     made_without_eas: bool,
 }
 
+impl Reserved {
+    /// A rename during the break can leave another file at the name.
+    /// Check it before replacing attributes or truncating by name.
+    async fn matches_path(&self, share: &ShareBindings, args: &CreateArgs) -> Result<bool, Failed> {
+        let handle = probe_existing(share, &args.path, args.stream.as_ref(), args.opts).await?;
+        let result = handle
+            .stat()
+            .await
+            .map(|info| self.file.is_for(&info, &args.path));
+        let _ = handle.close().await;
+        result.map_err(Failed::from)
+    }
+}
+
 /// A backend handle a waiting CREATE keeps. One dropped without
 /// [`HeldHandle::take`], when the CREATE's task is cancelled or aborted, is
 /// closed on the current runtime.
@@ -995,7 +1009,7 @@ async fn attempt(
     conn: &Arc<Connection>,
     place: Place,
     args: &CreateArgs,
-    stage: Stage,
+    mut stage: Stage,
 ) -> Step {
     let fail = Step::Failed;
     let tree_arc = match lookup_tree(conn, place.session_id, place.tree_id).await {
@@ -1011,7 +1025,32 @@ async fn attempt(
     // No rename runs from the first backend call until the open is in the
     // file table under `path`, so the open, and the change it reports,
     // carry the name the file had.
-    let names = share.files.names_lock().await;
+    let mut names = share.files.names_lock().await;
+    if let Stage::Reserved(reserved) = &stage {
+        match reserved.file.end_wait() {
+            Ok(Some(wait)) => return Step::Wait(wait, stage),
+            Ok(None) => {}
+            Err(status) => {
+                drop(names);
+                stage.release().await;
+                return fail(status);
+            }
+        }
+        if reserved.opened.is_none() {
+            let check = reserved.matches_path(&share, args).await;
+            if !matches!(check, Ok(true)) {
+                drop(names);
+                stage.release().await;
+                if let Err(e) = check
+                    && !e.is_missing()
+                {
+                    return fail(e.status());
+                }
+                stage = Stage::Start;
+                names = share.files.names_lock().await;
+            }
+        }
+    }
     if args.stream_exta
         && matches!(stage, Stage::Start)
         && let Err(status) = refuse_stream_exta(&share, path, args.create_disposition).await
@@ -1048,16 +1087,6 @@ async fn attempt(
 
     let (slot, lease_ref, reserved, opened, registered) = match stage {
         Stage::Reserved(reserved) => {
-            match reserved.file.end_wait() {
-                // Write caching other clients still hold keeps it waiting.
-                Ok(Some(wait)) => return Step::Wait(wait, Stage::Reserved(reserved)),
-                Ok(None) => {}
-                Err(status) => {
-                    drop(names);
-                    Stage::Reserved(reserved).release().await;
-                    return fail(status);
-                }
-            }
             let Reserved {
                 file,
                 slot,
@@ -1758,21 +1787,14 @@ enum Probe {
     Reserved(FileRef, Option<BreakWait>),
 }
 
-/// Before a CREATE that truncates the file at `path`, or its named stream
-/// `stream`, opens the existing file or stream without truncating it,
-/// checks it against delete-on-close and the opens already on it, and
-/// enters the new open in the share's table. That open asks for reading,
-/// and for the access the CREATE was granted when reading is refused. Only
-/// a missing file or stream passes without an entry; any other failure
-/// fails the CREATE, as the truncating open would.
-async fn reserve_existing(
-    share: &Arc<ShareBindings>,
+/// Opens without truncating, asking for the CREATE's granted access if
+/// the backend refuses a read-only open.
+async fn probe_existing(
+    share: &ShareBindings,
     path: &SmbPath,
     stream: Option<&StreamName>,
     opts: OpenOptions,
-    checks: Checks,
-    req: OpenRequest,
-) -> Result<Probe, Refused> {
+) -> Result<Box<dyn Handle>, Failed> {
     let probe = OpenOptions {
         intent: OpenIntent::Open,
         delete_on_close: false,
@@ -1788,8 +1810,21 @@ async fn reserve_existing(
     if matches!(opened, Err(ref e) if !e.is_missing()) && probe.write {
         opened = backend_open(share, path, stream, probe).await.1;
     }
-    let handle = match opened {
-        Ok((handle, _)) => handle,
+    opened.map(|(handle, _)| handle)
+}
+
+/// Checks the existing file or stream and reserves its place in the
+/// share's table before truncation.
+async fn reserve_existing(
+    share: &Arc<ShareBindings>,
+    path: &SmbPath,
+    stream: Option<&StreamName>,
+    opts: OpenOptions,
+    checks: Checks,
+    req: OpenRequest,
+) -> Result<Probe, Refused> {
+    let handle = match probe_existing(share, path, stream, opts).await {
+        Ok(handle) => handle,
         Err(e) if e.is_missing() => return Ok(Probe::Missing(e)),
         Err(e) => return Err(e.status().into()),
     };

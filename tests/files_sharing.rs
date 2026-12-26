@@ -80,6 +80,111 @@ async fn refused_overwrite_leaves_the_file_alone() {
 }
 
 #[tokio::test]
+async fn overwrite_revalidates_after_wait() {
+    for replace in [false, true] {
+        let td = tempdir().unwrap();
+        let path = td.path().join("f.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let server = Server::public(local(td.path())).await;
+        let mut a = server.client().await;
+        let mut b = server.client().await;
+        let mut c = server.client().await;
+
+        // A second handle on the lease keeps B waiting through the rename.
+        let lease = || leased("f.txt", rqls_v1([1; 16], RWH));
+        let held = a.create(lease()).await.unwrap();
+        let mover = a
+            .create(Create {
+                access: RW | DELETE,
+                ..lease()
+            })
+            .await
+            .unwrap();
+        assert_eq!(lease_reply(&mover).unwrap().state, RWH);
+        let overwrite = Create {
+            name: "f.txt",
+            disposition: FILE_OVERWRITE,
+            ..Create::default()
+        };
+        let mid = b.send_no_wait(Command::Create, &overwrite.body()).await;
+        tokio::time::timeout(Duration::from_secs(5), b.recv_interim(mid))
+            .await
+            .expect("overwrite must wait for the lease break");
+        a.close(held.file_id).await;
+        assert_eq!(a.rename(mover.file_id, "old.txt", false).await, 0);
+        if replace {
+            let new = a
+                .create(Create {
+                    name: "f.txt",
+                    disposition: FILE_CREATE,
+                    ..Create::default()
+                })
+                .await
+                .unwrap();
+            a.write(new.file_id, 0, b"replacement").await.unwrap();
+            a.close(new.file_id).await;
+            c.open("f.txt", RW, 0).await.unwrap();
+        }
+        a.close(mover.file_id).await;
+
+        let (status, _) = b.recv(mid, Command::Create).await;
+        if replace {
+            assert_eq!(status, ntstatus::STATUS_SHARING_VIOLATION);
+            assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        } else {
+            assert_eq!(status, ntstatus::STATUS_OBJECT_NAME_NOT_FOUND);
+            assert!(!path.exists());
+        }
+        assert_eq!(
+            std::fs::read(td.path().join("old.txt")).unwrap(),
+            b"original"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_stat_after_wait_releases_the_overwrite() {
+    use std::sync::atomic::Ordering;
+
+    let td = tempdir().unwrap();
+    let path = td.path().join("f.txt");
+    std::fs::write(&path, b"original").unwrap();
+    let (backend, counters) = Probe::new(td.path(), Counters::default());
+    let server = Server::public(backend).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let held = a
+        .create(leased("f.txt", rqls_v1([1; 16], RWH)))
+        .await
+        .unwrap();
+    let overwrite = Create {
+        name: "f.txt",
+        disposition: FILE_OVERWRITE,
+        ..Create::default()
+    };
+    let mid = b.send_no_wait(Command::Create, &overwrite.body()).await;
+    tokio::time::timeout(Duration::from_secs(5), b.recv_interim(mid))
+        .await
+        .expect("overwrite must wait for the lease break");
+    counters
+        .fail_stats_after
+        .store(Counters::get(&counters.stats), Ordering::SeqCst);
+    a.close(held.file_id).await;
+    assert_eq!(
+        b.recv(mid, Command::Create).await.0,
+        ntstatus::STATUS_NOT_SUPPORTED
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"original");
+    assert_eq!(
+        Counters::get(&counters.opens),
+        Counters::get(&counters.closes)
+    );
+    counters.fail_stats_after.store(0, Ordering::SeqCst);
+    let exclusive = a.open("f.txt", RW, 0).await.unwrap();
+    a.close(exclusive).await;
+}
+
+#[tokio::test]
 async fn delete_access_needs_share_delete() {
     let td = tempdir().unwrap();
     std::fs::write(td.path().join("f.txt"), b"data").unwrap();
