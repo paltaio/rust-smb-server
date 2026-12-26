@@ -139,43 +139,20 @@ async fn set(
             let attributes = u32::from_le_bytes(buffer[32..36].try_into().unwrap());
             let changed = set_basic_info(&mut *open_arc.write().await, times, attributes).await;
             match changed {
-                Ok(filter) => {
+                Ok((filter, restored)) => {
                     report_modified(&share, &open_arc, filter).await;
-                    Ok(())
+                    restored.map_err(|e| e.to_nt_status())
                 }
                 Err(status) => Err(status),
             }
         }
         Class::Mode => set_mode(&mut *open_arc.write().await, &buffer),
-        Class::EndOfFile => {
-            if buffer.len() < 8 {
-                return Ok(HandlerResponse::err(ntstatus::STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let new_len = u64::from_le_bytes(buffer[0..8].try_into().unwrap());
-            let heard = !share.watches.is_empty();
-            let resized = truncate(&*open_arc.read().await, new_len, false, heard).await;
-            match resized {
-                Ok(resized) => {
-                    report_resized(&share, &open_arc, resized).await;
-                    Ok(())
-                }
-                Err(status) => Err(status),
-            }
-        }
-        Class::Allocation => {
+        Class::EndOfFile | Class::Allocation => {
             if buffer.len() < 8 {
                 return Ok(HandlerResponse::err(ntstatus::STATUS_INFO_LENGTH_MISMATCH));
             }
             let size = u64::from_le_bytes(buffer[0..8].try_into().unwrap());
-            let heard = !share.watches.is_empty();
-            let resized = truncate(&*open_arc.read().await, size, true, heard).await;
-            match resized {
-                Ok(resized) => {
-                    report_resized(&share, &open_arc, resized).await;
-                    Ok(())
-                }
-                Err(status) => Err(status),
-            }
+            truncate(&share, &open_arc, size, matches!(class, Class::Allocation)).await
         }
         Class::FullEa => set_eas(&share, &*open_arc.read().await, &buffer).await,
         Class::Disposition => {
@@ -801,7 +778,8 @@ async fn rename_stream(
     // No CREATE runs meanwhile, so no open of the target or stream of
     // that name appears after the checks.
     let _renames = share.files.rename_lock().await;
-    let mut open = open_arc.write().await;
+    let mut guard = open_arc.write().await;
+    let open = &mut *guard;
     let file = open.file.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
     let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
     // The type is checked first, then any rename of a directory refused.
@@ -827,6 +805,7 @@ async fn rename_stream(
     let file_index = file.file_index();
     let backend = share.backend.as_ref();
     let status = |e: SmbError| stream_error(e).to_nt_status();
+    let _times = file.time_lock().write().await;
     let mut replaces = false;
     match &to {
         Some(to) => {
@@ -856,8 +835,12 @@ async fn rename_stream(
         }
     }
     if let (Some(old), Some(new)) = (&from, &to) {
-        backend
-            .rename_stream(&path, file_index, Some(old), Some(new), replace)
+        let ((), restored) = open
+            .fixed_times
+            .preserve_locked(
+                handle.as_ref(),
+                backend.rename_stream(&path, file_index, Some(old), Some(new), replace),
+            )
             .await
             .map_err(status)?;
         file.rename_stream(Some(old), Some(new));
@@ -881,7 +864,7 @@ async fn rename_stream(
             },
             of_stream(new),
         ]);
-        return Ok(());
+        return restored.map_err(status);
     }
     if file.others_on(from.as_ref()) {
         return Err(ntstatus::STATUS_INVALID_PARAMETER);
@@ -890,64 +873,51 @@ async fn rename_stream(
         return Err(ntstatus::STATUS_SHARING_VIOLATION);
     }
     let access = open.granted_access;
-    let reopened = match &to {
-        // NTFS refuses to move data into the default stream while a
-        // handle is open on it, so the default stream is opened once the
-        // data is there, and the data moves back if that open fails.
-        None => {
-            backend
-                .rename_stream(&path, file_index, from.as_ref(), None, true)
+    // A rollback can recreate an empty target only if it can be opened.
+    let replaced = to.as_ref().filter(|_| replaces);
+    if let Some(stream) = replaced {
+        let probe = reopen(backend, &path, Some(stream), access)
+            .await
+            .map_err(status)?;
+        close(probe, &path).await;
+    }
+    // NTFS requires the default stream to be closed while data moves into
+    // it. Reopen the destination after the move and undo it on failure.
+    let move_data = async {
+        backend
+            .rename_stream(&path, file_index, from.as_ref(), to.as_ref(), replace)
+            .await?;
+        match reopen(backend, &path, to.as_ref(), access).await {
+            Ok(reopened) => Ok(Some(reopened)),
+            Err(e) => match backend
+                .rename_stream(
+                    &path,
+                    file_index,
+                    to.as_ref(),
+                    from.as_ref(),
+                    from.is_none(),
+                )
                 .await
-                .map_err(status)?;
-            match reopen(backend, &path, None, access).await {
-                Ok(reopened) => Some(reopened),
-                Err(e) => match backend
-                    .rename_stream(&path, file_index, None, from.as_ref(), false)
-                    .await
-                {
-                    Ok(()) => return Err(status(e)),
-                    // The data stays in the default stream, and so does the
-                    // open, which has no handle left to use.
-                    Err(back) => {
-                        warn!(error = %e, undo = %back, path = %path, "a moved stream has no handle");
-                        None
+            {
+                Ok(()) => {
+                    if let Some(stream) = replaced {
+                        make_empty(backend, &path, stream).await;
                     }
-                },
-            }
-        }
-        Some(to) => {
-            // A stream the move replaces is gone once the data moves back,
-            // so one that cannot be opened is not replaced at all.
-            if replaces {
-                let probe = reopen(backend, &path, Some(to), access).await;
-                close(probe.map_err(status)?, &path).await;
-            }
-            backend
-                .rename_stream(&path, file_index, None, Some(to), replace)
-                .await
-                .map_err(status)?;
-            match reopen(backend, &path, Some(to), access).await {
-                Ok(reopened) => Some(reopened),
-                Err(e) => match backend
-                    .rename_stream(&path, file_index, Some(to), None, true)
-                    .await
-                {
-                    Ok(()) => {
-                        if replaces {
-                            make_empty(backend, &path, to).await;
-                        }
-                        return Err(status(e));
-                    }
-                    // The data stays in the stream, and so does the open,
-                    // which has no handle left to use.
-                    Err(back) => {
-                        warn!(error = %e, undo = %back, path = %path, "a moved stream has no handle");
-                        None
-                    }
-                },
-            }
+                    Err(e)
+                }
+                // The open follows the data even when it has no usable handle.
+                Err(back) => {
+                    warn!(error = %e, undo = %back, path = %path, "a moved stream has no handle");
+                    Ok(None)
+                }
+            },
         }
     };
+    let (reopened, restored) = open
+        .fixed_times
+        .preserve_locked(handle.as_ref(), move_data)
+        .await
+        .map_err(status)?;
     file.rename_stream(from.as_ref(), to.as_ref());
     // Data moved out of a named stream reports that stream's change now,
     // and the file's at close; data moved into one, the file's and the
@@ -970,7 +940,7 @@ async fn rename_stream(
     if let Some(old) = old {
         close(old, &path).await;
     }
-    Ok(())
+    restored.map_err(status)
 }
 
 /// Closes a backend handle the open no longer uses.
@@ -1071,8 +1041,12 @@ fn set_mode(open: &mut Open, buffer: &[u8]) -> Result<(), u32> {
 }
 
 /// Returns the notification bits for the attributes and times the backend
-/// changed. Creation time has no automatic updates to suppress.
-async fn set_basic_info(open: &mut Open, times: [i64; 4], attributes: u32) -> Result<u32, u32> {
+/// changed and the result of restoring change time.
+async fn set_basic_info(
+    open: &mut Open,
+    times: [i64; 4],
+    attributes: u32,
+) -> Result<(u32, SmbResult<()>), u32> {
     if times.iter().any(|&t| t < -2) {
         return Err(ntstatus::STATUS_INVALID_PARAMETER);
     }
@@ -1125,17 +1099,18 @@ async fn set_basic_info(open: &mut Open, times: [i64; 4], attributes: u32) -> Re
         write: fixed(write, open.fixed_times.write),
         change: fixed(change, open.fixed_times.change),
     };
+    open.fixed_times = fixed;
     // Setting an attribute or another time can advance change time.
-    if passed && fixed.change && wanted_times.change_time.is_none() {
+    let restored = if passed && fixed.change && wanted_times.change_time.is_none() {
         handle
             .set_times(FileTimes {
                 change_time: Some(current.change_time),
                 ..FileTimes::default()
             })
             .await
-            .map_err(|e| e.to_nt_status())?;
-    }
-    open.fixed_times = fixed;
+    } else {
+        Ok(())
+    };
     // Only report fields the backend kept.
     let changed = if passed {
         handle
@@ -1145,7 +1120,7 @@ async fn set_basic_info(open: &mut Open, times: [i64; 4], attributes: u32) -> Re
     } else {
         0
     };
-    Ok(changed)
+    Ok((changed, restored))
 }
 
 /// The FILE_NOTIFY_CHANGE_* bits of the fields FileBasicInformation sets
@@ -1204,20 +1179,28 @@ async fn set_eas(share: &ShareBindings, open: &Open, buffer: &[u8]) -> Result<()
         change: open.fixed_times.change,
         ..FixedTimes::default()
     }
-    .preserve(file, handle.as_ref(), handle.set_eas(&changes))
+    .preserve(file, handle.as_ref(), async {
+        handle.set_eas(&changes).await?;
+        file.count_ea_change();
+        open.eas_changed.store(true, Ordering::Release);
+        Ok(())
+    })
     .await
-    .map_err(|e| e.to_nt_status())?;
-    file.count_ea_change();
-    open.eas_changed.store(true, Ordering::Release);
-    Ok(())
+    .map_err(|e| e.to_nt_status())
 }
 
 /// FileEndOfFileInformation, or FileAllocationInformation when
 /// `allocation` is set (MS-FSA 2.1.5.15.1, 2.1.5.15.4). An allocation size
 /// below the end of file truncates the file to it; a larger one leaves the
-/// file as it is, and no space is reserved. With `measure`, returns whether
-/// the size changed, from a stat before and after.
-async fn truncate(open: &Open, size: u64, allocation: bool, measure: bool) -> Result<bool, u32> {
+/// file as it is, and no space is reserved.
+async fn truncate(
+    share: &ShareBindings,
+    open_arc: &RwLock<Open>,
+    size: u64,
+    allocation: bool,
+) -> Result<(), u32> {
+    let measure = !share.watches.is_empty();
+    let open = open_arc.read().await;
     if open.is_directory {
         return Err(ntstatus::STATUS_INVALID_PARAMETER);
     }
@@ -1227,11 +1210,12 @@ async fn truncate(open: &Open, size: u64, allocation: bool, measure: bool) -> Re
     // one this open holds, break even when the size stays. They break again
     // once the size has changed, so a lease granted meanwhile does not keep
     // the old contents cached.
+    let setting = file.time_lock().write().await;
     file.break_leases(Trigger::Write);
     let before = if allocation || measure {
         let info = handle.stat().await.map_err(|e| e.to_nt_status())?;
         if allocation && size >= info.end_of_file {
-            return Ok(false);
+            return Ok(());
         }
         info.end_of_file
     } else {
@@ -1239,36 +1223,45 @@ async fn truncate(open: &Open, size: u64, allocation: bool, measure: bool) -> Re
     };
     let result = open
         .fixed_times
-        .preserve(file, handle, handle.truncate(size))
+        .preserve_locked(handle, handle.truncate(size))
         .await;
     file.break_leases(Trigger::Write);
-    result.map_err(|e| e.to_nt_status())?;
+    let ((), restored) = result.map_err(|e| e.to_nt_status())?;
     // The close of an open whose stream it resized reports the stream.
     if open.on_stream {
         open.resized.store(true, Ordering::Release);
     }
-    if !measure {
-        return Ok(false);
-    }
-    Ok(handle
-        .stat()
-        .await
-        .map_or(true, |after| after.end_of_file != before))
+    let resized = measure
+        && handle
+            .stat()
+            .await
+            .map_or(true, |after| after.end_of_file != before);
+    drop(setting);
+    drop(open);
+    report_resized(share, open_arc, resized).await;
+    restored.map_err(|e| e.to_nt_status())
 }
 
 /// Any open on the same link or named stream can clear its disposition.
 async fn set_disposition(open: &Open, delete: bool) -> Result<(), u32> {
+    let file = open.file.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
     if delete {
         let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
         let info = handle.stat().await.map_err(|e| e.to_nt_status())?;
         if info.read_only {
             return Err(ntstatus::STATUS_CANNOT_DELETE);
         }
-        if open.is_directory && !handle.dir_is_empty().await.map_err(|e| e.to_nt_status())? {
+        if open.is_directory
+            && !open
+                .fixed_times
+                .for_read()
+                .preserve(file, handle.as_ref(), handle.dir_is_empty())
+                .await
+                .map_err(|e| e.to_nt_status())?
+        {
             return Err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
         }
     }
-    let file = open.file.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
     file.set_delete_pending(delete);
     if delete && open.is_directory {
         open.marked_deleted.store(true, Ordering::Release);

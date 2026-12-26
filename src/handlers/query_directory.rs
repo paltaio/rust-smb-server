@@ -211,8 +211,15 @@ async fn list_entries(
     ea_size: bool,
 ) -> Result<Vec<DirEntry>, u32> {
     let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
-    let listed = handle
-        .list_dir_sized(pattern, ea_size)
+    let file = open.file.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
+    let listed = open
+        .fixed_times
+        .for_read()
+        .preserve(
+            file,
+            handle.as_ref(),
+            handle.list_dir_sized(pattern, ea_size),
+        )
         .await
         .map_err(|e| e.to_nt_status())?;
 

@@ -546,6 +546,7 @@ impl Drop for Open {
             file,
             self.delete_on_close,
             self.is_directory,
+            self.fixed_times,
             closing,
             self.eas_changed.load(Ordering::Acquire),
         ));
@@ -563,6 +564,7 @@ pub struct DirCursor {
     pub entries: VecDeque<DirEntry>,
     usage: Arc<Mutex<DirCursorUsage>>,
     bytes: usize,
+    active: bool,
     pub pattern: Option<String>,
     /// The entries' named streams are read for Finder data: the backend
     /// has not refused to read them in this listing.
@@ -578,30 +580,38 @@ impl DirCursor {
         pattern: Option<String>,
     ) -> Result<(), u32> {
         entries.shrink_to_fit();
-        let bytes = entries.capacity() * size_of::<DirEntry>()
+        let entries = VecDeque::from(entries);
+        let active = !entries.is_empty();
+        let entry_bytes = entries.capacity() * size_of::<DirEntry>()
             + entries
                 .iter()
                 .map(|e| e.info.name.capacity())
                 .sum::<usize>();
+        let pattern_bytes = pattern.as_ref().map_or(0, String::capacity);
         let previous = slot.as_ref().map_or(0, |cursor| cursor.bytes);
         let mut held = usage.lock().unwrap_or_else(PoisonError::into_inner);
-        let others = held.active - usize::from(previous != 0);
-        let total = held.bytes - previous + bytes;
-        if others != 0 && total > limit {
+        let others = held.active - usize::from(slot.as_ref().is_some_and(|c| c.active));
+        // Without another active listing, only retained patterns remain.
+        // The single-listing exemption covers entries alone.
+        let retained = (held.bytes - previous).saturating_add(pattern_bytes);
+        let total = retained.saturating_add(entry_bytes);
+        if retained > limit || (others != 0 && total > limit) {
             return Err(crate::ntstatus::STATUS_INSUFFICIENT_RESOURCES);
         }
-        held.active = others + usize::from(bytes != 0);
+        held.active = others + usize::from(active);
         held.bytes = total;
         drop(held);
 
         // The previous charge was credited in the same operation as admission.
         if let Some(old) = slot {
             old.bytes = 0;
+            old.active = false;
         }
         *slot = Some(Self {
-            entries: entries.into(),
+            entries,
+            active,
             usage: Arc::clone(usage),
-            bytes,
+            bytes: entry_bytes + pattern_bytes,
             pattern,
             peek_streams: true,
         });
@@ -629,7 +639,8 @@ impl DirCursor {
         self.bytes -= bytes;
         let mut held = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         held.bytes -= bytes;
-        if self.bytes == 0 {
+        if self.active && (self.entries.is_empty() || self.bytes == 0) {
+            self.active = false;
             held.active -= 1;
         }
     }
@@ -691,6 +702,83 @@ mod query_directory {
         start(&mut first, 8).unwrap();
         drop(first);
         assert_eq!(totals(), (0, 0));
+    }
+
+    #[test]
+    fn default_directory_cursor_limit_is_64_mib() {
+        let server = crate::SmbServer::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .share(crate::Share::new("home", crate::tests::memfs::MemFsBackend::new()).public())
+            .build()
+            .unwrap();
+        assert_eq!(
+            server.state().config.limits.max_directory_cursor_bytes,
+            64 << 20
+        );
+    }
+
+    #[test]
+    fn exhausted_patterns_keep_their_charge_until_restart_or_drop() {
+        let usage = Arc::new(Mutex::new(DirCursorUsage::default()));
+        let totals = || {
+            let held = usage.lock().unwrap();
+            (held.active, held.bytes)
+        };
+        let entry = size_of::<DirEntry>() + 32;
+        let limit = 4 * entry;
+        let mut first = None;
+        let mut second = None;
+        let mut pattern = String::with_capacity(limit);
+        pattern.push_str(&"a".repeat(limit / 2));
+        let capacity = pattern.capacity();
+        DirCursor::start(&mut first, &usage, limit, entries(1), Some(pattern)).unwrap();
+        assert_eq!(totals(), (1, entry + capacity));
+        first.as_mut().unwrap().advance(1);
+        assert_eq!(totals(), (0, capacity));
+        DirCursor::start(&mut second, &usage, limit, entries(5), None).unwrap();
+        assert_eq!(totals(), (1, capacity + 5 * entry));
+        second.as_mut().unwrap().advance(4);
+        assert_eq!(
+            DirCursor::start(
+                &mut first,
+                &usage,
+                limit,
+                entries(1),
+                Some("b".repeat(limit))
+            ),
+            Err(STATUS_INSUFFICIENT_RESOURCES)
+        );
+        assert_eq!(totals(), (1, capacity + entry));
+        DirCursor::start(&mut first, &usage, limit, entries(0), Some("abc".into())).unwrap();
+        assert_eq!(totals(), (1, entry + 3));
+        drop(first);
+        assert_eq!(totals(), (1, entry));
+        drop(second);
+        assert_eq!(totals(), (0, 0));
+    }
+
+    #[test]
+    fn one_entry_searches_cannot_accumulate_patterns_past_the_limit() {
+        let usage = Arc::new(Mutex::new(DirCursorUsage::default()));
+        let search = |slot: &mut Option<DirCursor>, pattern: &str| {
+            DirCursor::start(slot, &usage, 4, entries(1), Some(pattern.into()))?;
+            slot.as_mut().unwrap().advance(1);
+            Ok(())
+        };
+        let mut first = None;
+        let mut second = None;
+        let mut third = None;
+        assert_eq!(
+            search(&mut first, "12345"),
+            Err(STATUS_INSUFFICIENT_RESOURCES)
+        );
+        search(&mut first, "aa").unwrap();
+        search(&mut second, "bb").unwrap();
+        assert_eq!(search(&mut third, "c"), Err(STATUS_INSUFFICIENT_RESOURCES));
+        search(&mut first, "a").unwrap();
+        search(&mut third, "c").unwrap();
+        drop(second);
+        search(&mut third, "ccc").unwrap();
     }
 
     #[test]

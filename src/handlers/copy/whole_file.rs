@@ -187,11 +187,15 @@ impl Ends<'_> {
     async fn empty(&self, target: &Open) -> Result<(), Halt> {
         target
             .fixed_times
-            .preserve(
-                self.target_file,
-                self.target,
-                self.breaking_leases(self.target.truncate(0)),
-            )
+            .preserve(self.target_file, self.target, async {
+                self.breaking_leases(self.target.truncate(0)).await?;
+                if target.on_stream {
+                    target.resized.store(true, Ordering::Release);
+                } else {
+                    target.wrote.store(true, Ordering::Release);
+                }
+                Ok(())
+            })
             .await
             .map_err(|e| self.halt(e))
     }
@@ -315,7 +319,6 @@ impl Job {
         let ends = self.ends(&guards)?;
         let info = ends.source.stat().await.map_err(|e| ends.halt(e))?;
         ends.empty(guards.target()).await?;
-        guards.target().wrote.store(true, Ordering::Release);
         Ok(info)
     }
 
@@ -482,9 +485,7 @@ impl Job {
         let _turn = self.take_turn(stop).await?;
         let guards = Guards::take(from, to).await;
         let ends = self.ends(&guards)?;
-        ends.empty(guards.target()).await?;
-        guards.target().resized.store(true, Ordering::Release);
-        Ok(())
+        ends.empty(guards.target()).await
     }
 
     /// Closes a stream open, which reports what the copy changed in it.

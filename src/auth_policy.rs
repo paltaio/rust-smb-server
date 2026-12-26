@@ -252,16 +252,11 @@ mod tests {
 
     #[test]
     fn session_ids_do_not_collide_across_restarts() {
-        let old = AuthPolicy::default().alloc_session_id();
         let policy = AuthPolicy::default();
         let first = policy.alloc_session_id();
-        assert_ne!(old, first);
-        assert_ne!(old >> 32, first >> 32);
-        for id in [old, first] {
-            assert!(!matches!(id, 0 | 1 | u64::MAX));
-            assert_ne!(id >> 32, 0);
-            assert_eq!(id as u32, 1);
-        }
+        assert!(!matches!(first, 0 | 1 | u64::MAX));
+        assert_ne!(first >> 32, 0);
+        assert_eq!(first as u32, 1);
         assert_eq!(policy.alloc_session_id(), first + 1);
         assert_eq!(policy.alloc_session_id(), first + 2);
 

@@ -45,19 +45,24 @@ pub async fn handle(
         let (Some(file), Some(handle)) = (&open.file, open.handle.as_deref()) else {
             return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED);
         };
-        if req.length > 0
-            && let Err(status) = file.check_io(req.offset, req.length.into(), false)
-        {
-            return HandlerResponse::err(status);
-        }
         open.fixed_times
             .for_read()
-            .preserve(file, handle, handle.read(req.offset, req.length))
+            .preserve_io(
+                file,
+                handle,
+                || {
+                    if req.length == 0 {
+                        return Ok(());
+                    }
+                    file.check_io(req.offset, req.length.into(), false)
+                },
+                handle.read(req.offset, req.length),
+            )
             .await
     };
     let bytes = match result {
         Ok(b) => b,
-        Err(e) => return HandlerResponse::err(e.to_nt_status()),
+        Err(status) => return HandlerResponse::err(status),
     };
     // MS-SMB2 3.3.5.12: fewer bytes than MinimumCount is end of file.
     if (bytes.is_empty() && req.length > 0) || bytes.len() < req.minimum_count as usize {

@@ -9,6 +9,7 @@ use crate::proto::messages::{Dialect, WriteRequest, WriteResponse};
 use crate::access_mask::{FILE_APPEND_DATA, FILE_WRITE_DATA};
 use crate::conn::state::Connection;
 use crate::dispatch::HandlerResponse;
+use crate::error::SmbError;
 use crate::files::Trigger;
 use crate::handlers::create::{FILE_NO_INTERMEDIATE_BUFFERING, WRITE_THROUGH_OPTIONS};
 use crate::handlers::shared::{channel_is_valid, lookup_open, lookup_session_tree};
@@ -82,33 +83,36 @@ pub async fn handle(
             .expect("encoding into a Vec cannot fail");
         return HandlerResponse::ok(buf);
     }
-    if let Err(status) = file.check_io(req.offset, u64::from(req.length), true) {
-        return HandlerResponse::err(status);
-    }
 
     let result = open
         .fixed_times
-        .preserve(file, handle, async {
-            file.break_leases(Trigger::Write);
-            let result = handle.write_owned(req.offset, req.data).await;
-            if result.is_ok() {
-                open.wrote.store(true, Ordering::Release);
-            }
-            // Catch leases granted while the data was being written.
-            file.break_leases(Trigger::Write);
-            result
-        })
+        .preserve_io(
+            file,
+            handle,
+            || file.check_io(req.offset, u64::from(req.length), true),
+            async {
+                file.break_leases(Trigger::Write);
+                let result = handle.write_owned(req.offset, req.data).await;
+                if !result
+                    .as_ref()
+                    .is_err_and(SmbError::leaves_target_unchanged)
+                {
+                    open.wrote.store(true, Ordering::Release);
+                }
+                // Catch leases granted while the data was being written.
+                file.break_leases(Trigger::Write);
+                result
+            },
+        )
         .await;
-    let result = if result.is_ok() && write_through {
-        handle.flush().await.and(result)
-    } else {
-        result
-    };
-    drop(open);
     let count = match result {
         Ok(n) => n,
-        Err(e) => return HandlerResponse::err(e.to_nt_status()),
+        Err(status) => return HandlerResponse::err(status),
     };
+    if write_through && let Err(e) = handle.flush().await {
+        return HandlerResponse::err(e.to_nt_status());
+    }
+    drop(open);
     let mut buf = Vec::new();
     WriteResponse::new(count)
         .write_to(&mut buf)

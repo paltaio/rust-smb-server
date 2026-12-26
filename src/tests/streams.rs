@@ -1286,6 +1286,27 @@ async fn a_directory_renames_only_its_named_streams() {
 }
 
 #[tokio::test]
+async fn frozen_write_time_survives_stream_renames_and_moves() {
+    let files = MemFsBackend::new();
+    let state = server(&files).await;
+    let mut c = Client::new(&state).await;
+    let id = c
+        .open(Create::new("f.txt").access(RW | DELETE, SHARE_ALL))
+        .await;
+    let fixed = 130_000_000_000_000_000u64;
+    let mut basic = vec![0; 40];
+    basic[16..24].copy_from_slice(&fixed.to_le_bytes());
+    assert_eq!(c.set_info(id, BASIC, basic).await, 0);
+    for (to, replace) in [(":a", false), (":b", false), ("::$DATA", true)] {
+        assert_eq!(c.rename(id, to, replace).await, 0);
+        assert_eq!(files.times("f.txt").1, fixed, "{to}");
+        assert_eq!(c.read(id, 0, 4).await.unwrap(), b"data");
+    }
+    c.close(id).await;
+    assert_eq!(files.times("f.txt").1, fixed);
+}
+
+#[tokio::test]
 async fn the_default_stream_moves_into_a_named_stream() {
     let files = MemFsBackend::new();
     let state = server(&files).await;

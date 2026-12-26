@@ -27,6 +27,9 @@ use crate::conn::state::{Open, Session, TreeConnect};
 use crate::ea::Ea;
 use crate::error::{SmbError, SmbResult};
 use crate::handlers::shared::lookup_open;
+use crate::info_class::{
+    FILE_ALLOCATION_INFORMATION, FILE_END_OF_FILE_INFORMATION, FILE_FULL_EA_INFORMATION,
+};
 use crate::ntstatus;
 use crate::path::SmbPath;
 use crate::proto::auth::ntlm::Identity;
@@ -42,6 +45,7 @@ use crate::server::{ServerState, ShareBindings};
 use crate::stream::{StreamInfo, StreamName};
 use crate::tests::aapl;
 use crate::tests::data::pattern;
+use crate::tests::gated::{Gate, Gated, Op};
 use crate::tests::memfs::MemFsBackend;
 use crate::tests::peer::{Peer, header, status};
 use crate::{Access, Share, SmbServer};
@@ -58,6 +62,7 @@ const SHARE_READ: u32 = 0x1;
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
 const FILE_OPEN_IF: u32 = 3;
+const FILE_OVERWRITE: u32 = 4;
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 const FILE_WRITE_THROUGH: u32 = 0x2;
 
@@ -372,6 +377,12 @@ impl Client {
     }
 
     async fn read(&mut self, file_id: FileId, offset: u64, length: u32) -> Vec<u8> {
+        let (status, body) = self.read_reply(file_id, offset, length).await;
+        assert_eq!(status, 0, "read");
+        ReadResponse::parse(&body).expect("read response").data
+    }
+
+    async fn read_reply(&mut self, file_id: FileId, offset: u64, length: u32) -> (u32, Vec<u8>) {
         let mut body = Vec::new();
         ReadRequest {
             structure_size: 49,
@@ -389,12 +400,14 @@ impl Client {
         }
         .write_to(&mut body)
         .expect("read");
-        let (status, body) = self.send(Command::Read, &body).await;
-        assert_eq!(status, 0, "read");
-        ReadResponse::parse(&body).expect("read response").data
+        self.send(Command::Read, &body).await
     }
 
     async fn write(&mut self, file_id: FileId, offset: u64, data: &[u8]) {
+        assert_eq!(self.write_status(file_id, offset, data).await, OK, "write");
+    }
+
+    async fn write_status(&mut self, file_id: FileId, offset: u64, data: &[u8]) -> u32 {
         let mut body = Vec::new();
         WriteRequest {
             structure_size: 49,
@@ -411,7 +424,7 @@ impl Client {
         }
         .write_to(&mut body)
         .expect("write");
-        assert_eq!(self.send(Command::Write, &body).await.0, 0, "write");
+        self.send(Command::Write, &body).await.0
     }
 
     /// A LOCK of `length` bytes at `offset`: exclusive, or an unlock.
@@ -691,11 +704,15 @@ impl Client {
     async fn set_times(&mut self, file_id: FileId, times: [i64; 4]) -> u32 {
         let mut buffer: Vec<u8> = times.iter().flat_map(|t| t.to_le_bytes()).collect();
         buffer.extend_from_slice(&[0; 8]);
+        self.set_info(file_id, 0x04, buffer).await
+    }
+
+    async fn set_info(&mut self, file_id: FileId, class: u8, buffer: Vec<u8>) -> u32 {
         let mut body = Vec::new();
         SetInfoRequest {
             structure_size: 33,
             info_type: 1,
-            file_information_class: 0x04,
+            file_information_class: class,
             buffer_length: buffer.len() as u32,
             buffer_offset: 0x60,
             reserved: 0,
@@ -1740,6 +1757,260 @@ async fn a_copy_puts_back_the_write_time_its_target_fixed() {
     assert_eq!(spy.times(), [fixed, fixed]);
 }
 
+async fn queued_at_gate<T>(gate: Gate, request: impl Future<Output = T>) -> T {
+    gate.reached().await;
+    let mut request = pin!(request);
+    assert!(poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending())).await);
+    gate.release();
+    request.await
+}
+
+#[tokio::test]
+async fn allocation_rechecks_the_size_after_a_shrink() {
+    for write_time in [-1, 0] {
+        let files = MemFsBackend::new().with_file("t", b"abcd");
+        let backend = Gated::new(files.clone());
+        let gate = backend.arm(Op::Truncate);
+        let state = server_on(vec![Share::new("home", backend).public()]);
+        let mut a = Client::new(&state).await;
+        let mut b = Client::new(&state).await;
+        let first = a.open(Create::new("t")).await;
+        let second = b.open(Create::new("t")).await;
+        assert_eq!(a.set_times(first, [0, 0, write_time, 0]).await, OK);
+        let shrink = a.set_info(
+            first,
+            FILE_END_OF_FILE_INFORMATION,
+            1u64.to_le_bytes().to_vec(),
+        );
+        let allocation = b.set_info(
+            second,
+            FILE_ALLOCATION_INFORMATION,
+            3u64.to_le_bytes().to_vec(),
+        );
+        assert_eq!(
+            tokio::join!(shrink, queued_at_gate(gate, allocation)),
+            (OK, OK)
+        );
+        assert_eq!(files.contents("t").unwrap(), b"a");
+    }
+}
+
+#[tokio::test]
+async fn overwrite_waits_for_a_frozen_write_to_restore_the_time() {
+    let files = MemFsBackend::new().with_file("t", b"abcd");
+    let backend = Gated::new(SpyFs::new(&files, &Spy::new(Fast::Unsupported)));
+    let gate = backend.arm_after(Op::Write);
+    let state = server_on(vec![Share::new("home", backend).public()]);
+    let mut a = Client::new(&state).await;
+    let mut b = Client::new(&state).await;
+    let first = a.open(Create::new("t")).await;
+    assert_eq!(a.set_times(first, [0, 0, -1, 0]).await, OK);
+    assert_ne!(files.times("t").1, WRITTEN_AT);
+    let overwrite = b.open(Create::new("t").disposition(FILE_OVERWRITE));
+    let (_, second) = tokio::join!(a.write(first, 0, b"x"), queued_at_gate(gate, overwrite));
+    a.close(first).await;
+    b.close(second).await;
+    assert_eq!(files.contents("t").unwrap(), b"");
+    assert_eq!(files.times("t").1, WRITTEN_AT);
+}
+
+#[tokio::test]
+async fn queued_io_observes_a_lock_taken_during_a_frozen_write() {
+    let files = MemFsBackend::new().with_file("t", b"abcd");
+    let backend = Gated::new(files.clone());
+    let state = server_on(vec![Share::new("home", backend.clone()).public()]);
+    let mut a = Client::new(&state).await;
+    let mut b = Client::new(&state).await;
+    let mut c = Client::new(&state).await;
+    let first = a.open(Create::new("t")).await;
+    let second = b.open(Create::new("t")).await;
+    let third = c.open(Create::new("t")).await;
+    assert_eq!(a.set_times(first, [0, 0, -1, 0]).await, OK);
+    let mut statuses = Vec::new();
+    for write in [false, true] {
+        let gate = backend.arm_after(Op::Write);
+        let queued = async {
+            gate.reached().await;
+            let mut request = pin!(async {
+                if write {
+                    b.write_status(second, 1, b"y").await
+                } else {
+                    b.read_reply(second, 1, 1).await.0
+                }
+            });
+            assert!(poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending())).await);
+            assert_eq!(c.lock(third, 1, 1, false).await, OK);
+            gate.release();
+            statuses.push(request.await);
+            assert_eq!(c.lock(third, 1, 1, true).await, OK);
+        };
+        tokio::join!(a.write(first, 0, b"x"), queued);
+    }
+    assert_eq!(statuses, [LOCKED, LOCKED]);
+    assert_eq!(files.contents("t").unwrap(), b"xbcd");
+}
+
+#[tokio::test]
+async fn first_fallback_write_error_restores_times_after_a_prefix() {
+    let (files, spy, mut c, source, target, data) = spied(Fast::Unsupported, 100).await;
+    let fixed = 130_000_000_000_000_000;
+    assert_eq!(c.set_times(target, [0, fixed, fixed, fixed]).await, OK);
+    let key = c.key(source).await;
+    let mut watcher = Client::new(&c.state).await;
+    let root = watcher
+        .open(Create::new("").access(READ).options(FILE_DIRECTORY_FILE))
+        .await;
+    let watch = watcher.watch(root).await;
+    *spy.fail_after_prefix.lock().unwrap() = Some(13);
+    assert_eq!(
+        c.copy(target, &key, &[(0, 0, 100)]).await,
+        (DISK_FULL, Some([0; 3]))
+    );
+    assert_eq!(files.contents("t").unwrap(), &data[..13]);
+    let open = c.open_of(target).await;
+    let open = open.read().await;
+    let info = open.handle.as_ref().unwrap().stat().await.unwrap();
+    assert_eq!(
+        [
+            info.last_access_time,
+            info.last_write_time,
+            info.change_time
+        ],
+        [fixed as u64; 3]
+    );
+    drop(open);
+    c.close(target).await;
+    assert_eq!(watcher.events(watch).await, [(MODIFIED, "t".to_string())]);
+}
+
+#[tokio::test]
+async fn close_reports_a_prefix_left_by_a_failed_write() {
+    let (files, spy, mut c, _, target, data) = spied(Fast::Unsupported, 100).await;
+    let mut watcher = Client::new(&c.state).await;
+    let root = watcher
+        .open(Create::new("").access(READ).options(FILE_DIRECTORY_FILE))
+        .await;
+    let watch = watcher.watch(root).await;
+    *spy.fail_after_prefix.lock().unwrap() = Some(13);
+    assert_eq!(c.write_status(target, 0, &data).await, DISK_FULL);
+    assert_eq!(files.contents("t").unwrap(), &data[..13]);
+    c.close(target).await;
+    assert_eq!(watcher.events(watch).await, [(MODIFIED, "t".to_string())]);
+}
+
+#[tokio::test]
+async fn failed_change_time_restore_keeps_the_write_time_policy_and_notification() {
+    let (files, spy, mut c, _, target, _) = spied(Fast::Unsupported, 10).await;
+    let mut watcher = Client::new(&c.state).await;
+    let root = watcher
+        .open(Create::new("").access(READ).options(FILE_DIRECTORY_FILE))
+        .await;
+    let watch = watcher.watch(root).await;
+    let fixed = 130_000_000_000_000_000;
+    spy.fail_set_times_at.store(2, Ordering::SeqCst);
+    assert_eq!(c.set_times(target, [0, 0, fixed, -1]).await, DENIED);
+    assert_eq!(files.times("t").1, fixed as u64);
+    assert!(spy.times()[1].change_time.is_some());
+    *spy.fail_after_prefix.lock().unwrap() = Some(1);
+    assert_eq!(c.write_status(target, 0, b"ab").await, DISK_FULL);
+    assert_eq!(files.contents("t").unwrap(), b"a");
+    assert_eq!(files.times("t").1, fixed as u64);
+    assert_eq!(watcher.events(watch).await, [(MODIFIED, "t".to_string())]);
+}
+
+#[tokio::test]
+async fn failed_time_restore_still_reports_a_resize() {
+    let (files, spy, mut c, source, _, data) = spied(Fast::Unsupported, 100).await;
+    let mut watcher = Client::new(&c.state).await;
+    let root = watcher
+        .open(Create::new("").access(READ).options(FILE_DIRECTORY_FILE))
+        .await;
+    assert_eq!(c.set_times(source, [0, 0, -1, 0]).await, OK);
+    let watch = watcher.watch(root).await;
+    spy.fail_set_times_at.store(1, Ordering::SeqCst);
+    assert_eq!(
+        c.set_info(
+            source,
+            FILE_END_OF_FILE_INFORMATION,
+            2u64.to_le_bytes().to_vec()
+        )
+        .await,
+        DENIED
+    );
+    assert_eq!(files.contents("s").unwrap(), &data[..2]);
+    assert_eq!(watcher.events(watch).await, [(MODIFIED, "s".to_string())]);
+}
+
+#[tokio::test]
+async fn failed_time_restore_invalidates_ea_cursors_and_reports_the_change() {
+    use crate::proto::messages::QueryInfoRequest;
+
+    let (files, spy, mut c, _, target, _) = spied(Fast::Unsupported, 10).await;
+    let mut watcher = Client::new(&c.state).await;
+    let root = watcher
+        .open(Create::new("").access(READ).options(FILE_DIRECTORY_FILE))
+        .await;
+    let other = watcher.open(Create::new("t")).await;
+    let mut query = Vec::new();
+    QueryInfoRequest {
+        structure_size: 41,
+        info_type: 1,
+        file_information_class: FILE_FULL_EA_INFORMATION,
+        output_buffer_length: 1024,
+        input_buffer_offset: 0,
+        reserved: 0,
+        input_buffer_length: 0,
+        additional_information: 0,
+        flags: 0,
+        file_id: other,
+        input_buffer: vec![],
+    }
+    .write_to(&mut query)
+    .unwrap();
+    let initial = crate::ea::encode_full_list(&[Ea::new("x", b"a")]);
+    assert_eq!(
+        watcher
+            .set_info(other, FILE_FULL_EA_INFORMATION, initial)
+            .await,
+        OK
+    );
+    assert_eq!(watcher.send(Command::QueryInfo, &query).await.0, OK);
+    assert_eq!(c.set_times(target, [0, 0, 0, -1]).await, OK);
+    let watch = watcher.watch(root).await;
+    spy.fail_set_times_at.store(1, Ordering::SeqCst);
+    let changes = [Ea::new("x", b"b")];
+    let buffer = crate::ea::encode_full_list(&changes);
+    assert_eq!(
+        c.set_info(target, FILE_FULL_EA_INFORMATION, buffer).await,
+        DENIED
+    );
+    assert_eq!(files.eas("t"), changes);
+    assert_eq!(
+        watcher.send(Command::QueryInfo, &query).await.0,
+        ntstatus::STATUS_EA_CORRUPT_ERROR
+    );
+    c.close(target).await;
+    assert_eq!(watcher.events(watch).await, [(MODIFIED, "t".to_string())]);
+}
+
+#[tokio::test]
+async fn failed_time_restore_marks_an_emptied_whole_file_target_written() {
+    let files = MemFsBackend::new()
+        .with_file("s", b"new")
+        .with_file("t", b"old");
+    let spy = Spy::new(Fast::Unsupported);
+    let state = server_on(vec![Share::new("home", SpyFs::new(&files, &spy)).public()]);
+    let (mut c, _, target, key) = finder(&state).await;
+    assert_eq!(c.set_times(target, [0, 0, -1, 0]).await, OK);
+    spy.fail_set_times_at.store(1, Ordering::SeqCst);
+    assert_eq!(
+        c.copy_whole_file(target, &key).await,
+        (DENIED, Some([0; 3]))
+    );
+    assert_eq!(files.contents("t").unwrap(), b"");
+    assert!(c.wrote(target).await);
+}
+
 #[tokio::test]
 async fn setting_the_write_time_waits_for_a_partial_copy_to_restore_it() {
     let (files, spy, mut c, source, target, _) = spied(Fast::Unsupported, 100).await;
@@ -1899,6 +2170,8 @@ struct Spy {
     /// Most bytes a read or a write moves.
     max_read: Mutex<Option<u32>>,
     max_write: Mutex<Option<u32>>,
+    fail_after_prefix: Mutex<Option<usize>>,
+    fail_set_times_at: AtomicUsize,
     /// Bytes the target accepts before a write fails.
     space: Mutex<Option<(u64, Refusal)>>,
     /// Reads fail.
@@ -1944,6 +2217,8 @@ impl Spy {
             times: Mutex::default(),
             max_read: Mutex::default(),
             max_write: Mutex::default(),
+            fail_after_prefix: Mutex::default(),
+            fail_set_times_at: AtomicUsize::new(0),
             space: Mutex::default(),
             read_error: Mutex::default(),
             extra_size: Mutex::default(),
@@ -2073,6 +2348,14 @@ impl ShareBackend for SpyFs {
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         let (handle, action) = self.files.open(path, opts).await?;
+        if action == OpenAction::Overwritten {
+            handle
+                .set_times(FileTimes {
+                    last_write_time: Some(WRITTEN_AT),
+                    ..FileTimes::default()
+                })
+                .await?;
+        }
         Ok((self.wrap(handle), action))
     }
 
@@ -2218,6 +2501,19 @@ impl Handle for SpyHandle {
     async fn write(&self, offset: u64, data: &[u8]) -> SmbResult<u32> {
         let writes = self.spy.writes.fetch_add(1, Ordering::SeqCst) + 1;
         let _call = self.spy.begin_call().await;
+        let prefix = self.spy.fail_after_prefix.lock().unwrap().take();
+        if let Some(n) = prefix {
+            self.inner.write(offset, &data[..n]).await?;
+            self.inner
+                .set_times(FileTimes {
+                    last_access_time: Some(WRITTEN_AT),
+                    last_write_time: Some(WRITTEN_AT),
+                    change_time: Some(WRITTEN_AT),
+                    ..FileTimes::default()
+                })
+                .await?;
+            return Err(SmbError::DiskFull);
+        }
         let max = *self.spy.max_write.lock().unwrap();
         let data = &data[..max.map_or(data.len(), |m| data.len().min(m as usize))];
         let accepted = match self.spy.space.lock().unwrap().as_mut() {
@@ -2261,7 +2557,14 @@ impl Handle for SpyHandle {
     }
 
     async fn set_times(&self, times: FileTimes) -> SmbResult<()> {
-        self.spy.times.lock().unwrap().push(times);
+        let call = {
+            let mut calls = self.spy.times.lock().unwrap();
+            calls.push(times);
+            calls.len()
+        };
+        if self.spy.fail_set_times_at.load(Ordering::SeqCst) == call {
+            return Err(SmbError::AccessDenied);
+        }
         self.inner.set_times(times).await
     }
 
@@ -2288,6 +2591,10 @@ impl Handle for SpyHandle {
 
     async fn eas(&self) -> SmbResult<Vec<Ea>> {
         self.inner.eas().await
+    }
+
+    async fn set_eas(&self, eas: &[Ea]) -> SmbResult<()> {
+        self.inner.set_eas(eas).await
     }
 
     fn as_any(&self) -> Option<&(dyn Any + Send + Sync)> {
@@ -3440,6 +3747,44 @@ mod local {
 
     fn share(name: &str, dir: &Path) -> Share {
         Share::new(name, LocalFsBackend::new(dir).unwrap()).public()
+    }
+
+    #[tokio::test]
+    async fn delete_on_close_preserves_a_nonempty_directory_access_time() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().join("d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("child"), b"x").unwrap();
+        let state = server_on(vec![share("home", td.path())]);
+        let home = state.find_share("home").await.unwrap();
+        let path = "d".parse().unwrap();
+        let old = 125_000_000_000_000_000;
+        for explicit in [true, false] {
+            let mut c = Client::new(&state).await;
+            let id = c
+                .open(
+                    Create::new("d")
+                        .access(RW | crate::access_mask::DELETE)
+                        .options(FILE_DIRECTORY_FILE | 0x1000),
+                )
+                .await;
+            assert_eq!(c.set_times(id, [0, old, 0, 0]).await, OK);
+            if explicit {
+                c.close(id).await;
+            } else {
+                drop(c.peer.conn.detach_trees_for_share(&home).await);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while home.files.path_is_open(&path, false) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert!(dir.join("child").is_file());
+            let accessed = dir.metadata().unwrap().accessed().unwrap();
+            assert_eq!(crate::utils::system_time_to_filetime(accessed), old as u64);
+        }
     }
 
     #[tokio::test]

@@ -84,7 +84,7 @@ pub fn channel_is_valid(dialect: Option<Dialect>, channel: u32) -> bool {
 }
 
 impl FixedTimes {
-    pub(super) fn for_read(self) -> Self {
+    pub(crate) fn for_read(self) -> Self {
         Self {
             access: self.access,
             write: false,
@@ -105,7 +105,7 @@ impl FixedTimes {
         })
     }
 
-    pub(super) async fn preserve<T>(
+    pub(crate) async fn preserve<T>(
         self,
         file: &FileRef,
         handle: &dyn Handle,
@@ -116,12 +116,57 @@ impl FixedTimes {
             return operation.await;
         }
         let _exclusive = file.time_lock().write().await;
-        let saved = self.snapshot(handle).await?;
-        let result = operation.await;
-        // Even a failed operation may have transferred data.
-        let restored = handle.set_times(saved).await;
-        let value = result?;
+        let (value, restored) = self.preserve_locked(handle, operation).await?;
         restored?;
         Ok(value)
+    }
+
+    pub(super) async fn preserve_io<T>(
+        self,
+        file: &FileRef,
+        handle: &dyn Handle,
+        check: impl FnOnce() -> Result<(), u32>,
+        operation: impl Future<Output = SmbResult<T>>,
+    ) -> Result<T, u32> {
+        if self == Self::default() {
+            let _shared = file.time_lock().read().await;
+            check()?;
+            return operation.await.map_err(|e| e.to_nt_status());
+        }
+        let _exclusive = file.time_lock().write().await;
+        let saved = self.snapshot(handle).await.map_err(|e| e.to_nt_status())?;
+        // A range lock can arrive while waiting for the guard or the stat.
+        check()?;
+        let (value, restored) = Self::run_and_restore(handle, saved, operation)
+            .await
+            .map_err(|e| e.to_nt_status())?;
+        restored.map_err(|e| e.to_nt_status())?;
+        Ok(value)
+    }
+
+    /// The caller holds the file's exclusive timestamp lock. A successful
+    /// change must be recorded even if restoring its timestamps failed.
+    pub(super) async fn preserve_locked<T>(
+        self,
+        handle: &dyn Handle,
+        operation: impl Future<Output = SmbResult<T>>,
+    ) -> SmbResult<(T, SmbResult<()>)> {
+        let saved = self.snapshot(handle).await?;
+        Self::run_and_restore(handle, saved, operation).await
+    }
+
+    async fn run_and_restore<T>(
+        handle: &dyn Handle,
+        saved: FileTimes,
+        operation: impl Future<Output = SmbResult<T>>,
+    ) -> SmbResult<(T, SmbResult<()>)> {
+        let result = operation.await;
+        // Even a failed operation may have transferred data.
+        let restored = if saved == FileTimes::default() {
+            Ok(())
+        } else {
+            handle.set_times(saved).await
+        };
+        Ok((result?, restored))
     }
 }

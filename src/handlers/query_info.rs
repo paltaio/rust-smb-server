@@ -9,7 +9,7 @@ use crate::backend::{FileInfo, Handle, OpenOptions};
 use crate::conn::state::{Connection, EaCursor, Open};
 use crate::dispatch::HandlerResponse;
 use crate::ea::{self, Ea};
-use crate::handlers::create::{FILE_NO_INTERMEDIATE_BUFFERING, SETTABLE_MODE};
+use crate::handlers::create::{FILE_NO_INTERMEDIATE_BUFFERING, FILE_RANDOM_ACCESS, SETTABLE_MODE};
 use crate::handlers::shared::{lookup_open, lookup_session_tree};
 use crate::info_class as ic;
 use crate::ntstatus;
@@ -196,7 +196,8 @@ async fn query_file(open: &Open, share: &ShareBindings, class: u8, cap: usize) -
         return Err(ntstatus::STATUS_INFO_LENGTH_MISMATCH);
     }
     let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
-    let mode = open.create_options & (SETTABLE_MODE | FILE_NO_INTERMEDIATE_BUFFERING);
+    let mode =
+        open.create_options & (SETTABLE_MODE | FILE_NO_INTERMEDIATE_BUFFERING | FILE_RANDOM_ACCESS);
     if class == ic::FILE_MODE_INFORMATION {
         return Ok((ic::encode_file_mode_information(mode), overflow));
     }

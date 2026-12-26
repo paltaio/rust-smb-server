@@ -66,6 +66,7 @@ const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const FILE_COMPLETE_IF_OPLOCKED: u32 = 0x0000_0100;
 const FILE_NO_EA_KNOWLEDGE: u32 = 0x0000_0200;
 const FILE_OPEN_REMOTE_INSTANCE: u32 = 0x0000_0400;
+pub(crate) const FILE_RANDOM_ACCESS: u32 = 0x0000_0800;
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 const FILE_OPEN_BY_FILE_ID: u32 = 0x0000_2000;
 const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
@@ -465,7 +466,10 @@ impl CreateArgs {
             _ => return Err(ntstatus::STATUS_INVALID_PARAMETER),
         };
 
-        let options = req.create_options;
+        let mut options = req.create_options;
+        if options & FILE_RANDOM_ACCESS != 0 {
+            options &= !FILE_SEQUENTIAL_ONLY;
+        }
         if options & (FILE_OPEN_BY_FILE_ID | FILE_RESERVE_OPFILTER) != 0 {
             let on_stream = matches!(stream, StreamPart::Named(_) | StreamPart::NamedDirectory(_));
             return Err(unsupported(on_stream));
@@ -762,6 +766,7 @@ impl Stage {
                     Some(file),
                     delete,
                     directory,
+                    Default::default(),
                     Closing::ReadOnly,
                     false,
                 )
@@ -789,6 +794,7 @@ async fn abandon_open(
         Some(file),
         delete,
         directory,
+        Default::default(),
         Closing::ReadOnly,
         false,
     )
@@ -1603,7 +1609,13 @@ async fn open_reported(
     }];
     let may_create = !matches!(opts.intent, OpenIntent::Open | OpenIntent::Truncate);
     let expected = may_create.then(|| share.watches.expect(&added, None));
-    let (created, opened) = backend_open(share, link, stream, opts, claim).await;
+    let (created, opened) = {
+        let _overwrite = match reserved {
+            Some(file) => Some(file.time_lock().write().await),
+            None => None,
+        };
+        backend_open(share, link, stream, opts, claim).await
+    };
     let action = opened.as_ref().ok().map(|(_, action)| *action);
     if opened.is_ok()
         && let Some(file) = reserved

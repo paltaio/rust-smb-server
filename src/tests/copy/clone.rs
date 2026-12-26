@@ -145,6 +145,36 @@ async fn the_volume_reports_block_refcounting_only_when_the_share_clones() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn duplicate_extents_rechecks_both_sizes_after_a_shrink() {
+    for (name, expected) in [("t", OK), ("s", UNSUPPORTED)] {
+        let files = MemFsBackend::new()
+            .with_file("s", &[1; LEN])
+            .with_file("t", &[0; LEN]);
+        let spy = Spy::new(Fast::Unsupported);
+        spy.clone_as(Cloning::Full);
+        let backend = Gated::new(SpyFs::new(&files, &spy));
+        let gate = backend.arm(Op::Truncate);
+        let state = server_on(vec![Share::new("home", backend).public()]);
+        let mut a = Client::new(&state).await;
+        let mut b = Client::new(&state).await;
+        let shrinking = a.open(Create::new(name)).await;
+        let source = b.open(Create::new("s")).await;
+        let target = b.open(Create::new("t")).await;
+        assert_eq!(a.set_times(shrinking, [0, 0, -1, 0]).await, OK);
+        let shrink = a.set_info(
+            shrinking,
+            FILE_END_OF_FILE_INFORMATION,
+            CLUSTER.to_le_bytes().to_vec(),
+        );
+        let duplicate = b.duplicate(source, CLUSTER, target, CLUSTER, CLUSTER);
+        let (status, reply) = tokio::join!(shrink, queued_at_gate(gate, duplicate));
+        assert_eq!((status, reply.0), (OK, expected));
+        assert!(spy.clone_calls().is_empty());
+        assert_eq!(files.contents(name).unwrap().len(), CLUSTER as usize);
+    }
+}
+
+#[tokio::test]
 async fn a_range_is_cloned_to_its_target_offset() {
     let (files, spy, mut c, source, target, data) = cloning(Cloning::Full).await;
     assert_eq!(

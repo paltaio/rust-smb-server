@@ -157,6 +157,27 @@ async fn session_ids_are_unique_across_connections() {
 }
 
 #[tokio::test]
+async fn reconnect_with_previous_session_id_one_does_not_evict_fresh_session() {
+    let (addr, _h, _td) = server().await;
+    let mut first = connect(addr).await;
+    let a = spnego_login(&mut first, 1, 0, "alice", "password").await;
+    assert_eq!(a.status, 0);
+    let (status, tree) = tree_connect(&mut first, 3, a.session_id).await;
+    assert_eq!(status, 0);
+
+    let mut second = connect(addr).await;
+    let opts = LoginOptions {
+        previous_session_id: 1,
+        ..LoginOptions::default()
+    };
+    let b = login_with(&mut second, 1, 0, "alice", "password", opts).await;
+    assert_eq!(b.status, 0);
+    assert_ne!(a.session_id, b.session_id);
+    assert_eq!(tree_disconnect(&mut first, 4, a.session_id, tree).await, 0);
+    assert_eq!(tree_connect(&mut second, 3, b.session_id).await.0, 0);
+}
+
+#[tokio::test]
 async fn previous_session_id_ends_the_old_session_of_the_same_user() {
     let (addr, _h, _td) = server().await;
     let mut old = connect(addr).await;

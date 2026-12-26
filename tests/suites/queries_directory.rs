@@ -345,6 +345,52 @@ async fn entries_that_do_not_fit_wait_for_the_next_query<I: Instance>() {
     c.close(root).await;
 }
 
+async fn directory_scans_keep_frozen_access_time() {
+    let td = tempdir().unwrap();
+    std::fs::create_dir(td.path().join("d")).unwrap();
+    std::fs::write(td.path().join("d/f"), b"x").unwrap();
+    let (_server, mut c) = client::<Plain>(td.path()).await;
+    let dir = c
+        .open_with_options(
+            "d",
+            FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES | DELETE,
+            FILE_DIRECTORY_FILE,
+        )
+        .await
+        .unwrap();
+    let old = 125_000_000_000_000_000i64;
+    for time in [old, -1] {
+        let mut basic = vec![0; 40];
+        basic[8..16].copy_from_slice(&time.to_le_bytes());
+        assert_eq!(c.set_info(dir, FILE_BASIC_INFORMATION, basic).await, 0);
+    }
+    for flags in [0, RESTART] {
+        let (status, buf) = c
+            .query_directory(dir, FILE_ID_BOTH_DIRECTORY_INFORMATION, flags, "*", 4096)
+            .await;
+        assert_eq!(status, 0);
+        assert_eq!(names(&buf)[0], ".");
+        assert_eq!(u64_at(&buf, 16), old as u64);
+        let info = c
+            .query_file_info(dir, FILE_BASIC_INFORMATION)
+            .await
+            .unwrap();
+        assert_eq!(u64_at(&info, 8), old as u64);
+    }
+    assert_eq!(
+        c.set_delete(dir, true).await,
+        ntstatus::STATUS_DIRECTORY_NOT_EMPTY
+    );
+    c.close(dir).await;
+    let reopened = c.open_dir("d").await;
+    let info = c
+        .query_file_info(reopened, FILE_BASIC_INFORMATION)
+        .await
+        .unwrap();
+    assert_eq!(u64_at(&info, 8), old as u64);
+    c.close(reopened).await;
+}
+
 async fn unfinished_cursors_respect_memory_cap() {
     let td = tempdir().unwrap();
     let mut expected = Vec::new();
@@ -566,6 +612,7 @@ instances! {
         patterns_are_validated_and_kept_across_restarts,
     ],
     plain_only: [
+        directory_scans_keep_frozen_access_time,
         unfinished_cursors_respect_memory_cap,
         tree_disconnect_and_logoff_release_cursors,
         patterns_at_the_root_apply_to_dot_entries,

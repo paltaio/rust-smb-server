@@ -154,6 +154,14 @@ async fn file_mode_reports_write_through() {
         assert_eq!(status, ntstatus::STATUS_SUCCESS);
         [u32_at(&mode, 0), u32_at(&all, 88)]
     };
+    const FILE_RANDOM_ACCESS: u32 = 0x0000_0800;
+    let random = FILE_RANDOM_ACCESS | FILE_WRITE_THROUGH;
+    let both = c
+        .open_with_options("f", RW, random | FILE_SEQUENTIAL_ONLY)
+        .await
+        .unwrap();
+    assert_eq!(modes(&mut c, both).await, [random; 2]);
+    c.close(both).await;
     assert_eq!(modes(&mut c, plain).await, [0; 2]);
     assert_eq!(modes(&mut c, through).await, [FILE_WRITE_THROUGH; 2]);
 

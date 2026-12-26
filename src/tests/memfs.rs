@@ -613,6 +613,7 @@ impl ShareBackend for MemFsBackend {
         };
         g.next_id += 1;
         let new_id = g.next_id;
+        g.times.entry(k.clone()).or_insert(DEFAULT_TIMES)[2] += 1;
         let list = g.streams.entry(id).or_default();
         list.retain(|s| Some(s.id) != target);
         match (source, to) {

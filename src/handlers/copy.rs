@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::access_mask::{FILE_APPEND_DATA, FILE_READ_DATA, FILE_WRITE_DATA};
 use crate::backend::{FileTimes, Handle, ShareBackend};
@@ -449,20 +449,25 @@ impl Ends<'_> {
         self.target.flush().await
     }
 
-    /// Copies `chunks` in order up to the first that fails. The leases on
-    /// the target break before the first chunk and again after the last,
-    /// and the open `target` is marked written once any byte is written.
-    async fn copy_chunks(&self, source: &Open, target: &Open, chunks: &[Chunk]) -> Run {
+    async fn lock_times(&self) -> (RwLockWriteGuard<'_, ()>, Option<RwLockWriteGuard<'_, ()>>) {
         // Opposite copies take the locks in the same order. Two opens of
         // the same file share one lock, even on different streams.
         let mut locks = [self.source_file.time_lock(), self.target_file.time_lock()];
         locks.sort_unstable_by_key(|lock| std::ptr::from_ref(*lock));
-        let _first = locks[0].write().await;
-        let _second = if std::ptr::eq(locks[0], locks[1]) {
+        let first = locks[0].write().await;
+        let second = if std::ptr::eq(locks[0], locks[1]) {
             None
         } else {
             Some(locks[1].write().await)
         };
+        (first, second)
+    }
+
+    /// Copies `chunks` in order up to the first that fails. The leases on
+    /// the target break before the first chunk and again after the last,
+    /// and the open `target` is marked written once any byte is written.
+    async fn copy_chunks(&self, source: &Open, target: &Open, chunks: &[Chunk]) -> Run {
+        let _times = self.lock_times().await;
         let (read, write) = match tokio::try_join!(
             source.fixed_times.for_read().snapshot(self.source),
             target.fixed_times.snapshot(self.target),
@@ -476,11 +481,12 @@ impl Ends<'_> {
             }
         };
 
+        let mut target_changed = false;
         let mut run = self
             .breaking_leases(async {
                 let mut run = Run::default();
                 for chunk in chunks {
-                    match self.copy_chunk(chunk).await {
+                    match self.copy_chunk(chunk, &mut target_changed).await {
                         Ok(()) => {
                             run.chunks += 1;
                             run.bytes += chunk.length;
@@ -494,11 +500,13 @@ impl Ends<'_> {
                 run
             })
             .await;
-        let written = run.written() > 0;
-        if written {
+        if target_changed {
             target.wrote.store(true, Ordering::Release);
         }
-        for (handle, times, restore) in [(self.source, read, true), (self.target, write, written)] {
+        for (handle, times, restore) in [
+            (self.source, read, true),
+            (self.target, write, target_changed),
+        ] {
             if restore
                 && times != FileTimes::default()
                 && let Err(e) = handle.set_times(times).await
@@ -511,7 +519,7 @@ impl Ends<'_> {
 
     /// Copies one chunk. The source range has to lie inside the source;
     /// STATUS_INVALID_VIEW_SIZE otherwise, with nothing written.
-    async fn copy_chunk(&self, chunk: &Chunk) -> Result<(), Failure> {
+    async fn copy_chunk(&self, chunk: &Chunk, target_changed: &mut bool) -> Result<(), Failure> {
         let size = self
             .source
             .stat()
@@ -545,20 +553,31 @@ impl Ends<'_> {
                 )
                 .await
             {
-                Ok(n) => done = n.min(length),
+                Ok(n) => {
+                    done = n.min(length);
+                    *target_changed |= done != 0;
+                }
                 Err(SmbError::NotSupported | SmbError::NotSameDevice) => {}
-                Err(e) => return Err(self.failure(e, 0)),
+                Err(e) => {
+                    *target_changed |= !e.leaves_target_unchanged();
+                    return Err(self.failure(e, 0));
+                }
             }
         }
         if done < length {
-            self.read_write(chunk, done).await?;
+            self.read_write(chunk, done, target_changed).await?;
         }
         Ok(())
     }
 
     /// Copies the chunk from byte `done` on, reading all of it before
     /// writing any of it.
-    async fn read_write(&self, chunk: &Chunk, done: u64) -> Result<(), Failure> {
+    async fn read_write(
+        &self,
+        chunk: &Chunk,
+        done: u64,
+        target_changed: &mut bool,
+    ) -> Result<(), Failure> {
         let data = self.read_rest(chunk, done).await?;
         let mut written = 0;
         while written < data.len() {
@@ -568,10 +587,15 @@ impl Ends<'_> {
                 .target
                 .write(chunk.target_offset + copied, &data[written..])
                 .await
-                .map_err(|e| self.failure(e, copied))?;
+                .map_err(|e| {
+                    // A failed write can leave a prefix without returning its length.
+                    *target_changed |= !e.leaves_target_unchanged();
+                    self.failure(e, copied)
+                })?;
             if n == 0 {
                 return Err(Failure::after(ntstatus::STATUS_UNEXPECTED_IO_ERROR, copied));
             }
+            *target_changed = true;
             written += n as usize;
         }
         Ok(())

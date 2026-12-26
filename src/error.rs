@@ -60,8 +60,7 @@ pub enum SmbError {
 }
 
 impl SmbError {
-    /// Whether a failed `clone_range` left its target as it was. Any other
-    /// error may follow a clone of part of the range.
+    /// Other errors can follow a partial write, copy or clone.
     pub(crate) fn leaves_target_unchanged(&self) -> bool {
         matches!(
             self,

@@ -111,6 +111,7 @@ impl Ends<'_> {
         if byte_count == 0 {
             return Ok(());
         }
+        let _times = self.lock_times().await;
         let source_size = self.source.stat().await.map_err(clone_status)?.end_of_file;
         let rounded = source_size
             .checked_next_multiple_of(cluster)
@@ -138,7 +139,6 @@ impl Ends<'_> {
         self.source_file.check_io(source_offset, len, false)?;
         self.target_file.check_io(target_offset, len, true)?;
 
-        let _setting = self.target_file.time_lock().write().await;
         let saved = target
             .fixed_times
             .snapshot(self.target)

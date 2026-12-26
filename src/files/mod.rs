@@ -14,7 +14,7 @@ use tracing::debug;
 
 use crate::access_mask::{FILE_APPEND_DATA, FILE_WRITE_DATA};
 use crate::backend::{FileInfo, Handle};
-use crate::conn::state::Open;
+use crate::conn::state::{FixedTimes, Open};
 use crate::ntstatus;
 use crate::proto::messages::change_notify::{FILE_ACTION_MODIFIED, FILE_ACTION_MODIFIED_STREAM};
 use crate::stream::data_stream_info;
@@ -155,12 +155,14 @@ pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -
     open.slot.take();
     let delete_on_close = open.delete_on_close;
     let is_directory = open.is_directory;
+    let fixed_times = open.fixed_times;
     drop(open);
     finish_close(
         handle,
         file,
         delete_on_close,
         is_directory,
+        fixed_times,
         closing,
         eas_changed,
     )
@@ -183,6 +185,7 @@ pub(crate) async fn finish_close(
     file: Option<FileRef>,
     delete_on_close: bool,
     is_directory: bool,
+    fixed_times: FixedTimes,
     closing: Closing,
     eas_changed: bool,
 ) {
@@ -213,9 +216,13 @@ pub(crate) async fn finish_close(
     };
     let delete_on_close = delete_on_close
         && (!is_directory
-            || match &handle {
-                Some(handle) => handle.dir_is_empty().await.unwrap_or(false),
-                None => false,
+            || match (&file, &handle) {
+                (Some(file), Some(handle)) => fixed_times
+                    .for_read()
+                    .preserve(file, handle.as_ref(), handle.dir_is_empty())
+                    .await
+                    .unwrap_or(false),
+                _ => false,
             });
     if let Some(handle) = handle
         && let Err(e) = handle.close().await
