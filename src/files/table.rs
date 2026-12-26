@@ -1168,7 +1168,12 @@ impl FileTable {
     /// For each of `paths`, whether an open on the share that may write
     /// the file's data, attributes or extended attributes currently has it
     /// as its name. The opens are looked at once for all of them.
-    pub(crate) fn open_to_change(&self, paths: &[SmbPath], case_sensitive: bool) -> Vec<bool> {
+    pub(crate) fn open_to_change(
+        &self,
+        paths: &[SmbPath],
+        parent: u64,
+        case_sensitive: bool,
+    ) -> Vec<bool> {
         if paths.is_empty() {
             return Vec::new();
         }
@@ -1176,8 +1181,12 @@ impl FileTable {
         for node in self.files().nodes.values() {
             for entry in &node.state().opens {
                 if entry.sharing.access & (WRITE_ACCESS | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA)
-                    != 0
+                    == 0
                 {
+                    continue;
+                }
+                let id = entry.link.parent_index().unwrap_or(0);
+                if parent == 0 || id == 0 || id == parent {
                     open.insert(path_key(&entry.link.path, case_sensitive));
                 }
             }
@@ -1690,6 +1699,11 @@ impl FileRef {
 
     pub(super) fn node(&self) -> &Arc<FileNode> {
         &self.node
+    }
+
+    /// Registration order across all opens of this share.
+    pub(super) fn open_id(&self) -> u64 {
+        self.id
     }
 
     pub(super) fn share(&self) -> &Arc<ShareBindings> {

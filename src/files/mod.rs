@@ -15,7 +15,6 @@ use tracing::debug;
 use crate::access_mask::{FILE_APPEND_DATA, FILE_WRITE_DATA};
 use crate::backend::{FileInfo, Handle};
 use crate::conn::state::{FixedTimes, Open};
-use crate::ntstatus;
 use crate::proto::messages::change_notify::{FILE_ACTION_MODIFIED, FILE_ACTION_MODIFIED_STREAM};
 use crate::stream::data_stream_info;
 
@@ -235,12 +234,7 @@ pub(crate) async fn finish_close(
     };
     // A directory that stays delete-pending, open elsewhere, ends its
     // watches under each of its names, as FileDispositionInformation would.
-    let marks_deleted = delete_on_close && is_directory;
-    let marked = if marks_deleted {
-        file.open_paths()
-    } else {
-        Vec::new()
-    };
+    let marked = (delete_on_close && is_directory).then(|| (file.file_index(), file.open_paths()));
     // The name is read and reported with no rename in between, when anyone
     // on the share may hear it.
     let reports = file_filter.is_some() || stream_changed;
@@ -286,8 +280,10 @@ pub(crate) async fn finish_close(
             if heard && !changes.is_empty() {
                 share.watches.report(&changes);
             }
-            for path in &marked {
-                share.watches.end_at(path, ntstatus::STATUS_DELETE_PENDING);
+            if let Some((index, paths)) = marked {
+                for path in paths {
+                    share.watches.end_at(&path, index);
+                }
             }
         }
     }

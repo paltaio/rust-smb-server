@@ -1153,6 +1153,119 @@ async fn a_watched_directory_moved_on_disk_asks_for_a_listing() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn replaced_dir_gets_its_own_watch() {
+    let (srv, td) = server().await;
+    let d = td.path().join("d");
+    let moved = td.path().join("moved");
+    let mut first = srv.client().await;
+    let mut second = srv.client().await;
+    let old = first.open_dir("d").await;
+    let moving = arm(&mut first, old, 4096, NAMES, false).await;
+    std::fs::rename(&d, &moved).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    let new = second.open_dir("d").await;
+    let created = arm(&mut second, new, 4096, NAMES, false).await;
+    assert_eq!(kernel_watches_on(&d), 1, "the replacement needs a listener");
+    assert_eq!(kernel_watches_on(&moved), 1);
+    assert_eq!(
+        wait_notify(&mut first, moving, 4096).await,
+        (STATUS_NOTIFY_ENUM_DIR, vec![])
+    );
+
+    std::fs::write(d.join("new"), b"").unwrap();
+    assert_eq!(
+        wait_notify(&mut second, created, 4096).await,
+        (STATUS_SUCCESS, vec![added("new")])
+    );
+    let through_server = arm(&mut second, new, 4096, NAMES, false).await;
+    let mut maker = srv.client().await;
+    create_file(&mut maker, "d\\same").await;
+    assert_eq!(
+        wait_notify(&mut second, through_server, 4096).await,
+        (STATUS_SUCCESS, vec![added("same")])
+    );
+
+    // No change in the replacement should have completed the old watch.
+    let original = arm(&mut first, old, 4096, NAMES, false).await;
+    let surviving = arm(&mut second, new, 4096, NAMES, false).await;
+    std::fs::write(moved.join("same"), b"").unwrap();
+    assert_eq!(
+        wait_notify(&mut first, original, 4096).await,
+        (STATUS_SUCCESS, vec![added("same")])
+    );
+    let removed_file = arm(&mut first, old, 4096, NAMES, false).await;
+    std::fs::remove_file(moved.join("same")).unwrap();
+    assert_eq!(
+        wait_notify(&mut first, removed_file, 4096).await,
+        (STATUS_SUCCESS, vec![removed("same")])
+    );
+    let deleted = arm(&mut first, old, 4096, NAMES, false).await;
+    std::fs::remove_dir(&moved).unwrap();
+    assert_eq!(
+        wait_notify(&mut first, deleted, 4096).await,
+        (STATUS_DELETE_PENDING, vec![])
+    );
+    first.close(old).await;
+
+    let shared = first.open_dir("d").await;
+    let another = arm(&mut first, shared, 4096, NAMES, false).await;
+    assert_eq!(kernel_watches_on(&d), 1);
+    std::fs::write(d.join("after"), b"").unwrap();
+    let after = (STATUS_SUCCESS, vec![added("after")]);
+    assert_eq!(wait_notify(&mut second, surviving, 4096).await, after);
+    assert_eq!(wait_notify(&mut first, another, 4096).await, after);
+    first.close(shared).await;
+    second.close(new).await;
+    assert!(eventually(|| kernel_watches_on(&d) == 0).await);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_late_watch_on_a_moved_handle_does_not_take_over_its_old_path() {
+    let (srv, td) = server().await;
+    let d = td.path().join("d");
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    let new = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, new, NAMES, false).await;
+    arm_idle(&mut watcher, old, NAMES, false).await;
+    create_file(&mut maker, "d\\new").await;
+    assert_eq!(now(&mut watcher, old, false).await, None);
+    assert_eq!(
+        now(&mut watcher, new, false).await,
+        Some(vec![added("new")])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_open_in_a_moved_directory_does_not_hide_writes_to_its_replacement() {
+    let (srv, td) = server().await;
+    let d = td.path().join("d");
+    let mut watcher = srv.client().await;
+    std::fs::write(d.join("f"), b"old").unwrap();
+    let writer = watcher
+        .open("d\\f", FILE_WRITE_DATA, SHARE_ALL)
+        .await
+        .unwrap();
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("f"), b"").unwrap();
+    let new = watcher.open_dir("d").await;
+    let mid = arm(&mut watcher, new, 4096, LAST_WRITE, false).await;
+    std::fs::write(d.join("f"), b"new").unwrap();
+    assert_eq!(
+        wait_notify(&mut watcher, mid, 4096).await,
+        (STATUS_SUCCESS, vec![modified("f")])
+    );
+    watcher.close(writer).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn moved_and_deleted_dir_ends_watch_cleanly() {
     let (srv, td) = server().await;
     let sub = td.path().join("d/sub");

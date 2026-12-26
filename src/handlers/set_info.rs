@@ -1317,8 +1317,9 @@ async fn set_disposition(share: &ShareBindings, open: &Open, delete: bool) -> Re
 /// share's names lock.
 fn end_watches_of_deleted(share: &ShareBindings, open: &Open) {
     if let Some(file) = &open.file {
+        let index = file.file_index();
         for path in file.open_paths() {
-            share.watches.end_at(&path, ntstatus::STATUS_DELETE_PENDING);
+            share.watches.end_at(&path, index);
         }
     }
 }

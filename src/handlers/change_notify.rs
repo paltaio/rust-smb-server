@@ -89,12 +89,11 @@ pub async fn handle(
         Some(reg) if !reg.ended() || names.is_none() || reg.gone() => Arc::clone(reg.watch()),
         _ => {
             // Closed while this request waited for the open.
-            let Some(dir) = open.path() else {
+            let Some(file) = &open.file else {
                 return done(ntstatus::STATUS_FILE_CLOSED);
             };
             let Some(reg) = WatchReg::arm(
-                &share,
-                dir,
+                file,
                 req.completion_filter & FILE_NOTIFY_VALID_MASK,
                 tree_flag,
                 req.output_buffer_length,
