@@ -78,6 +78,7 @@ impl HandlerResponse {
 struct Reply {
     bytes: Vec<u8>,
     signing_key: Option<[u8; 16]>,
+    must_sign: bool,
     /// The session the response is encrypted for and its keys, when it
     /// must be encrypted.
     cipher: Option<(u64, Arc<SessionCipher>)>,
@@ -128,8 +129,12 @@ impl ReplyCtx {
         mut resp: HandlerResponse,
         form: ReplyForm,
     ) -> Reply {
-        resp.skip_signing |=
-            self.cipher.is_some() || self.encrypted || matches!(form, ReplyForm::Interim(_));
+        let interim = matches!(form, ReplyForm::Interim(_));
+        let must_sign = self.hdr.command == Command::SessionSetup
+            && resp.status == ntstatus::STATUS_SUCCESS
+            && !resp.skip_signing
+            && !interim;
+        resp.skip_signing |= interim || (!must_sign && (self.cipher.is_some() || self.encrypted));
         let after_send = std::mem::take(&mut resp.after_send);
         let granted = match form {
             ReplyForm::Final(_) => 0,
@@ -137,13 +142,24 @@ impl ReplyCtx {
         };
         let (bytes, signing_key) =
             build_response_bytes(conn, &self.hdr, resp, self.session.as_ref(), granted, form).await;
-        Reply {
+        let mut reply = Reply {
             bytes,
             signing_key,
+            must_sign,
             cipher: self.cipher.clone().map(|c| (self.hdr.session_id, c)),
             after_send,
             form,
+        };
+        // Revocation can remove the new session while SESSION_SETUP waits
+        // for the previous session's opens to close.
+        if reply.must_sign && reply.signing_key.is_none() {
+            let mut error = HandlerResponse::err(ntstatus::STATUS_USER_SESSION_DELETED);
+            error.skip_signing = true;
+            (reply.bytes, reply.signing_key) =
+                build_response_bytes(conn, &self.hdr, error, None, granted, form).await;
+            reply.must_sign = false;
         }
+        reply
     }
 }
 
@@ -577,6 +593,7 @@ async fn push_reply(
             build_response_bytes(conn, req_hdr, error, None, granted, reply.form).await;
         reply.bytes = bytes;
         reply.signing_key = signing_key;
+        reply.must_sign = false;
     }
     replies.push(reply);
 }
@@ -590,8 +607,8 @@ fn created_file_id(response: &[u8]) -> Option<FileId> {
 
 /// Joins the replies of a frame and encrypts the frame when it must be.
 /// Returns the frame and the guards to drop once it is queued, or `None`
-/// for no replies or a frame that cannot be encrypted, which also closes
-/// the connection.
+/// for no replies. Failure to sign or encrypt the frame closes the
+/// connection and returns `None`.
 async fn finish_frame(
     conn: &Connection,
     mut replies: Vec<Reply>,
@@ -738,15 +755,20 @@ async fn stitch_responses(
     responses: Vec<Reply>,
     encrypted: bool,
 ) -> Option<Vec<u8>> {
-    let algo = if encrypted {
-        None
-    } else {
+    let algo = if !encrypted || responses.iter().any(|reply| reply.must_sign) {
         Some(*conn.signing_algo.read().await)
+    } else {
+        None
     };
     let mut out = Vec::new();
     let response_count = responses.len();
 
     for (index, reply) in responses.into_iter().enumerate() {
+        if reply.must_sign && reply.signing_key.is_none() {
+            error!("missing required signing key, closing connection");
+            conn.request_disconnect();
+            return None;
+        }
         let start = out.len();
         if index == 0 {
             out = reply.bytes;
@@ -756,7 +778,9 @@ async fn stitch_responses(
         if index + 1 < response_count {
             pad_response(&mut out, start);
         }
-        if let (Some(algo), Some(key)) = (algo, reply.signing_key) {
+        if let (Some(algo), Some(key)) = (algo, reply.signing_key)
+            && (!encrypted || reply.must_sign)
+        {
             let message = &mut out[start..];
             message[0x10] |= SMB2_FLAGS_SIGNED as u8;
             if let Err(e) = sign(message, &key, algo) {
@@ -1728,6 +1752,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_required_signing_key_discards_the_frame_and_disconnects() {
+        let (_, conn) = signed_session().await;
+        let hdr = Smb2Header {
+            command: Command::SessionSetup,
+            session_id: 1,
+            ..Default::default()
+        };
+        let ctx = ReplyCtx::new(&conn, &hdr, false).await;
+        let mut reply = ctx
+            .build(&conn, HandlerResponse::ok(Vec::new()), ReplyForm::Sync)
+            .await;
+        assert!(reply.must_sign);
+        reply.signing_key = None;
+        assert!(stitch_responses(&conn, vec![reply], true).await.is_none());
+        assert!(conn.disconnect_requested());
+    }
+
+    #[tokio::test]
+    async fn encrypted_setup_overflow_leaves_the_replacement_error_unsigned() {
+        let (_, conn) = signed_session().await;
+        let hdr = Smb2Header {
+            command: Command::SessionSetup,
+            flags: SMB2_FLAGS_SIGNED,
+            session_id: 1,
+            ..Default::default()
+        };
+        let ctx = ReplyCtx::new(&conn, &hdr, false).await;
+        let mut reply = ctx
+            .build(&conn, HandlerResponse::ok(Vec::new()), ReplyForm::Sync)
+            .await;
+        reply.bytes.resize(MAX_FRAME_PAYLOAD as usize, 0);
+        let mut replies = Vec::new();
+        push_reply(&conn, &mut replies, reply, &hdr, 0, false).await;
+
+        SIGN_CALLS.set(0);
+        let response = stitch_responses(&conn, replies, true).await.unwrap();
+        assert_eq!(read_u32(&response, 8), ntstatus::STATUS_INVALID_PARAMETER);
+        assert_eq!(read_u32(&response, 0x10) & SMB2_FLAGS_SIGNED, 0);
+        assert_eq!(SIGN_CALLS.get(), 0);
+    }
+
+    #[tokio::test]
     async fn logoff_response_is_signed() {
         let (state, conn) = signed_session().await;
         let mut body = Vec::new();
@@ -1752,15 +1818,9 @@ mod tests {
         preauth
     }
 
-    #[tokio::test]
-    async fn session_setup_hash_includes_compound_offset_and_padding() {
+    fn setup_body(token: Vec<u8>, previous_session_id: u64) -> Vec<u8> {
         use crate::proto::messages::SessionSetupRequest;
 
-        let (state, conn) = signed_session().await;
-        *conn.dialect.write().await = Some(Dialect::Smb311);
-        let mut expected = negotiated_preauth();
-        *conn.preauth.lock().unwrap() = expected.clone();
-        let token = crate::proto::auth::spnego::encode_init_response();
         let mut setup = Vec::new();
         SessionSetupRequest {
             structure_size: 25,
@@ -1770,11 +1830,277 @@ mod tests {
             channel: 0,
             security_buffer_offset: 88,
             security_buffer_length: token.len() as u16,
-            previous_session_id: 0,
+            previous_session_id,
             security_buffer: token,
         }
         .write_to(&mut setup)
         .unwrap();
+        setup
+    }
+
+    fn setup(message_id: u64, session_id: u64, token: Vec<u8>) -> Vec<u8> {
+        setup_with_previous(message_id, session_id, token, 0)
+    }
+
+    fn setup_with_previous(
+        message_id: u64,
+        session_id: u64,
+        token: Vec<u8>,
+        previous_session_id: u64,
+    ) -> Vec<u8> {
+        let mut msg = Vec::new();
+        Smb2Header {
+            command: Command::SessionSetup,
+            credit_charge: 1,
+            credit_request_response: 2,
+            message_id,
+            session_id,
+            ..Default::default()
+        }
+        .write(&mut msg)
+        .unwrap();
+        msg.extend(setup_body(token, previous_session_id));
+        msg
+    }
+
+    fn ntlm_negotiate() -> Vec<u8> {
+        use crate::proto::auth::ntlm::{MSG_NEGOTIATE, NTLMSSP_SIGNATURE};
+
+        let mut negotiate = NTLMSSP_SIGNATURE.to_vec();
+        negotiate.extend(MSG_NEGOTIATE.to_le_bytes());
+        negotiate.extend(0x0008_0201u32.to_le_bytes());
+        negotiate.resize(32, 0);
+        negotiate
+    }
+
+    fn authenticate_alice(challenge: &[u8]) -> (Vec<u8>, [u8; 16]) {
+        use crate::proto::auth::ntlm::testing::{AuthMsg, build_auth};
+
+        build_auth(&AuthMsg {
+            user: "alice",
+            password: "password",
+            challenge: challenge[24..32].try_into().unwrap(),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn session_setup_fails_when_revoked_while_closing_the_previous_session() {
+        use crate::proto::messages::{ReadRequest, ReadResponse, SessionSetupResponse};
+        use crate::tests::gated::{Gated, Op};
+        use crate::tests::peer::{Peer, status};
+
+        let backend = Gated::new(MemFsBackend::new().with_file("f.txt", b"data"));
+        let gate = backend.arm(Op::Read);
+        let server = SmbServer::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .user("alice", "password")
+            .share(Share::new("home", backend).user("alice", Access::ReadWrite))
+            .build()
+            .unwrap();
+        let state = server.state();
+        let mut old = Peer::new(&state, true).await;
+        let new = test_conn();
+        *new.dialect.write().await = Some(Dialect::Smb311);
+        state.active_connections.register(&old.conn).await;
+        state.active_connections.register(&new).await;
+
+        let (_, open) = old
+            .request(&state, Command::Create, &create_body("f.txt"))
+            .await;
+        let mut body = Vec::new();
+        ReadRequest {
+            structure_size: 49,
+            padding: ReadResponse::STANDARD_DATA_OFFSET,
+            flags: 0,
+            length: 4,
+            offset: 0,
+            file_id: created_file_id(&open).unwrap(),
+            minimum_count: 0,
+            channel: 0,
+            remaining_bytes: 0,
+            read_channel_info_offset: 0,
+            read_channel_info_length: 0,
+            buffer: vec![0],
+        }
+        .write_to(&mut body)
+        .unwrap();
+        let (_, request) = old.message(Command::Read, &body);
+        let read = old.dispatch(&state, &request);
+        tokio::pin!(read);
+        tokio::select! {
+            () = gate.reached() => {}
+            _ = &mut read => panic!("READ finished before reaching the backend"),
+        }
+
+        let challenge = dispatch_frame(&state, &new, &setup(0, 0, ntlm_negotiate()))
+            .await
+            .unwrap();
+        let (hdr, body) = Smb2Header::parse(&challenge.bytes).unwrap();
+        assert_eq!(
+            hdr.channel_sequence_status,
+            ntstatus::STATUS_MORE_PROCESSING_REQUIRED
+        );
+        let challenge = SessionSetupResponse::parse(body).unwrap();
+        let (auth, _) = authenticate_alice(&challenge.security_buffer);
+        let request = setup_with_previous(1, hdr.session_id, auth, 1);
+        let reconnect = dispatch_frame(&state, &new, &request);
+        tokio::pin!(reconnect);
+        // Closing the old session removes it before waiting for the READ.
+        tokio::select! {
+            biased;
+            _ = &mut reconnect => panic!("SESSION_SETUP finished before the READ"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(old.conn.sessions.read().await.is_empty());
+        assert!(new.sessions.read().await.contains_key(&hdr.session_id));
+        server.config_handle().remove_user("alice").await.unwrap();
+        assert!(new.sessions.read().await.is_empty());
+
+        gate.release();
+        assert_eq!(status(&read.await.unwrap()), ntstatus::STATUS_SUCCESS);
+        let reply = reconnect.await.unwrap();
+        let (hdr, _) = Smb2Header::parse(&reply.bytes).unwrap();
+        assert_eq!(hdr.command, Command::SessionSetup);
+        assert_eq!(
+            (hdr.channel_sequence_status, hdr.flags & SMB2_FLAGS_SIGNED),
+            (ntstatus::STATUS_USER_SESSION_DELETED, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_session_setup_renewal_signs_with_the_retained_key() {
+        use crate::proto::messages::SessionSetupResponse;
+
+        let (state, conn) = signed_session().await;
+        *conn.dialect.write().await = Some(Dialect::Smb311);
+        let client = enable_encryption(&conn, true).await;
+
+        SIGN_CALLS.set(0);
+        let request = client.encrypt(1, &setup(1, 1, ntlm_negotiate())).unwrap();
+        let reply = dispatch_frame(&state, &conn, &request).await.unwrap();
+        let plaintext = client.decrypt(&reply.bytes).unwrap();
+        let (hdr, body) = Smb2Header::parse(&plaintext).unwrap();
+        assert_eq!(
+            hdr.channel_sequence_status,
+            ntstatus::STATUS_MORE_PROCESSING_REQUIRED
+        );
+        assert_eq!(hdr.flags & SMB2_FLAGS_SIGNED, 0);
+        let challenge = SessionSetupResponse::parse(body).unwrap();
+        let (auth, _) = authenticate_alice(&challenge.security_buffer);
+
+        let request = client.encrypt(1, &setup(2, 1, auth)).unwrap();
+        let reply = dispatch_frame(&state, &conn, &request).await.unwrap();
+        let plaintext = client.decrypt(&reply.bytes).unwrap();
+        let (hdr, _) = Smb2Header::parse(&plaintext).unwrap();
+        assert_eq!(hdr.channel_sequence_status, ntstatus::STATUS_SUCCESS);
+        assert_eq!(hdr.session_id, 1);
+        assert_eq!(hdr.flags & SMB2_FLAGS_SIGNED, SMB2_FLAGS_SIGNED);
+        assert_eq!(SIGN_CALLS.get(), 1);
+        verify(&plaintext, &KEY, SigningAlgo::AesCmac).unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_compound_signs_only_the_successful_session_setup() {
+        use crate::proto::auth::spnego::{self, NegState};
+        use crate::proto::crypto::{kdf::smb2_kdf, signing_key_311};
+        use crate::proto::messages::SessionSetupResponse;
+
+        let server = SmbServer::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .user("alice", "password")
+            .encrypt_data(true)
+            .build()
+            .unwrap();
+        let state = server.state();
+        let conn = test_conn();
+        let cipher = Cipher::Aes128Gcm;
+        *conn.dialect.write().await = Some(Dialect::Smb311);
+        *conn.signing_algo.write().await = SigningAlgo::AesCmac;
+        *conn.cipher.write().await = Some(cipher);
+        let mut preauth = negotiated_preauth();
+        *conn.preauth.lock().unwrap() = preauth.clone();
+
+        let wrap = |msg: &[u8]| {
+            spnego::encode_resp_token(NegState::AcceptIncomplete, None, Some(msg), None)
+        };
+        let init = setup(0, 0, spnego::encode_init_response());
+        let reply = dispatch_frame(&state, &conn, &init).await.unwrap();
+        assert_eq!(
+            read_u32(&reply.bytes, 8),
+            ntstatus::STATUS_MORE_PROCESSING_REQUIRED
+        );
+        preauth.update(&init);
+        preauth.update(&reply.bytes);
+        let sid = read_u64(&reply.bytes, 0x28);
+        let request = setup(1, sid, wrap(&ntlm_negotiate()));
+        let reply = dispatch_frame(&state, &conn, &request).await.unwrap();
+        assert_eq!(
+            read_u32(&reply.bytes, 8),
+            ntstatus::STATUS_MORE_PROCESSING_REQUIRED
+        );
+        preauth.update(&request);
+        preauth.update(&reply.bytes);
+        let response = SessionSetupResponse::parse(&reply.bytes[SMB2_HEADER_LEN..]).unwrap();
+        let challenge = spnego::decode_resp_token(&response.security_buffer)
+            .unwrap()
+            .response_token
+            .unwrap();
+        let (auth, session_key) = authenticate_alice(&challenge);
+        let mut compound = setup(2, sid, wrap(&auth));
+        pad_response(&mut compound, 0);
+        preauth.update(&compound);
+        Smb2Header {
+            command: Command::Echo,
+            credit_charge: 1,
+            credit_request_response: 1,
+            message_id: 3,
+            flags: SMB2_FLAGS_RELATED_OPERATIONS,
+            session_id: u64::MAX,
+            ..Default::default()
+        }
+        .write(&mut compound)
+        .unwrap();
+        compound.extend([4, 0, 0, 0]);
+
+        SIGN_CALLS.set(0);
+        let reply = dispatch_frame(&state, &conn, &compound).await.unwrap();
+        let hash = preauth.snapshot();
+        let client = SessionCipher::new(
+            cipher,
+            &smb2_kdf(&session_key, b"SMBC2SCipherKey\0", &hash),
+            &smb2_kdf(&session_key, b"SMBS2CCipherKey\0", &hash),
+        );
+        let plaintext = client.decrypt(&reply.bytes).unwrap();
+        let responses = split_responses(&plaintext);
+        assert_eq!(responses.len(), 2);
+        let (setup_status, setup) = responses[0];
+        let (echo_status, echo) = responses[1];
+        assert_eq!(setup_status, ntstatus::STATUS_SUCCESS);
+        assert_eq!(echo_status, ntstatus::STATUS_SUCCESS);
+        let body = SessionSetupResponse::parse(&setup[SMB2_HEADER_LEN..]).unwrap();
+        assert_eq!(body.session_flags, SessionSetupResponse::FLAG_ENCRYPT_DATA);
+        assert!(setup.len() > SMB2_HEADER_LEN + 8 + body.security_buffer.len());
+        assert_eq!(read_u32(echo, 0x10) & SMB2_FLAGS_SIGNED, 0);
+        assert_eq!(
+            (read_u32(setup, 0x10) & SMB2_FLAGS_SIGNED, SIGN_CALLS.get()),
+            (SMB2_FLAGS_SIGNED, 1)
+        );
+        verify(
+            setup,
+            &signing_key_311(&session_key, &hash),
+            SigningAlgo::AesCmac,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_setup_hash_includes_compound_offset_and_padding() {
+        let (state, conn) = signed_session().await;
+        *conn.dialect.write().await = Some(Dialect::Smb311);
+        let mut expected = negotiated_preauth();
+        *conn.preauth.lock().unwrap() = expected.clone();
+        let setup = setup_body(crate::proto::auth::spnego::encode_init_response(), 0);
         let request = signed_compound(&[
             (Command::SessionSetup, setup.clone()),
             (Command::SessionSetup, setup),
