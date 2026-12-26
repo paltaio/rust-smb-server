@@ -491,7 +491,7 @@ impl Job {
     /// Closes a stream open, which reports what the copy changed in it.
     async fn close_stream(&self, stream: StreamOpen) {
         if let Ok(tree) = lookup_tree(&self.conn, self.session_id, stream.tree_id).await {
-            discard_open(&tree, stream.file_id).await;
+            discard_open(&self.conn, &tree, stream.file_id).await;
         }
     }
 

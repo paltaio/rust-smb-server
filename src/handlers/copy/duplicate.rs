@@ -136,14 +136,20 @@ impl Ends<'_> {
         {
             return Err(ntstatus::STATUS_NOT_SUPPORTED);
         }
-        self.source_file.check_io(source_offset, len, false)?;
-        self.target_file.check_io(target_offset, len, true)?;
+        let check_ranges = || {
+            self.source_file.check_io(source_offset, len, false)?;
+            self.target_file.check_io(target_offset, len, true)
+        };
+        check_ranges()?;
 
         let saved = target
             .fixed_times
             .snapshot(self.target)
             .await
             .map_err(clone_status)?;
+        if saved != FileTimes::default() {
+            check_ranges()?;
+        }
         let cloned = self
             .breaking_leases(self.backend.clone_range(
                 self.source,

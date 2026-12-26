@@ -709,6 +709,35 @@ async fn a_rename_of_the_file_leaves_its_stream_leases_alone() {
     b.close(renamer.file_id).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn aborting_an_overwrite_releases_unopened_streams() {
+    use crate::tests::gated::{Gated, Op};
+
+    let files = MemFsBackend::new()
+        .with_file("f", b"data")
+        .with_stream("f", "s", b"stream");
+    let backend = Gated::new(files);
+    let removal = backend.arm_at(Op::RemoveStream, "f");
+    let state = server_on(Share::new("home", backend).public());
+    let mut holder = Client::new(&state, 1).await;
+    let mut writer = Client::new(&state, 2).await;
+    let held = holder.open(Create::new("f").lease(1, RWH)).await;
+    writer
+        .create_waiting(Create {
+            disposition: FILE_OVERWRITE_IF,
+            ..Create::new("f")
+        })
+        .await;
+    holder.breaks(1, RWH, 0).await;
+    holder.close(held.file_id).await;
+    removal.reached().await;
+    writer.peer.drop_connection(&state).await;
+    let reopened = holder.open(Create::new("f:s")).await;
+    assert_eq!(holder.read(reopened.file_id).await, b"stream");
+    holder.close(reopened.file_id).await;
+    assert!(state.find_share("home").await.unwrap().files.is_empty());
+}
+
 #[tokio::test]
 async fn an_overwrite_of_the_file_breaks_stream_handle_caching_at_once() {
     let files = MemFsBackend::new();

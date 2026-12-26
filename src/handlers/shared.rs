@@ -7,6 +7,7 @@ use crate::proto::messages::{Dialect, FileId};
 use tokio::sync::RwLock;
 
 use crate::backend::{FileTimes, Handle};
+use crate::conn::pending::Stop;
 use crate::conn::state::{Connection, FixedTimes, Open, Session, TreeConnect};
 use crate::error::SmbResult;
 use crate::files::{FileRef, close_open};
@@ -61,11 +62,13 @@ pub async fn lookup_open(
 
 /// Closes the open or pipe `file_id` of `tree`, as a CLOSE does, without a
 /// response.
-pub async fn discard_open(tree: &Arc<RwLock<TreeConnect>>, file_id: FileId) {
+pub async fn discard_open(conn: &Connection, tree: &Arc<RwLock<TreeConnect>>, file_id: FileId) {
     let tree = tree.read().await;
     let removed = tree.opens.write().await.remove(&file_id);
     if let Some(open) = removed {
         drop(tree);
+        conn.pending
+            .stop_where(Stop::Retry, |op| op.file_id == Some(file_id));
         close_open(&open, false).await;
     } else {
         pipes(&tree).remove(&file_id);

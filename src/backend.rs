@@ -298,6 +298,8 @@ pub struct PathResolution {
     pub traversed_symlinks: Vec<(u64, usize)>,
     /// Share-relative spelling with parent links expanded, when available.
     pub canonical: Option<SmbPath>,
+    // A dangling final link can create its referent during OPEN_IF.
+    pub(crate) missing_referent: Option<SmbPath>,
     /// ID of the entry itself, or zero for a missing entry or unknown ID.
     pub entry_index: u64,
     pub is_symlink: bool,

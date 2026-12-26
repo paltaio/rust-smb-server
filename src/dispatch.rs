@@ -153,7 +153,7 @@ impl ReplyCtx {
         // Revocation can remove the new session while SESSION_SETUP waits
         // for the previous session's opens to close.
         if reply.must_sign && reply.signing_key.is_none() {
-            let mut error = HandlerResponse::err(ntstatus::STATUS_USER_SESSION_DELETED);
+            let mut error = HandlerResponse::err(ntstatus::STATUS_LOGON_FAILURE);
             error.skip_signing = true;
             (reply.bytes, reply.signing_key) =
                 build_response_bytes(conn, &self.hdr, error, None, granted, form).await;
@@ -583,7 +583,7 @@ async fn push_reply(
             && let Some(file_id) = created_file_id(&reply.bytes)
             && let Ok(tree) = handlers::shared::lookup_session_tree(conn, req_hdr).await
         {
-            handlers::shared::discard_open(&tree, file_id).await;
+            handlers::shared::discard_open(conn, &tree, file_id).await;
         }
         drop(std::mem::take(&mut reply.after_send));
         let mut error = HandlerResponse::err(ntstatus::STATUS_INVALID_PARAMETER);
@@ -1964,7 +1964,7 @@ mod tests {
         assert_eq!(hdr.command, Command::SessionSetup);
         assert_eq!(
             (hdr.channel_sequence_status, hdr.flags & SMB2_FLAGS_SIGNED),
-            (ntstatus::STATUS_USER_SESSION_DELETED, 0)
+            (ntstatus::STATUS_LOGON_FAILURE, 0)
         );
     }
 

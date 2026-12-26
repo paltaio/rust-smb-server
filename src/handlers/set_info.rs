@@ -538,12 +538,18 @@ async fn rename_attempt(
     file.break_leases(Trigger::Handle);
     let replaced = replaced.filter(|_| may_exist(from));
     // Renaming one link of a file over another removes the source link.
-    let links = replaced
-        .as_ref()
-        .is_some_and(|entry| file.has_index(entry.file_index))
-        && !same_path(from, to, case_sensitive);
+    let same_entry = source.matches(&probe.link, case_sensitive);
+    let links = !same_entry
+        && from_id != 0
+        && replaced
+            .as_ref()
+            .is_some_and(|entry| entry.file_index == from_id);
     drop(open);
-    let changes = rename_changes(from, to, is_directory, replaced, links, case_sensitive);
+    let changes = if same_entry && from.file_name() == to.file_name() {
+        Vec::new()
+    } else {
+        rename_changes(from, to, is_directory, replaced, links, case_sensitive)
+    };
     let changes: Vec<Change<'_>> = changes
         .iter()
         .map(|(path, action, filter, seen)| Change {

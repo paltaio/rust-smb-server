@@ -140,13 +140,11 @@ SmbServer::builder()
 //!   TREE_DISCONNECT, LOGOFF, the end of a session or connection, and
 //!   [`ConfigHandle`] changes that end sessions or trees. A durable open,
 //!   described below, outlives LOGOFF and the end of its connection or
-//!   session for a while. Before `close`, [`Handle::set_times`] puts back
-//!   access and write times that FileBasicInformation froze or set through
-//!   that open.
+//!   session for a while.
 //! - Delete-on-close: [`OpenOptions::delete_on_close`] and
 //!   FileDispositionInformation make the file delete-pending. When its last
 //!   open ends, on any of the paths above, the protocol layer calls
-//!   [`Handle::close`] and then [`ShareBackend::unlink`] on the file's
+//!   [`Handle::close`] and then [`ShareBackend::unlink_open`] on the file's
 //!   current path. `open` doesn't delete anything itself. Read-only files
 //!   are refused before that point, and so, for SET_INFO, are directories
 //!   that [`Handle::dir_is_empty`] reports as not empty. `unlink` returns
@@ -169,8 +167,10 @@ SmbServer::builder()
 //!   succeeds either way.
 //! - FileBasicInformation passes [`Handle::set_attributes`] and
 //!   [`Handle::set_times`] only the values that differ from what
-//!   [`Handle::stat`] reports. After a write or truncate, `set_times` also
-//!   puts back the times FileBasicInformation froze or set.
+//!   [`Handle::stat`] reports. FileBasicInformation can fix the access,
+//!   write and change times for an open. Before an operation that can
+//!   update a fixed time, the server reads its current value with `stat`
+//!   and restores it with `set_times` after the operation.
 //!   [`Handle::truncate`] is never called on a directory.
 //! - QUERY_DIRECTORY calls [`Handle::list_dir`] with the search pattern on
 //!   the first query and on a restart, then pages through the returned
@@ -341,24 +341,25 @@ SmbServer::builder()
 //!   matching backend report. A modification or attribute change is
 //!   dropped while an open through the server that may write the entry's
 //!   data or attributes has it open, for 5 seconds after the server
-//!   reported a change to it or closed an open that wrote it or restored
-//!   times fixed through it, and once after it closed an open that could
-//!   write it, or created or overwrote it, and wrote nothing. A backend
+//!   reported a change or closed an open that wrote data or changed
+//!   extended attributes, and once after an unwritten open that could
+//!   write the file or that created or overwrote it closes. A backend
 //!   report waits up to 200 milliseconds for that comparison, and goes out
 //!   before any change the server reports after it arrived in the same
 //!   directory, or below it to a watch of the whole tree.
 //!
-//!   The backend is called for these reports in four cases:
-//!   [`Handle::watch`], through an open of a watched directory, on the
-//!   first request on that directory and on the next request after the
-//!   backend's reports stopped; a
-//!   FileBasicInformation that passed something to the backend calls
-//!   [`Handle::stat`] once more; a size change on a share with watches
-//!   calls `stat` before and after; and a rename into a watched directory
-//!   that may replace an entry or changes the case of a name calls, on a
-//!   case-sensitive backend, [`ShareBackend::open`] of the target and
-//!   `stat`, otherwise `open` of the target's directory and
-//!   [`Handle::list_dir`] with the target's name.
+//!   The first request on a directory calls [`Handle::watch`]. If the
+//!   backend stops reporting changes, the next request calls it again.
+//!   FileBasicInformation calls [`Handle::stat`] after setting attributes
+//!   or times to check which fields changed. A size change on a share
+//!   with watches calls `stat` before and after the change.
+//!
+//!   A rename checks the target with [`ShareBackend::resolve_path`].
+//!   For a replacement or case change in a watched directory, the server
+//!   also needs the stored name and entry type. On a case-sensitive share
+//!   it uses `resolve_path` when that returns an entry ID. Otherwise it
+//!   opens the parent directory and calls [`Handle::list_dir`] with the
+//!   target name.
 //! - Share listing: unless [`SmbServerBuilder::share_listing`] turns it
 //!   off, IPC$ serves the `srvsvc` pipe, so clients can list the server's
 //!   shares. A session sees the shares it may connect to, in the order

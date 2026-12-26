@@ -148,7 +148,7 @@ fn suspend(
                     LockWait::Range(rx) => {
                         lease_deadline = None;
                         if rx.changed().await.is_err() {
-                            break;
+                            return Err(ntstatus::STATUS_FILE_CLOSED);
                         }
                         false
                     }
@@ -183,20 +183,23 @@ fn suspend(
                     }
                     Ok(Some(next)) => wait = next,
                     Ok(None) => return Ok(()),
-                    Err(
-                        ntstatus::STATUS_FILE_CLOSED
-                        | ntstatus::STATUS_NETWORK_NAME_DELETED
-                        | ntstatus::STATUS_USER_SESSION_DELETED,
-                    ) => break,
                     Err(status) => return Err(status),
                 }
             }
-            Err(ntstatus::STATUS_RANGE_NOT_LOCKED)
         };
         let result = tokio::select! {
             biased;
             why = stopped(&mut stop) => Err(stop_status(why)),
-            result = retry => result,
+            result = retry => match result {
+                // CLOSE detaches the open before it queues its reply.
+                // Wait for that reply or a CANCEL even if the node is gone.
+                Err(
+                    ntstatus::STATUS_FILE_CLOSED
+                    | ntstatus::STATUS_NETWORK_NAME_DELETED
+                    | ntstatus::STATUS_USER_SESSION_DELETED,
+                ) => Err(stop_status(stopped(&mut stop).await)),
+                result => result,
+            },
         };
         match result {
             Ok(()) => success(),

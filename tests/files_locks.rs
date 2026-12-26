@@ -370,3 +370,58 @@ async fn only_one_exclusive_lock_waiter_wins_each_release() {
     .await
     .expect("exclusive lock waiter stalled");
 }
+
+#[tokio::test]
+async fn close_precedes_the_blocking_lock_woken_during_backend_close() {
+    use smb_server::wire::messages::CloseRequest;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let td = tempdir().unwrap();
+        std::fs::write(td.path().join("f"), b"data").unwrap();
+        let (backend, counters) = Probe::new(
+            td.path(),
+            Counters {
+                close_gate: Some(tokio::sync::Semaphore::new(0)),
+                ..Counters::default()
+            },
+        );
+        let server = Server::public(backend).await;
+        let mut a = server.client().await;
+        let mut b = server.client().await;
+        let held = a.open("f", RW, SHARE_ALL).await.unwrap();
+        let waiter = b.open("f", RW, SHARE_ALL).await.unwrap();
+        assert_eq!(a.lock(held, &[(0, 1, EX_NOW)]).await, 0);
+        let (lock, id) = pending_lock(&mut b, waiter, (0, 1, LOCK_EXCLUSIVE)).await;
+        let mut body = Vec::new();
+        CloseRequest {
+            structure_size: 24,
+            flags: 0,
+            reserved: 0,
+            file_id: waiter,
+        }
+        .write_to(&mut body)
+        .unwrap();
+        let close = b.send_no_wait(Command::Close, &body).await;
+        assert!(eventually(|| Counters::get(&counters.closes) == 1).await);
+        assert_eq!(a.lock(held, &[(0, 1, LOCK_UNLOCK)]).await, 0);
+        // Leave the response on the socket until both requests can finish.
+        let mut byte = [0];
+        let _ = tokio::time::timeout(Duration::from_millis(100), b.s.peek(&mut byte)).await;
+        counters.close_gate.as_ref().unwrap().add_permits(2);
+        let first = common::read_frame(&mut b.s).await;
+        let second = common::read_frame(&mut b.s).await;
+        let (first, _) = parse_response_header(&first);
+        let (second, _) = parse_response_header(&second);
+        assert_eq!((first.command, first.message_id), (Command::Close, close));
+        assert_eq!(first.channel_sequence_status, 0);
+        assert_eq!((second.command, second.message_id), (Command::Lock, lock));
+        assert_eq!(second.async_id(), Some(id));
+        assert_eq!(
+            second.channel_sequence_status,
+            ntstatus::STATUS_RANGE_NOT_LOCKED
+        );
+        a.close(held).await;
+    })
+    .await
+    .expect("CLOSE and LOCK must both finish");
+}

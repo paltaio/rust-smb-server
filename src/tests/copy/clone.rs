@@ -687,6 +687,33 @@ async fn a_named_pipe_is_not_a_source() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn duplicate_extents_rechecks_locks_after_the_timestamp_snapshot() {
+    for name in ["s", "t"] {
+        let (files, spy, mut a, source, target, _) = cloning(Cloning::Full).await;
+        let mut b = Client::new(&a.state).await;
+        let locker = b.open(Create::new(name)).await;
+        assert_eq!(a.set_times(target, [0, 0, -1, 0]).await, OK);
+        let reached = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        // Source size, target size, then the frozen target time.
+        *spy.stat_stall.lock().unwrap() = Some(Stall {
+            at: 3,
+            reached: Arc::clone(&reached),
+            resume: Arc::clone(&resume),
+        });
+        let (reply, ()) = tokio::join!(a.duplicate(source, 0, target, 0, CLUSTER), async {
+            tokio::time::timeout(Duration::from_secs(5), reached.notified())
+                .await
+                .expect("timestamp snapshot");
+            assert_eq!(b.lock(locker, 0, 1, false).await, OK);
+            resume.notify_one();
+        });
+        assert_eq!((reply.0, spy.clone_calls()), (LOCKED, vec![]), "{name}");
+        assert_eq!(files.contents("t"), Some(vec![0; LEN]));
+    }
+}
+
+#[tokio::test]
 async fn a_lock_of_another_open_on_either_range_stops_the_clone() {
     let (files, spy, mut c, source, target, data) = cloning(Cloning::Full).await;
     let source_locker = c.open(Create::new("s")).await;

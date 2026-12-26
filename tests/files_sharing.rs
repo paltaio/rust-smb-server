@@ -920,3 +920,225 @@ async fn ea_release_no_deadlock() {
     assert!(!root.join("new").exists());
     assert_eq!(std::fs::read(root.join("moved")).unwrap(), b"data");
 }
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Open,
+    Pending,
+    Closing,
+}
+
+#[cfg(unix)]
+async fn rename_between_link_and_file(from: &str, to: &str, state: Target) {
+    let pending = state != Target::Open;
+    let closing = state == Target::Closing;
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("file"), b"data").unwrap();
+    std::os::unix::fs::symlink("file", root.join("link")).unwrap();
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            unlink_gate: closing.then(|| Semaphore::new(0)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let source = a.open(from, RW | DELETE, SHARE_ALL).await.unwrap();
+    let target = b.open(to, RW | DELETE, SHARE_ALL).await.unwrap();
+    if pending {
+        assert_eq!(b.set_delete(target, true).await, 0);
+    }
+    let check = async {
+        if closing {
+            counters.unlink_started.notified().await;
+        }
+        let expected = if pending {
+            ntstatus::STATUS_DELETE_PENDING
+        } else {
+            ntstatus::STATUS_ACCESS_DENIED
+        };
+        assert_eq!(a.rename(source, to, true).await, expected, "{from} to {to}");
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), b"data");
+        assert!(root.join("link").is_symlink());
+        assert_eq!(Counters::get(&counters.renames), 0);
+        if let Some(gate) = &counters.unlink_gate {
+            gate.add_permits(1);
+        }
+    };
+    if closing {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(check, b.close(target));
+        })
+        .await
+        .expect("rename must answer before the target unlink finishes");
+    } else {
+        check.await;
+        if pending {
+            assert_eq!(b.set_delete(target, false).await, 0);
+        }
+        b.close(target).await;
+    }
+    assert_eq!(a.read(source, 0, 4).await.unwrap(), b"data");
+    a.close(source).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_link_over_open_file() {
+    rename_between_link_and_file("link", "file", Target::Open).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_link_over_pending_file() {
+    rename_between_link_and_file("link", "file", Target::Pending).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_link_over_closing_file() {
+    rename_between_link_and_file("link", "file", Target::Closing).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_file_over_open_link() {
+    rename_between_link_and_file("file", "link", Target::Open).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_file_over_pending_link() {
+    rename_between_link_and_file("file", "link", Target::Pending).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_file_over_closing_link() {
+    rename_between_link_and_file("file", "link", Target::Closing).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn renaming_a_hard_link_to_itself_through_a_parent_alias_keeps_both_names() {
+    use common::notify::{NAMES, added, arm, wait_notify};
+
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join("dir/f"), b"data").unwrap();
+    std::fs::hard_link(root.join("dir/f"), root.join("dir/g")).unwrap();
+    std::os::unix::fs::symlink("dir", root.join("alias")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let source = a.open("alias\\f", RW | DELETE, SHARE_ALL).await.unwrap();
+    let sibling = b.open("dir\\g", RW, SHARE_ALL).await.unwrap();
+    let dir = b.open_dir("dir").await;
+    let mid = arm(&mut b, dir, 4096, NAMES, false).await;
+    assert_eq!(a.rename(source, "dir\\f", true).await, 0);
+    for path in ["dir/f", "dir/g"] {
+        assert_eq!(std::fs::read(root.join(path)).unwrap(), b"data");
+    }
+    assert_eq!(a.read(source, 0, 4).await.unwrap(), b"data");
+    assert_eq!(b.read(sibling, 0, 4).await.unwrap(), b"data");
+    let marker = a
+        .create(Create {
+            name: "dir\\marker",
+            disposition: FILE_CREATE,
+            ..Create::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_notify(&mut b, mid, 4096).await,
+        (0, vec![added("marker")])
+    );
+    a.close(marker.file_id).await;
+    a.close(source).await;
+    b.close(sibling).await;
+    b.close(dir).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn failed_eas_through_a_dangling_symlink_remove_only_the_new_referent() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::os::unix::fs::symlink("target", root.join("link")).unwrap();
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            fail_eas_gate: Some(Semaphore::new(1)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut client = server.client().await;
+    let status = client
+        .create(Create {
+            name: "link",
+            disposition: FILE_OPEN_IF,
+            ..create_with_eas()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status, ntstatus::STATUS_ACCESS_DENIED);
+    assert_eq!(Counters::get(&counters.opens), 1);
+    assert_eq!(
+        std::fs::read_link(root.join("link")).unwrap(),
+        std::path::Path::new("target")
+    );
+    assert!(!root.join("target").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rollback_reserves_the_link_and_referent_until_unlink_finishes() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::os::unix::fs::symlink("target", root.join("link")).unwrap();
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            fail_eas_gate: Some(Semaphore::new(1)),
+            unlink_gate: Some(Semaphore::new(0)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut maker = server.client().await;
+    let mut other = server.client().await;
+    let create = Create {
+        name: "link",
+        disposition: FILE_OPEN_IF,
+        ..create_with_eas()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mid = maker.send_no_wait(Command::Create, &create.body()).await;
+        counters.unlink_started.notified().await;
+        for name in ["target", "link"] {
+            assert_eq!(
+                other.open(name, RW, SHARE_ALL).await,
+                Err(ntstatus::STATUS_DELETE_PENDING),
+                "{name}"
+            );
+        }
+        std::fs::write(root.join("replacement"), b"host data").unwrap();
+        std::fs::rename(root.join("replacement"), root.join("target")).unwrap();
+        counters.unlink_gate.as_ref().unwrap().add_permits(1);
+        assert_eq!(
+            maker.recv(mid, Command::Create).await.0,
+            ntstatus::STATUS_ACCESS_DENIED
+        );
+        let id = other.open("link", RW, SHARE_ALL).await.unwrap();
+        assert_eq!(other.read(id, 0, 9).await.unwrap(), b"host data");
+        other.close(id).await;
+    })
+    .await
+    .expect("rollback and retry must finish");
+}

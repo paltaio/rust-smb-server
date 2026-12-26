@@ -1405,8 +1405,7 @@ async fn attempt(
                 Err(r) => {
                     let _ = handle.close().await;
                     if let Some(claim) = creation {
-                        undo_create(&share, path, stream, created_base, info.file_index, claim)
-                            .await;
+                        undo_create(&share, stream, created_base, info.file_index, claim).await;
                     }
                     return refused(r, Stage::AfterHandleBreak);
                 }
@@ -1416,15 +1415,20 @@ async fn attempt(
     drop(claim);
     // The streams are marked before another CREATE can open one, and the
     // ones made after the overwrite are left alone.
-    let unopened = if action == OpenAction::Overwritten && stream.is_none() && share.named_streams {
-        mark_streams(&file, handle.as_ref()).await
+    let streams = if action == OpenAction::Overwritten && stream.is_none() && share.named_streams {
+        match handle.streams().await {
+            Ok(streams) => streams.into_iter().map(|s| s.name).collect(),
+            Err(e) => {
+                debug!(error = %stream_error(e), "streams of an overwritten file not listed");
+                Vec::new()
+            }
+        }
     } else {
         Vec::new()
     };
+    let removals = file.delete_streams(streams);
     drop(names);
-    file.remove_streams(unopened).await;
-    // A new file whose extended attributes cannot be set goes again, as a
-    // delete-on-close open of it would, once no other open is on it.
+    removals.run().await;
     let new_eas = match &args.eas {
         Ok(eas) if action == OpenAction::Created && stream.is_none() => Ok(eas.as_slice()),
         Err(status) if action == OpenAction::Created && stream.is_none() => Err(*status),
@@ -1847,7 +1851,7 @@ async fn backend_open(
         }
         Err(failed) => {
             if created && let (Some(claim), Some(info)) = (claim, info) {
-                undo_create(share, path, Some(stream), true, info.file_index, claim).await;
+                undo_create(share, Some(stream), true, info.file_index, claim).await;
             }
             (false, Err(failed))
         }
@@ -1857,7 +1861,6 @@ async fn backend_open(
 /// A concurrent open can claim the new file before registration finishes.
 async fn undo_create(
     share: &ShareBindings,
-    path: &SmbPath,
     stream: Option<&StreamName>,
     created_base: bool,
     index: u64,
@@ -1865,12 +1868,13 @@ async fn undo_create(
 ) {
     let backend = share.backend.as_ref();
     let stream = stream.filter(|_| !created_base);
-    if !claim.reserve_removal(index, backend.capabilities().case_sensitive, stream) {
+    let Some(path) = claim.reserve_removal(index, backend.capabilities().case_sensitive, stream)
+    else {
         return;
-    }
+    };
     let removed = match stream {
-        Some(stream) => backend.remove_stream(path, index, stream).await,
-        _ => backend.unlink_open(path, index).await,
+        Some(stream) => backend.remove_stream(&path, index, stream).await,
+        _ => backend.unlink_open(&path, index).await,
     };
     if let Err(e) = removed {
         debug!(error = %e, path = %path, "failed to remove an incomplete create");
@@ -1952,19 +1956,6 @@ fn stream_refusal(
         }
     }
     None
-}
-
-/// Marks the named streams of the file `handle` just overwrote for
-/// deletion, and returns those no open is on, which go at once; the others
-/// go when the last open on each closes.
-async fn mark_streams(file: &FileRef, handle: &dyn Handle) -> Vec<StreamName> {
-    match handle.streams().await {
-        Ok(streams) => file.delete_streams(streams.into_iter().map(|s| s.name).collect()),
-        Err(e) => {
-            debug!(error = %stream_error(e), "streams of an overwritten file not listed");
-            Vec::new()
-        }
-    }
 }
 
 /// The CREATE response body for an open of a file with `info`, holding a

@@ -1085,6 +1085,17 @@ pub(super) fn file_index(root_dev: Option<u64>, key: Option<(u64, u64)>) -> u64 
     ino ^ x ^ (x >> 31)
 }
 
+fn same_parent(a: &Dir, from: &Path, b: &Dir, to: &Path) -> io::Result<bool> {
+    let parent_key = |base: &Dir, path: &Path| -> io::Result<_> {
+        let md = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => base.metadata(parent)?,
+            _ => base.dir_metadata()?,
+        };
+        file_key(&md).ok_or(io::ErrorKind::PermissionDenied.into())
+    };
+    Ok(parent_key(a, from)? == parent_key(b, to)?)
+}
+
 /// Number of hard links to a file. `None` if `md` does not carry it.
 pub(super) fn link_count(md: &Metadata) -> Option<u64> {
     #[cfg(unix)]
@@ -2158,6 +2169,24 @@ impl ShareBackend for LocalFsBackend {
                     result => result?,
                 };
                 walk.path.push(at.rel);
+                if walk.result.is_symlink {
+                    let mut target = LinkWalk {
+                        path: PathBuf::new(),
+                        result: PathResolution::default(),
+                        root_dev,
+                    };
+                    if let Ok(at) = resolve(&root, &rel, key, true, Some(&mut target))
+                        && target.result.entry_index == 0
+                        && at.rel != Path::new(".")
+                    {
+                        target.path.push(at.rel);
+                        walk.result.missing_referent = target
+                            .path
+                            .to_str()
+                            .and_then(|name| name.parse::<SmbPath>().ok())
+                            .filter(|path| to_rel_path(path) == target.path);
+                    }
+                }
             }
             #[cfg(all(unix, not(target_os = "linux")))]
             walk_parent(&root, &rel, &mut walk)?;
@@ -2314,7 +2343,12 @@ impl ShareBackend for LocalFsBackend {
         if (from_at.checked && from_at.rel == dot) || (to_at.checked && to_at.rel == dot) {
             return Err(SmbError::AccessDenied);
         }
-        let same_name = same_path(from, to, self.capabilities().case_sensitive);
+        let case_sensitive = self.case_sensitive;
+        let same_name = same_path(from, to, case_sensitive);
+        let same_leaf = from.file_name() == to.file_name()
+            || (!case_sensitive
+                && from.file_name().map(str::to_lowercase)
+                    == to.file_name().map(str::to_lowercase));
         let (root, from) = (from_at.base, from_at.rel);
         let (to_root, to_path) = (to_at.base, to_at.rel);
         #[cfg(windows)]
@@ -2335,6 +2369,11 @@ impl ShareBackend for LocalFsBackend {
                 Ok(to_md) => {
                     let from_key = file_key(&from_md);
                     let same_file = from_key.is_some() && from_key == file_key(&to_md);
+                    // Different parent spellings can reach the same directory.
+                    let same_name = same_name
+                        || (same_file
+                            && same_leaf
+                            && same_parent(&root, &from, &to_root, &to_path)?);
                     // A target that is the source under the same name, such
                     // as a case-only rename on a case-insensitive host, is
                     // not a collision.

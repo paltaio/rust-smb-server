@@ -2181,6 +2181,7 @@ struct Spy {
     /// Runs after each write.
     after_write: Mutex<Option<AfterWrite>>,
     stall: Mutex<Option<Stall>>,
+    stat_stall: Mutex<Option<Stall>>,
     /// Calls that copy, write, truncate or flush running now, and the most at
     /// once.
     busy: AtomicUsize,
@@ -2224,6 +2225,7 @@ impl Spy {
             extra_size: Mutex::default(),
             after_write: Mutex::default(),
             stall: Mutex::default(),
+            stat_stall: Mutex::default(),
             busy: AtomicUsize::new(0),
             most_busy: AtomicUsize::new(0),
             slow: AtomicBool::new(false),
@@ -2548,6 +2550,17 @@ impl Handle for SpyHandle {
     }
 
     async fn stat(&self) -> SmbResult<FileInfo> {
+        let stall = {
+            let mut gate = self.spy.stat_stall.lock().unwrap();
+            if let Some(stall) = gate.as_mut() {
+                stall.at -= 1;
+            }
+            gate.take_if(|stall| stall.at == 0)
+        };
+        if let Some(stall) = stall {
+            stall.reached.notify_one();
+            stall.resume.notified().await;
+        }
         let mut info = self.inner.stat().await?;
         info.end_of_file += *self.spy.extra_size.lock().unwrap();
         if let Some((file_index, _)) = *self.spy.identity.lock().unwrap() {
