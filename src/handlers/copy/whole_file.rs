@@ -184,6 +184,18 @@ impl Halt {
 }
 
 impl Ends<'_> {
+    async fn empty(&self, target: &Open) -> Result<(), Halt> {
+        target
+            .fixed_times
+            .preserve(
+                self.target_file,
+                self.target,
+                self.breaking_leases(self.target.truncate(0)),
+            )
+            .await
+            .map_err(|e| self.halt(e))
+    }
+
     /// The halt for a backend error of a step on these ends.
     fn halt(&self, error: SmbError) -> Halt {
         Halt::failed(self.status_of(error))
@@ -302,9 +314,7 @@ impl Job {
         let guards = Guards::take(&self.source.open, &self.target.open).await;
         let ends = self.ends(&guards)?;
         let info = ends.source.stat().await.map_err(|e| ends.halt(e))?;
-        ends.breaking_leases(ends.target.truncate(0))
-            .await
-            .map_err(|e| ends.halt(e))?;
+        ends.empty(guards.target()).await?;
         guards.target().wrote.store(true, Ordering::Release);
         Ok(info)
     }
@@ -329,7 +339,9 @@ impl Job {
                 target_offset: copied,
                 length: (size - copied).min(PIECE) as u32,
             };
-            let run = ends.copy_chunks(guards.target(), &[chunk]).await;
+            let run = ends
+                .copy_chunks(guards.source(), guards.target(), &[chunk])
+                .await;
             copied += u64::from(run.written());
             if let Some(failure) = run.failure {
                 return Err(Halt::Failed(failure.status, copied));
@@ -470,9 +482,7 @@ impl Job {
         let _turn = self.take_turn(stop).await?;
         let guards = Guards::take(from, to).await;
         let ends = self.ends(&guards)?;
-        ends.breaking_leases(ends.target.truncate(0))
-            .await
-            .map_err(|e| ends.halt(e))?;
+        ends.empty(guards.target()).await?;
         guards.target().resized.store(true, Ordering::Release);
         Ok(())
     }
@@ -500,9 +510,7 @@ impl Job {
         self.copy_data(stop, from, to, size).await
     }
 
-    /// Sets the target's creation and last write time to the source's and
-    /// fixes the write time on the open, so its close keeps it. The
-    /// attributes stay the target's.
+    /// Copies creation and last write time, leaving the attributes alone.
     async fn set_times(&self, info: &FileInfo) {
         let known = |time: u64| (time != 0).then_some(time);
         let times = FileTimes {
@@ -514,16 +522,16 @@ impl Job {
             return;
         }
         let mut open = self.target.open.write().await;
-        let Some(handle) = open.handle.as_ref() else {
+        let (Some(file), Some(handle)) = (&open.file, open.handle.as_ref()) else {
             return;
         };
+        let _setting = file.time_lock().write().await;
         if let Err(e) = handle.set_times(times).await {
             warn!(error = %e, path = %open.path().unwrap_or_default(), "times of a copied file not set");
             return;
         }
-        if times.last_write_time.is_some() {
-            open.fixed_times.last_write_time = times.last_write_time;
-        }
+        drop(_setting);
+        open.fixed_times.write |= times.last_write_time.is_some();
     }
 }
 

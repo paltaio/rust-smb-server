@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::{RwLock, RwLockReadGuard};
 
 use crate::access_mask::{FILE_APPEND_DATA, FILE_READ_DATA, FILE_WRITE_DATA};
-use crate::backend::{Handle, ShareBackend};
+use crate::backend::{FileTimes, Handle, ShareBackend};
 use crate::conn::state::{Connection, Open, TreeConnect};
 use crate::dispatch::HandlerResponse;
 use crate::error::SmbError;
@@ -23,7 +23,7 @@ use crate::files::{FileRef, Trigger};
 use crate::handlers::Outcome;
 use crate::handlers::create::WRITE_THROUGH_OPTIONS;
 use crate::handlers::ioctl::response;
-use crate::handlers::shared::{lookup_session, restore_fixed_times};
+use crate::handlers::shared::lookup_session;
 use crate::ntstatus;
 use crate::proto::header::Smb2Header;
 use crate::proto::messages::copychunk::{
@@ -356,15 +356,12 @@ async fn copy(
         );
     }
 
-    let run = ends.copy_chunks(target, chunks).await;
+    let run = ends.copy_chunks(source, target, chunks).await;
     let mut status = run.failure.map_or(ntstatus::STATUS_SUCCESS, |f| f.status);
     if status == ntstatus::STATUS_SUCCESS
         && let Err(e) = ends.flush_write_through(target).await
     {
         status = ends.status_of(e);
-    }
-    if run.written() > 0 {
-        restore_fixed_times(target).await;
     }
     copy_response(
         req.ctl_code,
@@ -379,6 +376,7 @@ async fn copy(
 }
 
 /// How far a run of chunks got.
+#[derive(Default)]
 struct Run {
     /// Chunks copied whole.
     chunks: u32,
@@ -454,14 +452,33 @@ impl Ends<'_> {
     /// Copies `chunks` in order up to the first that fails. The leases on
     /// the target break before the first chunk and again after the last,
     /// and the open `target` is marked written once any byte is written.
-    async fn copy_chunks(&self, target: &Open, chunks: &[Chunk]) -> Run {
-        let run = self
-            .breaking_leases(async {
-                let mut run = Run {
-                    chunks: 0,
-                    bytes: 0,
-                    failure: None,
+    async fn copy_chunks(&self, source: &Open, target: &Open, chunks: &[Chunk]) -> Run {
+        // Opposite copies take the locks in the same order. Two opens of
+        // the same file share one lock, even on different streams.
+        let mut locks = [self.source_file.time_lock(), self.target_file.time_lock()];
+        locks.sort_unstable_by_key(|lock| std::ptr::from_ref(*lock));
+        let _first = locks[0].write().await;
+        let _second = if std::ptr::eq(locks[0], locks[1]) {
+            None
+        } else {
+            Some(locks[1].write().await)
+        };
+        let (read, write) = match tokio::try_join!(
+            source.fixed_times.for_read().snapshot(self.source),
+            target.fixed_times.snapshot(self.target),
+        ) {
+            Ok(times) => times,
+            Err(e) => {
+                return Run {
+                    failure: Some(self.failure(e, 0)),
+                    ..Run::default()
                 };
+            }
+        };
+
+        let mut run = self
+            .breaking_leases(async {
+                let mut run = Run::default();
                 for chunk in chunks {
                     match self.copy_chunk(chunk).await {
                         Ok(()) => {
@@ -477,8 +494,17 @@ impl Ends<'_> {
                 run
             })
             .await;
-        if run.written() > 0 {
+        let written = run.written() > 0;
+        if written {
             target.wrote.store(true, Ordering::Release);
+        }
+        for (handle, times, restore) in [(self.source, read, true), (self.target, write, written)] {
+            if restore
+                && times != FileTimes::default()
+                && let Err(e) = handle.set_times(times).await
+            {
+                run.failure.get_or_insert_with(|| self.failure(e, 0));
+            }
         }
         run
     }

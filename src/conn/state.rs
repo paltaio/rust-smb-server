@@ -11,7 +11,7 @@ use crate::proto::messages::{Dialect, FileId};
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
-use crate::backend::{FileTimes, Handle};
+use crate::backend::Handle;
 use crate::builder::Access;
 use crate::conn::outbound::Outbound;
 use crate::conn::pending::{PendingOps, Stop};
@@ -441,6 +441,14 @@ impl TreeConnect {
 // Open / DirCursor
 // ---------------------------------------------------------------------------
 
+/// Automatic timestamp updates suppressed on one open.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FixedTimes {
+    pub access: bool,
+    pub write: bool,
+    pub change: bool,
+}
+
 pub struct Open {
     pub file_id: FileId,
     pub handle: Option<Box<dyn Handle>>,
@@ -454,10 +462,7 @@ pub struct Open {
     /// becomes delete-pending when this open closes.
     pub delete_on_close: bool,
     pub search_state: Option<DirCursor>,
-    /// Access and write times that FileBasicInformation fixed for this open
-    /// (MS-FSA 2.1.5.15.2). Writes and truncation through the open, and its
-    /// CLOSE, restore them.
-    pub fixed_times: FileTimes,
+    pub(crate) fixed_times: FixedTimes,
     /// CreateOptions of the CREATE request.
     pub create_options: u32,
     /// The open's entry in its share's table of open files, which holds its
@@ -531,7 +536,7 @@ impl Drop for Open {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let closing = Closing::announce(self, false);
+        let closing = Closing::announce(self);
         let file = self.file.take();
         runtime.spawn(finish_close(
             handle,

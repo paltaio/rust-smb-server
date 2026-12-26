@@ -11,9 +11,7 @@ use crate::conn::state::Connection;
 use crate::dispatch::HandlerResponse;
 use crate::files::Trigger;
 use crate::handlers::create::{FILE_NO_INTERMEDIATE_BUFFERING, WRITE_THROUGH_OPTIONS};
-use crate::handlers::shared::{
-    channel_is_valid, lookup_open, lookup_session_tree, restore_fixed_times,
-};
+use crate::handlers::shared::{channel_is_valid, lookup_open, lookup_session_tree};
 use crate::ntstatus;
 use crate::server::ServerState;
 
@@ -52,7 +50,7 @@ pub async fn handle(
     }
 
     let open = open_arc.read().await;
-    let Some(handle) = open.handle.as_ref() else {
+    let (Some(file), Some(handle)) = (&open.file, open.handle.as_deref()) else {
         return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED);
     };
 
@@ -84,28 +82,28 @@ pub async fn handle(
             .expect("encoding into a Vec cannot fail");
         return HandlerResponse::ok(buf);
     }
-    if let Some(file) = open.file.as_ref() {
-        if let Err(status) = file.check_io(req.offset, u64::from(req.length), true) {
-            return HandlerResponse::err(status);
-        }
-        file.break_leases(Trigger::Write);
+    if let Err(status) = file.check_io(req.offset, u64::from(req.length), true) {
+        return HandlerResponse::err(status);
     }
 
-    let mut result = handle.write_owned(req.offset, req.data).await;
-    if result.is_ok() {
-        open.wrote.store(true, Ordering::Release);
-    }
-    // A lease granted while the data was being written breaks now, so it
-    // does not keep the old contents cached.
-    if let Some(file) = open.file.as_ref() {
-        file.break_leases(Trigger::Write);
-    }
-    if result.is_ok() && write_through {
-        result = handle.flush().await.and(result);
-    }
-    if result.is_ok() {
-        restore_fixed_times(&open).await;
-    }
+    let result = open
+        .fixed_times
+        .preserve(file, handle, async {
+            file.break_leases(Trigger::Write);
+            let result = handle.write_owned(req.offset, req.data).await;
+            if result.is_ok() {
+                open.wrote.store(true, Ordering::Release);
+            }
+            // Catch leases granted while the data was being written.
+            file.break_leases(Trigger::Write);
+            result
+        })
+        .await;
+    let result = if result.is_ok() && write_through {
+        handle.flush().await.and(result)
+    } else {
+        result
+    };
     drop(open);
     let count = match result {
         Ok(n) => n,

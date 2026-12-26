@@ -12,12 +12,12 @@ use tokio::sync::RwLock;
 
 use super::{Call, Ends, Guards, find_open, permitted};
 use crate::access_mask::{FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA};
+use crate::backend::FileTimes;
 use crate::conn::state::{Connection, Open, TreeConnect};
 use crate::dispatch::HandlerResponse;
 use crate::error::SmbError;
 use crate::handlers::Outcome;
 use crate::handlers::ioctl::response;
-use crate::handlers::shared::restore_fixed_times;
 use crate::ntstatus;
 use crate::proto::messages::duplicate_extents::DuplicateExtentsRequest;
 use crate::proto::messages::{Fsctl, IoctlRequest};
@@ -138,6 +138,12 @@ impl Ends<'_> {
         self.source_file.check_io(source_offset, len, false)?;
         self.target_file.check_io(target_offset, len, true)?;
 
+        let _setting = self.target_file.time_lock().write().await;
+        let saved = target
+            .fixed_times
+            .snapshot(self.target)
+            .await
+            .map_err(clone_status)?;
         let cloned = self
             .breaking_leases(self.backend.clone_range(
                 self.source,
@@ -153,19 +159,13 @@ impl Ends<'_> {
         if changed {
             target.wrote.store(true, Ordering::Release);
         }
-        let mut status = cloned.map_or_else(clone_status, |()| ntstatus::STATUS_SUCCESS);
-        if status == ntstatus::STATUS_SUCCESS
-            && let Err(e) = self.flush_write_through(target).await
-        {
-            status = clone_status(e);
+        if changed && saved != FileTimes::default() {
+            let restored = self.target.set_times(saved).await;
+            cloned.and(restored).map_err(clone_status)?;
+        } else {
+            cloned.map_err(clone_status)?;
         }
-        if changed {
-            restore_fixed_times(target).await;
-        }
-        match status {
-            ntstatus::STATUS_SUCCESS => Ok(()),
-            status => Err(status),
-        }
+        self.flush_write_through(target).await.map_err(clone_status)
     }
 }
 

@@ -195,6 +195,9 @@ pub(super) struct FileNode {
     /// Held across a read, check and set of the file's extended
     /// attributes, so sets through different opens run one at a time.
     eas: tokio::sync::Mutex<()>,
+    /// Ordinary I/O shares the lock. Setting times or saving and restoring
+    /// them around I/O needs exclusive access across all opens.
+    times: tokio::sync::RwLock<()>,
 }
 
 /// The client spelling stays visible until a rename. The resolved spelling
@@ -1493,6 +1496,7 @@ impl FileRef {
                         ea_changes: 0,
                     }),
                     eas: tokio::sync::Mutex::new(()),
+                    times: tokio::sync::RwLock::new(()),
                 })
             })
             .clone();
@@ -1931,6 +1935,10 @@ impl FileRef {
     /// Counts a set of the file's extended attributes.
     pub(crate) fn count_ea_change(&self) {
         self.node.state().ea_changes += 1;
+    }
+
+    pub(crate) fn time_lock(&self) -> &tokio::sync::RwLock<()> {
+        &self.node.times
     }
 
     /// Waits for the sets of the file's extended attributes in progress

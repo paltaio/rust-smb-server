@@ -8,6 +8,92 @@ use crate::common;
 use crate::common::client::*;
 use crate::instances;
 
+async fn frozen_timestamps_preserve_both_orders_and_read() {
+    async fn set(c: &mut Client, id: FileId, access: i64, write: i64) {
+        let mut basic = vec![0; 40];
+        basic[8..16].copy_from_slice(&access.to_le_bytes());
+        basic[16..24].copy_from_slice(&write.to_le_bytes());
+        assert_eq!(c.set_info(id, FILE_BASIC_INFORMATION, basic).await, 0);
+    }
+
+    async fn times(c: &mut Client, id: FileId) -> (i64, i64) {
+        let info = c.query_file_info(id, FILE_BASIC_INFORMATION).await.unwrap();
+        let time = |at: usize| i64::from_le_bytes(info[at..at + 8].try_into().unwrap());
+        (time(8), time(16))
+    }
+
+    let td = tempdir().unwrap();
+    std::fs::write(td.path().join("f"), b"data").unwrap();
+    let server = Server::public(local(td.path())).await;
+    let mut c = server.client().await;
+    let b = c.open("f", RW, SHARE_ALL).await.unwrap();
+    let old = 125_000_000_000_000_000;
+    let first = 130_000_000_000_000_000;
+    let second = 132_000_000_000_000_000;
+    let mut observed = Vec::new();
+    for (access, write) in [(old, first), (-1, -1)] {
+        for write_first in [true, false] {
+            if write == -1 {
+                set(&mut c, b, old, first).await;
+            }
+            let a = c.open("f", RW, SHARE_ALL).await.unwrap();
+            set(&mut c, a, access, write).await;
+            assert_eq!(c.read(a, 0, 1).await.unwrap(), b"d");
+            let access = times(&mut c, b).await.0;
+            if !write_first {
+                set(&mut c, b, 0, second).await;
+            }
+            assert_eq!(c.write(a, 1, b"x").await, Ok(1));
+            let written = times(&mut c, b).await.1;
+            if write_first {
+                set(&mut c, b, 0, second).await;
+            }
+            c.close(a).await;
+            observed.push((access, written, times(&mut c, b).await.1));
+        }
+    }
+    assert_eq!(
+        observed,
+        [(old, first, second), (old, second, second)].repeat(2),
+        "access after read, write time after write, write time after close"
+    );
+    c.close(b).await;
+}
+
+async fn a_failed_timestamp_snapshot_leaves_the_file_ready_for_retry() {
+    let td = tempdir().unwrap();
+    let path = td.path().join("f");
+    std::fs::write(&path, b"data").unwrap();
+    let (backend, counters) = Probe::new(td.path(), Counters::default());
+    let server = Server::public(backend).await;
+    let mut c = server.client().await;
+    let a = c.open("f", RW, SHARE_ALL).await.unwrap();
+    let mut basic = vec![0; 40];
+    basic[16..24].copy_from_slice(&130_000_000_000_000_000i64.to_le_bytes());
+    assert_eq!(c.set_info(a, FILE_BASIC_INFORMATION, basic).await, 0);
+    let modified = || path.metadata().unwrap().modified().unwrap();
+    let before = modified();
+    counters
+        .fail_next_stat
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        c.write(a, 0, b"x").await,
+        Err(ntstatus::STATUS_NOT_SUPPORTED)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"data");
+    assert_eq!(c.write(a, 0, b"x").await, Ok(1));
+    assert_eq!(modified(), before);
+    for (class, size) in [
+        (FILE_END_OF_FILE_INFORMATION, 8u64),
+        (FILE_ALLOCATION_INFORMATION, 2),
+    ] {
+        assert_eq!(c.set_info(a, class, size.to_le_bytes().to_vec()).await, 0);
+        assert_eq!(path.metadata().unwrap().len(), size);
+        assert_eq!(modified(), before);
+    }
+    c.close(a).await;
+}
+
 async fn set_info_checks_the_open_first_then_the_request() {
     let td = tempdir().unwrap();
     std::fs::write(td.path().join("f.txt"), b"data").unwrap();
@@ -543,6 +629,8 @@ async fn failed_target_resolution_leaves_both_files_and_opens_intact() {
 instances! {
     both: [],
     plain_only: [
+        a_failed_timestamp_snapshot_leaves_the_file_ready_for_retry,
+        frozen_timestamps_preserve_both_orders_and_read,
         #[cfg(unix)] replacement_needs_no_data_access_to_the_destination,
         #[cfg(unix)] moving_a_directory_leaves_its_pending_symlink_at_the_old_name,
         #[cfg(unix)] moving_a_symlink_keeps_the_directory_handle_on_its_target,

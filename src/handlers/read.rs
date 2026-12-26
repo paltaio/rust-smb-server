@@ -42,16 +42,18 @@ pub async fn handle(
         if !channel_is_valid(*conn.dialect.read().await, req.channel) {
             return HandlerResponse::err(ntstatus::STATUS_INVALID_PARAMETER);
         }
+        let (Some(file), Some(handle)) = (&open.file, open.handle.as_deref()) else {
+            return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED);
+        };
         if req.length > 0
-            && let Some(file) = open.file.as_ref()
             && let Err(status) = file.check_io(req.offset, req.length.into(), false)
         {
             return HandlerResponse::err(status);
         }
-        match open.handle.as_ref() {
-            Some(h) => h.read(req.offset, req.length).await,
-            None => return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED),
-        }
+        open.fixed_times
+            .for_read()
+            .preserve(file, handle, handle.read(req.offset, req.length))
+            .await
     };
     let bytes = match result {
         Ok(b) => b,

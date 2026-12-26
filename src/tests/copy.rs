@@ -1741,6 +1741,36 @@ async fn a_copy_puts_back_the_write_time_its_target_fixed() {
 }
 
 #[tokio::test]
+async fn setting_the_write_time_waits_for_a_partial_copy_to_restore_it() {
+    let (files, spy, mut c, source, target, _) = spied(Fast::Unsupported, 100).await;
+    let mut other = Client::new(&c.state).await;
+    let second = other.open(Create::new("t")).await;
+    let key = c.key(source).await;
+    let earlier = 130_000_000_000_000_000;
+    let later = 132_000_000_000_000_000;
+    assert_eq!(c.set_times(target, [0, 0, -1, 0]).await, OK);
+    assert_eq!(other.set_times(second, [0, 0, earlier, 0]).await, OK);
+
+    let (reached, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    spy.stall(1, &reached, &resume);
+    *spy.space.lock().unwrap() = Some((50, Refusal::DiskFull));
+    let copy = c.copy(target, &key, &[(0, 0, 100)]);
+    let set = async {
+        reached.notified().await;
+        let mut setting = pin!(other.set_times(second, [0, 0, later, 0]));
+        assert!(poll_fn(|cx| Poll::Ready(setting.as_mut().poll(cx).is_pending())).await);
+        resume.notify_one();
+        setting.await
+    };
+    let (copied, status) = tokio::join!(copy, set);
+    assert_eq!(copied, (DISK_FULL, Some([0, 50, 50])));
+    assert_eq!(status, OK);
+    assert_eq!(spy.times()[1].last_write_time, Some(earlier as u64));
+    c.close(target).await;
+    assert_eq!(files.times("t").1, later as u64);
+}
+
+#[tokio::test]
 async fn the_target_reports_one_change_at_its_close_and_the_source_none() {
     let files = MemFsBackend::new()
         .with_file("s", &pattern(100, 1))

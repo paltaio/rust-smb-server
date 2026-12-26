@@ -5,10 +5,11 @@ use std::sync::Arc;
 use crate::proto::header::Smb2Header;
 use crate::proto::messages::{Dialect, FileId};
 use tokio::sync::RwLock;
-use tracing::warn;
 
-use crate::conn::state::{Connection, Open, Session, TreeConnect};
-use crate::files::close_open;
+use crate::backend::{FileTimes, Handle};
+use crate::conn::state::{Connection, FixedTimes, Open, Session, TreeConnect};
+use crate::error::SmbResult;
+use crate::files::{FileRef, close_open};
 use crate::handlers::pipes;
 use crate::ntstatus;
 
@@ -82,15 +83,45 @@ pub fn channel_is_valid(dialect: Option<Dialect>, channel: u32) -> bool {
         )
 }
 
-/// Puts back the times `open` keeps fixed, after a change made through it.
-pub async fn restore_fixed_times(open: &Open) {
-    let fixed = open.fixed_times;
-    if fixed.last_access_time.is_none() && fixed.last_write_time.is_none() {
-        return;
+impl FixedTimes {
+    pub(super) fn for_read(self) -> Self {
+        Self {
+            access: self.access,
+            write: false,
+            change: self.access && self.change,
+        }
     }
-    if let Some(handle) = open.handle.as_ref()
-        && let Err(e) = handle.set_times(fixed).await
-    {
-        warn!(error = %e, path = %open.path().unwrap_or_default(), "restoring fixed times failed");
+
+    pub(super) async fn snapshot(self, handle: &dyn Handle) -> SmbResult<FileTimes> {
+        if self == Self::default() {
+            return Ok(FileTimes::default());
+        }
+        let info = handle.stat().await?;
+        Ok(FileTimes {
+            last_access_time: self.access.then_some(info.last_access_time),
+            last_write_time: self.write.then_some(info.last_write_time),
+            change_time: self.change.then_some(info.change_time),
+            creation_time: None,
+        })
+    }
+
+    pub(super) async fn preserve<T>(
+        self,
+        file: &FileRef,
+        handle: &dyn Handle,
+        operation: impl Future<Output = SmbResult<T>>,
+    ) -> SmbResult<T> {
+        if self == Self::default() {
+            let _shared = file.time_lock().read().await;
+            return operation.await;
+        }
+        let _exclusive = file.time_lock().write().await;
+        let saved = self.snapshot(handle).await?;
+        let result = operation.await;
+        // Even a failed operation may have transferred data.
+        let restored = handle.set_times(saved).await;
+        let value = result?;
+        restored?;
+        Ok(value)
     }
 }

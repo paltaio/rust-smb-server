@@ -15,7 +15,6 @@ use tracing::debug;
 use crate::access_mask::{FILE_APPEND_DATA, FILE_WRITE_DATA};
 use crate::backend::{FileInfo, Handle};
 use crate::conn::state::Open;
-use crate::handlers::shared::restore_fixed_times;
 use crate::ntstatus;
 use crate::proto::messages::change_notify::{FILE_ACTION_MODIFIED, FILE_ACTION_MODIFIED_STREAM};
 use crate::stream::data_stream_info;
@@ -56,8 +55,6 @@ pub(crate) enum Closing {
     /// The open could write the file's data, or created or overwrote it,
     /// and wrote nothing.
     Unwritten,
-    /// The open sets times it fixed again as it closes.
-    RestoresTimes,
     /// A WRITE through the open changed the file.
     Wrote,
     /// A WRITE through the open changed the named stream it is on, or the
@@ -69,12 +66,8 @@ pub(crate) enum Closing {
 }
 
 impl Closing {
-    /// How `open` closes; `restores_times` when the close sets the times
-    /// the open fixed again. The share's watches are told before the close
-    /// touches the file, so the backend's reports of it are left out
-    /// whenever they arrive.
-    pub(crate) fn announce(open: &Open, restores_times: bool) -> Self {
-        let fixed = open.fixed_times;
+    /// Tell the share's watches before the backend reports the close.
+    pub(crate) fn announce(open: &Open) -> Self {
         let wrote = open.wrote.load(Ordering::Acquire);
         let closing = if open.on_stream {
             if wrote || open.moved_data {
@@ -88,10 +81,6 @@ impl Closing {
             }
         } else if wrote {
             Self::Wrote
-        } else if restores_times
-            && (fixed.last_access_time.is_some() || fixed.last_write_time.is_some())
-        {
-            Self::RestoresTimes
         } else if !open.is_directory
             && (open.created || open.granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0)
         {
@@ -105,10 +94,9 @@ impl Closing {
                 _ if open.eas_changed.load(Ordering::Acquire) => watches.touch(&file.path()),
                 Self::ReadOnly => {}
                 Self::Unwritten => watches.closed(&file.path()),
-                Self::RestoresTimes
-                | Self::Wrote
-                | Self::StreamWrote { .. }
-                | Self::StreamResized => watches.touch(&file.path()),
+                Self::Wrote | Self::StreamWrote { .. } | Self::StreamResized => {
+                    watches.touch(&file.path())
+                }
             }
         }
         closing
@@ -138,9 +126,8 @@ impl Drop for OpenSlot {
 
 /// Closes an open that is no longer reachable by FileId (MS-SMB2 3.3.4.17,
 /// MS-FSA 2.1.5.5): ends the change notification watch still on it,
-/// restores the times it fixed, closes the backend handle, drops its
-/// byte-range locks and removes the file when this was the last open of a
-/// delete-pending file.
+/// closes the backend handle, drops its byte-range locks and removes
+/// a delete-pending file when this was its last open.
 /// With `want_attrs`, returns the file's attributes as they were before the
 /// handle closed. Waits for requests still using the open.
 pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -> Option<FileInfo> {
@@ -149,9 +136,8 @@ pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -
     // the close reports anything (MS-SMB2 3.3.5.10). CLOSE takes the watch
     // out first and ends it once its response is queued.
     drop(open.watch.take());
-    let closing = Closing::announce(&open, true);
+    let closing = Closing::announce(&open);
     let eas_changed = open.eas_changed.load(Ordering::Acquire);
-    restore_fixed_times(&open).await;
     let handle = open.handle.take();
     let file = open.file.take();
     if handle.is_none() && file.is_none() {
@@ -341,7 +327,7 @@ mod tests {
 
     use super::*;
     use crate::access_mask::DELETE;
-    use crate::backend::{FileTimes, OpenIntent, OpenOptions};
+    use crate::backend::{OpenIntent, OpenOptions};
     use crate::builder::Access;
     use crate::conn::state::{Connection, Session, TreeConnect};
     use crate::error::SmbError;
@@ -397,7 +383,7 @@ mod tests {
             on_stream: false,
             delete_on_close: true,
             search_state: None,
-            fixed_times: FileTimes::default(),
+            fixed_times: Default::default(),
             create_options: 0,
             file: Some(file),
             slot: None,

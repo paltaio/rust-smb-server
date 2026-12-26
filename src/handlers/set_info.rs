@@ -14,7 +14,7 @@ use crate::backend::{
     OpenOptions, ShareBackend, VALID_SET_ATTRIBUTES,
 };
 use crate::conn::pending::{Stop, stopped};
-use crate::conn::state::{Connection, Open};
+use crate::conn::state::{Connection, FixedTimes, Open};
 use crate::dispatch::HandlerResponse;
 use crate::ea;
 use crate::error::{SmbError, SmbResult};
@@ -22,7 +22,7 @@ use crate::files::{
     BreakWait, CONTENT_CHANGED, Change, FileRef, LinkPath, MAX_BREAK_WAIT, STREAM_BASE_CHANGED,
     STREAM_CHANGED, Trigger,
 };
-use crate::handlers::shared::{lookup_open, lookup_session_tree, restore_fixed_times};
+use crate::handlers::shared::{lookup_open, lookup_session_tree};
 use crate::handlers::{Outcome, Pending};
 use crate::info_class as ic;
 use crate::ntstatus;
@@ -1044,19 +1044,15 @@ async fn open_data(
     Ok(Box::new(StreamHandle(handle)))
 }
 
-/// FileBasicInformation (MS-FSA 2.1.5.15.2, MS-FSCC 2.4.7). A time of 0
-/// or -1 leaves it alone. For the access and write times, -1 also keeps the
-/// time fixed against later changes made through this open, -2 lets those
-/// changes update it again, and a time set through the open stays fixed. A
-/// time or attribute set that equals the current one is not passed to the
-/// backend. Returns the FILE_NOTIFY_CHANGE_* bits of what changed, as a stat
-/// before and after shows it: the attributes and each time but the change
-/// time (MS-FSA 2.1.5.15.2).
+/// Returns the notification bits for the attributes and times the backend
+/// changed. Creation time has no automatic updates to suppress.
 async fn set_basic_info(open: &mut Open, times: [i64; 4], attributes: u32) -> Result<u32, u32> {
     if times.iter().any(|&t| t < -2) {
         return Err(ntstatus::STATUS_INVALID_PARAMETER);
     }
     let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
+    let file = open.file.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
+    let _setting = file.time_lock().write().await;
     let current = handle.stat().await.map_err(|e| e.to_nt_status())?;
     // The attributes are the file's, also through an open of a named
     // stream of a directory.
@@ -1091,8 +1087,30 @@ async fn set_basic_info(open: &mut Open, times: [i64; 4], attributes: u32) -> Re
             .map_err(|e| e.to_nt_status())?;
         passed = true;
     }
-    // What the backend keeps decides what changed: one that drops a value,
-    // or does not store an attribute, reports nothing for it.
+    // Zero keeps the open's policy. Both -1 and an explicit time suppress
+    // updates until -2 releases that field.
+    let fixed = |value, before| match value {
+        0 => before,
+        -2 => false,
+        _ => true,
+    };
+    let fixed = FixedTimes {
+        access: fixed(access, open.fixed_times.access),
+        write: fixed(write, open.fixed_times.write),
+        change: fixed(change, open.fixed_times.change),
+    };
+    // Setting an attribute or another time can advance change time.
+    if passed && fixed.change && wanted_times.change_time.is_none() {
+        handle
+            .set_times(FileTimes {
+                change_time: Some(current.change_time),
+                ..FileTimes::default()
+            })
+            .await
+            .map_err(|e| e.to_nt_status())?;
+    }
+    open.fixed_times = fixed;
+    // Only report fields the backend kept.
     let changed = if passed {
         handle
             .stat()
@@ -1101,18 +1119,6 @@ async fn set_basic_info(open: &mut Open, times: [i64; 4], attributes: u32) -> Re
     } else {
         0
     };
-
-    let fixed = |t: i64, now: u64, before: Option<u64>| match t {
-        0 => before,
-        -2 => None,
-        -1 => Some(now),
-        t => Some(t as u64),
-    };
-    let before = open.fixed_times;
-    open.fixed_times.last_access_time =
-        fixed(access, current.last_access_time, before.last_access_time);
-    open.fixed_times.last_write_time =
-        fixed(write, current.last_write_time, before.last_write_time);
     Ok(changed)
 }
 
@@ -1168,10 +1174,13 @@ async fn set_eas(share: &ShareBindings, open: &Open, buffer: &[u8]) -> Result<()
     if ea::stored_length_after(&current, &changes) > ea::MAX_STORED_LENGTH {
         return Err(ntstatus::STATUS_EA_TOO_LARGE);
     }
-    handle
-        .set_eas(&changes)
-        .await
-        .map_err(|e| e.to_nt_status())?;
+    FixedTimes {
+        change: open.fixed_times.change,
+        ..FixedTimes::default()
+    }
+    .preserve(file, handle.as_ref(), handle.set_eas(&changes))
+    .await
+    .map_err(|e| e.to_nt_status())?;
     file.count_ea_change();
     open.eas_changed.store(true, Ordering::Release);
     Ok(())
@@ -1186,17 +1195,13 @@ async fn truncate(open: &Open, size: u64, allocation: bool, measure: bool) -> Re
     if open.is_directory {
         return Err(ntstatus::STATUS_INVALID_PARAMETER);
     }
-    let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
+    let handle = open.handle.as_deref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
+    let file = open.file.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
     // MS-FSA 2.1.5.15.1, 2.1.5.15.5: the leases on the file, all but the
     // one this open holds, break even when the size stays. They break again
     // once the size has changed, so a lease granted meanwhile does not keep
     // the old contents cached.
-    let break_leases = || {
-        if let Some(file) = open.file.as_ref() {
-            file.break_leases(Trigger::Write);
-        }
-    };
-    break_leases();
+    file.break_leases(Trigger::Write);
     let before = if allocation || measure {
         let info = handle.stat().await.map_err(|e| e.to_nt_status())?;
         if allocation && size >= info.end_of_file {
@@ -1206,14 +1211,16 @@ async fn truncate(open: &Open, size: u64, allocation: bool, measure: bool) -> Re
     } else {
         0
     };
-    let result = handle.truncate(size).await;
-    break_leases();
+    let result = open
+        .fixed_times
+        .preserve(file, handle, handle.truncate(size))
+        .await;
+    file.break_leases(Trigger::Write);
     result.map_err(|e| e.to_nt_status())?;
     // The close of an open whose stream it resized reports the stream.
     if open.on_stream {
         open.resized.store(true, Ordering::Release);
     }
-    restore_fixed_times(open).await;
     if !measure {
         return Ok(false);
     }
@@ -1390,7 +1397,7 @@ mod tests {
                 on_stream: false,
                 delete_on_close: false,
                 search_state: None,
-                fixed_times: FileTimes::default(),
+                fixed_times: Default::default(),
                 create_options: 0,
                 file: Some(file),
                 slot: None,

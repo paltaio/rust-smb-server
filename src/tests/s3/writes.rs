@@ -1029,6 +1029,27 @@ async fn an_explicit_write_time_stays_through_later_writes_and_others_follow_the
 }
 
 #[tokio::test]
+async fn a_frozen_change_time_follows_other_opens_until_released() {
+    let mut rig = Rig::writable().await;
+    let a = rig.smb.create("f", create_file()).await.unwrap().id;
+    let b = rig.smb.create("f", open_rw()).await.unwrap().id;
+    let old = filetime(1_500_000_000, 0);
+    assert_eq!(rig.smb.set_basic(a, [0, 0, 0, -1], 0).await, 0);
+    assert_eq!(rig.smb.set_basic(b, [0, 0, 0, old as i64], 0).await, 0);
+    assert_eq!(rig.smb.write(a, 0, b"data").await, Ok(4));
+    assert_eq!(rig.smb.open("f").await.unwrap().times[3], old);
+    assert_eq!(rig.smb.set_write_time(a, 1_550_000_000).await, 0);
+    assert_eq!(rig.smb.open("f").await.unwrap().times[3], old);
+    assert_eq!(rig.smb.set_size(a, 2).await, 0);
+    assert_eq!(rig.smb.open("f").await.unwrap().times[3], old);
+    assert_eq!(rig.smb.set_basic(a, [0, 0, 0, -2], 0).await, 0);
+    assert_eq!(rig.smb.write(a, 0, b"x").await, Ok(1));
+    let after = rig.smb.open("f").await.unwrap();
+    assert_ne!(after.times[3], old);
+    assert_eq!(after.times[2], filetime(1_550_000_000, 0));
+}
+
+#[tokio::test]
 async fn times_and_attributes_set_on_a_file_show_in_opens_and_listings() {
     let mut rig = Rig::writable().await;
     put(rig.store(), "f.txt", b"data").await;

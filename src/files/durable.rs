@@ -724,7 +724,7 @@ mod tests {
 
     use super::*;
     use crate::access_mask::{FILE_READ_DATA, FILE_WRITE_DATA};
-    use crate::backend::{FileInfo, FileTimes, OpenOptions};
+    use crate::backend::{FileInfo, OpenOptions};
     use crate::conn::outbound::Outbound;
     use crate::files::lease::{LeaseRequest, LeaseState, LeaseVersion};
     use crate::files::leases::LeaseTable;
@@ -839,7 +839,7 @@ mod tests {
                 on_stream: false,
                 delete_on_close: false,
                 search_state: None,
-                fixed_times: FileTimes::default(),
+                fixed_times: Default::default(),
                 create_options: 0,
                 file: Some(file),
                 slot: None,

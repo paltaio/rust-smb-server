@@ -27,7 +27,7 @@ use crate::access_mask::{
 use crate::backend::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FileInfo,
-    FileTimes, Handle, OpenAction, OpenIntent, OpenOptions, VALID_SET_ATTRIBUTES,
+    Handle, OpenAction, OpenIntent, OpenOptions, VALID_SET_ATTRIBUTES,
 };
 use crate::conn::pending::{Stop, StopReceiver, stopped};
 use crate::conn::state::{Connection, Open};
@@ -1536,7 +1536,7 @@ async fn attempt(
         on_stream: stream.is_some(),
         delete_on_close: args.delete_on_close,
         search_state: None,
-        fixed_times: FileTimes::default(),
+        fixed_times: Default::default(),
         create_options: args.options,
         file: Some(file),
         slot: Some(slot),
