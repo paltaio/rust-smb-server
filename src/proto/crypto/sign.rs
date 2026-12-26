@@ -22,6 +22,11 @@ use crate::proto::error::{ProtoError, ProtoResult};
 type HmacSha256 = Hmac<Sha256>;
 type CmacAes128 = Cmac<Aes128>;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SIGN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// SMB2 header is 64 bytes; the 16-byte signature field starts at offset 48.
 const SIG_OFF: usize = 48;
 const SIG_LEN: usize = 16;
@@ -74,6 +79,9 @@ fn compute_mac_zeroed_signature(msg: &[u8], key: &[u8; 16], algo: SigningAlgo) -
 ///
 /// Errors if `msg` is too short to contain an SMB2 header (< 64 bytes).
 pub fn sign(msg: &mut [u8], key: &[u8; 16], algo: SigningAlgo) -> ProtoResult<()> {
+    #[cfg(test)]
+    SIGN_CALLS.set(SIGN_CALLS.get() + 1);
+
     if msg.len() < SMB2_HEADER_LEN {
         return Err(ProtoError::Crypto("message too short to sign"));
     }
