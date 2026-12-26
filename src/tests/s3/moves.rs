@@ -10,8 +10,8 @@ use tokio::sync::Notify;
 use super::fixture::{MIB, TestBucket, foreground, pattern, put};
 use super::proxy::{Fault, Proxy, Reply, Seen};
 use super::share::{
-    DELETE, READ, Rig, Spec, WRITE_ATTRIBUTES, is_data_read, names, open_handle, wait_for_requests,
-    wait_until, wait_until_async,
+    DELETE, FILE_DELETE_ON_CLOSE, READ, Rig, Spec, WRITE_ATTRIBUTES, is_data_read, names,
+    open_handle, wait_for_requests, wait_until, wait_until_async,
 };
 use super::uploads::{
     fill, held, is_complete, is_create_of, is_get_of, is_head_of, is_put_of, left, stored, sync,
@@ -478,6 +478,103 @@ async fn a_file_marked_for_deletion_through_the_share_is_deleted_when_it_closes(
     assert!(!exists(&mut rig, "gone.txt").await);
     sync(&rig.backend).await.unwrap();
     assert_eq!(remote(&rig, "gone.txt").await, None);
+}
+
+#[tokio::test]
+async fn s3_single_share_rename_vs_closing_delete() {
+    let mut rig = Rig::writable_with(held).await;
+    put(rig.store(), "source", b"new").await;
+    put(rig.store(), "target", b"old").await;
+    let mut other = rig.smb.another_connection().await;
+    let spec = Spec::FILE.access(READ | DELETE);
+    let source = rig.smb.create("source", spec).await.unwrap();
+    let target = other.create("target", spec).await.unwrap();
+    assert_eq!(other.set_delete(target.id).await, 0);
+
+    // Unlink looks up the object before it removes the name locally.
+    // The worker sends the delete to the bucket after CLOSE returns.
+    let (found, resume) = rig.backend.pause_after_lookup();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(other.close(target.id), async {
+            found.notified().await;
+            assert_eq!(
+                rig.smb.rename_with(source.id, "target", true).await,
+                crate::ntstatus::STATUS_DELETE_PENDING
+            );
+            resume.notify_one();
+        });
+    })
+    .await
+    .expect("rename must return while unlink is blocked");
+
+    assert_eq!(
+        rig.smb.open("target").await.unwrap_err(),
+        STATUS_OBJECT_NAME_NOT_FOUND
+    );
+    assert_eq!(rig.smb.contents("source", 10).await, b"new");
+    assert_eq!(rig.smb.rename_with(source.id, "target", true).await, 0);
+    rig.smb.close(source.id).await;
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(remote(&rig, "target").await.unwrap(), b"new");
+    assert_eq!(remote(&rig, "source").await, None);
+}
+
+#[tokio::test]
+async fn s3_single_share_rename_vs_closing_delete_queued_behind_create() {
+    let mut rig = Rig::writable_with(held).await;
+    put(rig.store(), "source", b"new").await;
+    put(rig.store(), "target", b"old").await;
+    put(rig.store(), "sibling", b"x").await;
+    let share = rig.smb.state.find_share("home").await.unwrap();
+    let mut other = rig.smb.another_connection().await;
+    let mut maker = rig.smb.another_connection().await;
+    let spec = Spec::FILE.access(READ | DELETE);
+    let source = rig.smb.create("source", spec).await.unwrap();
+    let target = other
+        .create("target", spec.options(FILE_DELETE_ON_CLOSE))
+        .await
+        .unwrap();
+
+    let (found, resume) = rig.backend.pause_after_lookup();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (sibling, status) = tokio::join!(maker.open("sibling"), async {
+            found.notified().await;
+            // Poll the writer first. A new reader can only wait if the writer queued.
+            let rename = rig.smb.rename_with(source.id, "target", true);
+            tokio::pin!(rename);
+            tokio::select! {
+                biased;
+                _ = &mut rename => panic!("rename passed CREATE"),
+                _ = share.files.names_lock() => panic!("rename did not queue"),
+                () = std::future::ready(()) => {}
+            }
+            let ((), status) = tokio::join!(other.close(target.id), async {
+                let to = path("target");
+                wait_until("last close", || share.files.delete_pending_at(&to, true)).await;
+                assert!(!share.files.path_is_open(&to, true));
+                resume.notify_one();
+                rename.await
+            });
+            status
+        });
+        assert_eq!(status, crate::ntstatus::STATUS_DELETE_PENDING);
+        maker.close(sibling.unwrap().id).await;
+    })
+    .await
+    .expect("the queued rename and close must finish");
+
+    assert_eq!(
+        rig.smb.open("target").await.unwrap_err(),
+        STATUS_OBJECT_NAME_NOT_FOUND
+    );
+    assert_eq!(rig.smb.contents("source", 10).await, b"new");
+    assert_eq!(rig.smb.rename_with(source.id, "target", true).await, 0);
+    rig.smb.close(source.id).await;
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(remote(&rig, "target").await.unwrap(), b"new");
+    assert_eq!(remote(&rig, "source").await, None);
 }
 
 #[tokio::test]

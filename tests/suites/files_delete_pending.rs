@@ -1,14 +1,256 @@
-//! Delete-pending belongs to the file: it holds until the last open closes.
+//! A pending link stays visible until its last open closes and unlink finishes.
 
 use smb_server::ntstatus;
 use smb_server::wire::messages::FileId;
 use tempfile::tempdir;
+use tokio::sync::Semaphore;
 
 use crate::common::client::*;
 use crate::common::instances::Instance;
 use crate::instances;
 
 const ACCESS: u32 = RW | DELETE;
+
+async fn single_share_rename_vs_closing_delete() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("source"), b"new").unwrap();
+    std::fs::write(root.join("target"), b"old").unwrap();
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            unlink_gate: Some(Semaphore::new(0)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let source = a.open("source", ACCESS, SHARE_ALL).await.unwrap();
+    let target = b.open("target", ACCESS, SHARE_ALL).await.unwrap();
+    assert_eq!(b.set_delete(target, true).await, 0);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(b.close(target), async {
+            counters.unlink_started.notified().await;
+            assert_eq!(
+                a.open("target", ACCESS, SHARE_ALL).await,
+                Err(ntstatus::STATUS_DELETE_PENDING)
+            );
+            assert_eq!(
+                a.rename(source, "target", true).await,
+                ntstatus::STATUS_DELETE_PENDING
+            );
+            let path = root.join("target");
+            let original = std::fs::metadata(&path).unwrap().permissions();
+            let mut readonly = original.clone();
+            readonly.set_readonly(true);
+            std::fs::set_permissions(&path, readonly).unwrap();
+            assert_eq!(
+                a.rename(source, "target", true).await,
+                ntstatus::STATUS_ACCESS_DENIED
+            );
+            std::fs::set_permissions(&path, original).unwrap();
+            std::fs::rename(&path, root.join("away")).unwrap();
+            assert_eq!(
+                a.rename(source, "target", true).await,
+                ntstatus::STATUS_DELETE_PENDING
+            );
+            std::fs::rename(root.join("away"), &path).unwrap();
+            assert_eq!(Counters::get(&counters.renames), 0);
+            counters.unlink_gate.as_ref().unwrap().add_permits(1);
+        });
+    })
+    .await
+    .expect("rename must return while unlink_open is blocked");
+
+    assert_eq!(std::fs::read(root.join("source")).unwrap(), b"new");
+    assert!(!root.join("target").exists());
+    assert_eq!(a.rename(source, "target", true).await, 0);
+    a.close(source).await;
+    assert!(!root.join("source").exists());
+    assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
+}
+
+async fn single_share_rename_vs_closing_delete_queued_behind_create() {
+    queued_rename_over_closing_target(false).await;
+}
+
+async fn queued_hard_link_rename_keeps_the_target_pending_until_last_close() {
+    queued_rename_over_closing_target(true).await;
+}
+
+async fn queued_rename_over_closing_target(hard_link: bool) {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("source"), b"new").unwrap();
+    if hard_link {
+        std::fs::hard_link(root.join("source"), root.join("target")).unwrap();
+    } else {
+        std::fs::write(root.join("target"), b"old").unwrap();
+    }
+    std::fs::write(root.join("sibling"), b"x").unwrap();
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            open_gate: Some(Semaphore::new(2)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let mut maker = server.client().await;
+    let source = a.open("source", ACCESS, SHARE_ALL).await.unwrap();
+    let target = b
+        .open_with_options("target", ACCESS, FILE_DELETE_ON_CLOSE)
+        .await
+        .unwrap();
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (sibling, status) = tokio::join!(maker.open("sibling", ACCESS, SHARE_ALL), async {
+            assert!(eventually(|| Counters::get(&counters.open_attempts) == 3).await);
+            // The rename reads the case policy before it queues for the write lock.
+            let checks = Counters::get(&counters.capability_checks);
+            let (status, ()) = tokio::join!(a.rename(source, "target", true), async {
+                assert!(eventually(|| Counters::get(&counters.capability_checks) > checks).await);
+                tokio::join!(b.close(target), async {
+                    assert!(eventually(|| Counters::get(&counters.closes) == 1).await);
+                    assert_eq!(Counters::get(&counters.renames), 0);
+                    let original = if hard_link { b"new" } else { b"old" };
+                    assert_eq!(std::fs::read(root.join("target")).unwrap(), original);
+                    // Release CREATE and allow the rename to inspect the target.
+                    counters.open_gate.as_ref().unwrap().add_permits(2);
+                });
+            });
+            status
+        });
+        maker.close(sibling.unwrap()).await;
+        status
+    })
+    .await
+    .expect("the queued rename and close must finish");
+
+    if hard_link {
+        assert_eq!(status, 0);
+        assert!(!root.join("source").exists());
+        assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
+        assert_eq!(a.read(source, 0, 3).await.unwrap(), b"new");
+        assert_eq!(reported_delete_pending(&mut a, source).await, (true, true));
+        a.close(source).await;
+        assert!(!root.join("target").exists());
+        return;
+    }
+    assert_eq!(status, ntstatus::STATUS_DELETE_PENDING);
+    assert_eq!(Counters::get(&counters.renames), 0);
+    assert_eq!(std::fs::read(root.join("source")).unwrap(), b"new");
+    assert!(!root.join("target").exists());
+    assert_eq!(a.rename(source, "target", true).await, 0);
+    a.close(source).await;
+    assert!(!root.join("source").exists());
+    assert_eq!(std::fs::read(root.join("target")).unwrap(), b"new");
+}
+
+async fn hard_link_rename_merges_a_disposition_set_during_replacement() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("a"), b"data").unwrap();
+    std::fs::hard_link(root.join("a"), root.join("b")).unwrap();
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            rename_gate: Some(Semaphore::new(0)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut first = server.client().await;
+    let mut second = server.client().await;
+    let source = first.open("a", ACCESS, SHARE_ALL).await.unwrap();
+    let other = second.open("a", ACCESS, SHARE_ALL).await.unwrap();
+    let target = second.open("b", ACCESS, SHARE_ALL).await.unwrap();
+    assert_eq!(second.set_delete(target, true).await, 0);
+    let (status, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(first.rename(source, "b", true), async {
+            assert!(eventually(|| Counters::get(&counters.renames) == 1).await);
+            assert_eq!(second.set_delete(other, true).await, 0);
+            counters.rename_gate.as_ref().unwrap().add_permits(2);
+        })
+    })
+    .await
+    .expect("disposition must complete while rename is blocked");
+    assert_eq!(status, 0);
+    assert!(!root.join("a").exists());
+    second.close(target).await;
+    second.close(other).await;
+    assert!(root.join("b").exists());
+    first.close(source).await;
+    assert!(!root.join("b").exists());
+
+    let create = |name| Create {
+        name,
+        access: ACCESS,
+        disposition: FILE_CREATE,
+        ..Create::default()
+    };
+    let recreated = first.create(create("b")).await.unwrap().file_id;
+    first.close(recreated).await;
+    let replacement = first.create(create("a")).await.unwrap().file_id;
+    assert_eq!(first.rename(replacement, "b", true).await, 0);
+    first.close(replacement).await;
+}
+
+async fn hard_links_keep_separate_dispositions() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("a"), b"data").unwrap();
+    std::fs::hard_link(root.join("a"), root.join("b")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    let a = c.open("a", ACCESS, SHARE_ALL).await.unwrap();
+    let b = c.open("b", ACCESS, SHARE_ALL).await.unwrap();
+    assert_eq!(c.set_delete(a, true).await, 0);
+    assert_eq!(c.set_delete(b, true).await, 0);
+    assert_eq!(reported_delete_pending(&mut c, a).await, (true, true));
+    assert_eq!(reported_delete_pending(&mut c, b).await, (true, true));
+    assert_eq!(
+        c.rename(a, "moved", false).await,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    assert_eq!(c.set_delete(b, false).await, 0);
+    assert_eq!(reported_delete_pending(&mut c, a).await, (true, true));
+    assert_eq!(reported_delete_pending(&mut c, b).await, (false, false));
+    let again = c.open("b", ACCESS, SHARE_ALL).await.unwrap();
+    c.close(a).await;
+    assert!(!root.join("a").exists());
+    assert_eq!(c.read(b, 0, 4).await.unwrap(), b"data");
+    c.close(again).await;
+    c.close(b).await;
+    assert_eq!(std::fs::read(root.join("b")).unwrap(), b"data");
+}
+
+async fn delete_on_close_waits_only_for_opens_of_the_same_link() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("a"), b"data").unwrap();
+    std::fs::hard_link(root.join("a"), root.join("b")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    let a = c.open("a", ACCESS, SHARE_ALL).await.unwrap();
+    let b = c.open("b", ACCESS, SHARE_ALL).await.unwrap();
+    let flagged = c
+        .open_with_options("a", ACCESS, FILE_DELETE_ON_CLOSE)
+        .await
+        .unwrap();
+    c.close(flagged).await;
+    assert!(root.join("a").exists());
+    assert_eq!(reported_delete_pending(&mut c, a).await, (true, true));
+    assert_eq!(reported_delete_pending(&mut c, b).await, (false, false));
+    c.close(a).await;
+    assert!(!root.join("a").exists());
+    c.close(b).await;
+    assert_eq!(std::fs::read(root.join("b")).unwrap(), b"data");
+}
 
 async fn file_stays_until_the_last_open_closes() {
     let td = tempdir().unwrap();
@@ -187,7 +429,13 @@ instances! {
         query_info_reports_delete_pending_on_every_open,
     ],
     plain_only: [
+        hard_links_keep_separate_dispositions,
+        hard_link_rename_merges_a_disposition_set_during_replacement,
+        delete_on_close_waits_only_for_opens_of_the_same_link,
         file_stays_until_the_last_open_closes,
+        single_share_rename_vs_closing_delete,
+        single_share_rename_vs_closing_delete_queued_behind_create,
+        queued_hard_link_rename_keeps_the_target_pending_until_last_close,
         clearing_the_disposition_through_another_open_keeps_the_file,
         delete_on_close_waits_for_the_other_opens,
         delete_on_close_of_a_read_only_file_leaves_it_whole,

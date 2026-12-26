@@ -28,6 +28,7 @@ const GATE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) enum Op {
     Open,
     Unlink,
+    RemoveStream,
     /// Matched on the source path.
     Rename,
     Stat,
@@ -229,7 +230,13 @@ impl<B: ShareBackend> ShareBackend for Gated<B> {
         file_index: u64,
         stream: &StreamName,
     ) -> SmbResult<()> {
-        self.inner.remove_stream(path, file_index, stream).await
+        self.gates
+            .around(
+                Op::RemoveStream,
+                path,
+                self.inner.remove_stream(path, file_index, stream),
+            )
+            .await
     }
 
     async fn rename_stream(
@@ -567,6 +574,11 @@ mod tests {
                 .await
                 .map(drop),
             Op::Unlink => gated.unlink(&path(&name)).await,
+            Op::RemoveStream => {
+                gated
+                    .remove_stream(&path(&name), 0, &"s".parse().unwrap())
+                    .await
+            }
             Op::Rename => {
                 gated
                     .rename(&path(&name), &path(&format!("{name}2")), false)
@@ -589,6 +601,7 @@ mod tests {
         let ops = [
             Op::Open,
             Op::Unlink,
+            Op::RemoveStream,
             Op::Rename,
             Op::Stat,
             Op::ListDir,
@@ -602,7 +615,10 @@ mod tests {
             .enumerate()
         {
             let name = format!("n{n}");
-            files.clone().with_file(&name, b"");
+            files
+                .clone()
+                .with_file(&name, b"")
+                .with_stream(&name, "s", b"");
             let gate = if after {
                 gated.arm_after(op)
             } else {

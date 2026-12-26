@@ -19,8 +19,8 @@ use crate::dispatch::HandlerResponse;
 use crate::ea;
 use crate::error::{SmbError, SmbResult};
 use crate::files::{
-    BreakWait, CONTENT_CHANGED, Change, MAX_BREAK_WAIT, STREAM_BASE_CHANGED, STREAM_CHANGED,
-    Trigger,
+    BreakWait, CONTENT_CHANGED, Change, FileRef, MAX_BREAK_WAIT, STREAM_BASE_CHANGED,
+    STREAM_CHANGED, Trigger,
 };
 use crate::handlers::shared::{lookup_open, lookup_session_tree, restore_fixed_times};
 use crate::handlers::{Outcome, Pending};
@@ -441,12 +441,46 @@ async fn rename_attempt(
         (rename.replace || same_path(from, to, case_sensitive))
             && !same_name(from, to, case_sensitive)
     };
-    let named = open_arc.read().await.path();
-    let replaced = match named {
-        Some(from) if may_exist(&from) && share.watches.watching(to) => {
-            stored_entry(share.backend.as_ref(), to, case_sensitive).await
+    let check_source = |from: &SmbPath, file: &FileRef, is_directory: bool| {
+        if from.is_root() || file.delete_pending() {
+            return Some(Renamed::Done(Err(ntstatus::STATUS_ACCESS_DENIED)));
         }
-        _ => None,
+        if !is_directory || !share.files.open_below(from, case_sensitive) {
+            return None;
+        }
+        let start = stage == Stage::Start;
+        if let Some(wait) = share.files.break_handles_below(from, case_sensitive, start) {
+            return Some(Renamed::Wait(wait));
+        }
+        Some(Renamed::Done(Err(ntstatus::STATUS_ACCESS_DENIED)))
+    };
+    // Waiting for the writer lock first can hide a link or stream
+    // removal that holds the lock until it releases the name.
+    let named = {
+        let open = open_arc.read().await;
+        let Some(file) = open.file.as_ref() else {
+            return Renamed::Done(Err(ntstatus::STATUS_FILE_CLOSED));
+        };
+        let from = file.path();
+        if rename.replace {
+            let target = share.files.rename_target(to, file);
+            if target.closing {
+                if let Some(result) = check_source(&from, file, open.is_directory) {
+                    return result;
+                }
+                if !target.pending {
+                    return Renamed::Done(Err(ntstatus::STATUS_ACCESS_DENIED));
+                }
+                drop(open);
+                return pending_target(share.backend.as_ref(), to, target.is_directory).await;
+            }
+        }
+        from
+    };
+    let replaced = if may_exist(&named) && share.watches.watching(to) {
+        stored_entry(share.backend.as_ref(), to, case_sensitive).await
+    } else {
+        None
     };
     let _renames = share.files.rename_lock().await;
     let open = open_arc.read().await;
@@ -455,31 +489,25 @@ async fn rename_attempt(
     };
     let from = file.path();
     let is_directory = open.is_directory;
-    if from.is_root() || file.link_delete_pending(&from, case_sensitive) {
-        return Renamed::Done(Err(ntstatus::STATUS_ACCESS_DENIED));
+    if let Some(result) = check_source(&from, file, is_directory) {
+        return result;
     }
-    if is_directory && share.files.open_below(&from, case_sensitive) {
-        let start = stage == Stage::Start;
-        if let Some(wait) = share
-            .files
-            .break_handles_below(&from, case_sensitive, start)
-        {
-            return Renamed::Wait(wait);
+    if rename.replace {
+        let target = share.files.rename_target(to, file);
+        if target.pending {
+            drop(open);
+            return pending_target(share.backend.as_ref(), to, target.is_directory).await;
         }
-        return Renamed::Done(Err(ntstatus::STATUS_ACCESS_DENIED));
-    }
-    // A target that names the source itself is the same file and skips
-    // this.
-    let replaces = rename.replace && !same_path(&from, to, case_sensitive);
-    if replaces && share.files.path_is_open(to, case_sensitive) {
-        let start = stage == Stage::Start;
-        if let Some(wait) = share
-            .files
-            .break_handles_at(to, case_sensitive, file.lease_id(), start)
-        {
-            return Renamed::Wait(wait);
+        if target.open {
+            let start = stage == Stage::Start;
+            if let Some(wait) = share
+                .files
+                .break_handles_at(to, case_sensitive, file, start)
+            {
+                return Renamed::Wait(wait);
+            }
+            return Renamed::Done(Err(ntstatus::STATUS_ACCESS_DENIED));
         }
-        return Renamed::Done(Err(ntstatus::STATUS_ACCESS_DENIED));
     }
     file.break_leases(Trigger::Handle);
     let replaced = replaced.filter(|_| may_exist(&from));
@@ -520,6 +548,30 @@ async fn rename_attempt(
     Renamed::Done(result)
 }
 
+async fn file_info(backend: &dyn ShareBackend, path: &SmbPath) -> SmbResult<FileInfo> {
+    let (handle, _) = backend.open(path, OpenOptions::default()).await?;
+    let info = handle.stat().await;
+    close(handle, path).await;
+    info
+}
+
+/// A directory or read-only target takes precedence over its disposition.
+/// If unlink won the race with the probe, the rename still saw a pending link.
+async fn pending_target(backend: &dyn ShareBackend, path: &SmbPath, is_directory: bool) -> Renamed {
+    let status = if is_directory {
+        ntstatus::STATUS_ACCESS_DENIED
+    } else {
+        match file_info(backend, path).await {
+            Ok(info) if info.read_only || info.is_directory => ntstatus::STATUS_ACCESS_DENIED,
+            Ok(_) | Err(SmbError::NotFound | SmbError::PathNotFound) => {
+                ntstatus::STATUS_DELETE_PENDING
+            }
+            Err(e) => e.to_nt_status(),
+        }
+    };
+    Renamed::Done(Err(status))
+}
+
 /// An entry as its directory lists it: its name as stored, and whether it
 /// is a directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,10 +592,7 @@ async fn stored_entry(
 ) -> Option<StoredEntry> {
     let name = path.file_name()?;
     if case_sensitive {
-        let (handle, _) = backend.open(path, OpenOptions::default()).await.ok()?;
-        let info = handle.stat().await;
-        let _ = handle.close().await;
-        let info = info.ok()?;
+        let info = file_info(backend, path).await.ok()?;
         return Some(StoredEntry {
             name: name.to_string(),
             is_directory: info.is_directory,
@@ -872,13 +921,7 @@ async fn make_empty(backend: &dyn ShareBackend, path: &SmbPath, stream: &StreamN
 /// The size of the default stream of the file at `path`.
 async fn default_size(backend: &dyn ShareBackend, path: &SmbPath) -> Result<u64, u32> {
     let status = |e: SmbError| stream_error(e).to_nt_status();
-    let (file, _) = backend
-        .open(path, OpenOptions::default())
-        .await
-        .map_err(status)?;
-    let info = file.stat().await;
-    close(file, path).await;
-    Ok(info.map_err(status)?.end_of_file)
+    Ok(file_info(backend, path).await.map_err(status)?.end_of_file)
 }
 
 /// A new backend handle on `stream` of the file at `path`, the default
@@ -1106,8 +1149,7 @@ async fn truncate(open: &Open, size: u64, allocation: bool, measure: bool) -> Re
         .map_or(true, |after| after.end_of_file != before))
 }
 
-/// FileDispositionInformation (MS-FSA 2.1.5.15.3). The flag belongs to the
-/// file, so clearing it through any open keeps the file.
+/// Any open on the same link or named stream can clear its disposition.
 async fn set_disposition(open: &Open, delete: bool) -> Result<(), u32> {
     if delete {
         let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;

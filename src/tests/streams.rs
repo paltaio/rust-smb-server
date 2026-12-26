@@ -1699,6 +1699,187 @@ async fn a_stream_keeps_its_mark_for_deletion_through_a_rename() {
 }
 
 #[tokio::test]
+async fn queued_replacement_preserves_the_incoming_stream_and_path_key() {
+    let files = MemFsBackend::new()
+        .with_file("source", b"new")
+        .with_file("target", b"old");
+    queued_stream_removal(files, &["target:s"]).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+#[tokio::test]
+async fn queued_replacement_removes_the_old_stream_from_the_surviving_link() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("source"), b"new").unwrap();
+    std::fs::write(root.join("target"), b"old").unwrap();
+    std::fs::hard_link(root.join("target"), root.join("keep")).unwrap();
+    let local = crate::LocalFsBackend::new(root).unwrap();
+    if !local.capabilities().named_streams {
+        return;
+    }
+    queued_stream_removal(local, &["target:s", "keep:s"]).await;
+    assert_eq!(std::fs::read(root.join("keep")).unwrap(), b"old");
+}
+
+async fn queued_stream_removal(backend: impl ShareBackend, old_streams: &[&str]) {
+    use crate::tests::gated::{Gated, Op};
+    use crate::tests::util::path;
+
+    let files = Gated::new(backend);
+    let create = files.arm_at(Op::Open, "sibling");
+    let state = server_on(Share::new("home", files).public());
+    let share = state.find_share("home").await.unwrap();
+    let mut a = Client::new(&state).await;
+    let mut b = Client::new(&state).await;
+    let mut maker = Client::new(&state).await;
+    make(&mut a, "source:s", b"incoming").await;
+    make(&mut b, "target:s", b"outgoing").await;
+    let source = a
+        .open(Create::new("source").access(RW | DELETE, SHARE_ALL))
+        .await;
+    let stream = b
+        .open(Create::new("target:s").access(RW | DELETE, SHARE_ALL))
+        .await;
+    assert_eq!(b.set_info(stream, DISPOSITION, vec![1]).await, 0);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(make(&mut maker, "sibling", b"x"), async {
+            create.reached().await;
+            let rename = a.rename(source, "target", true);
+            tokio::pin!(rename);
+            // A second reader waits only once the rename has queued behind CREATE.
+            tokio::select! {
+                biased;
+                _ = &mut rename => panic!("rename passed CREATE"),
+                _ = share.files.names_lock() => panic!("rename did not queue"),
+                () = std::future::ready(()) => {}
+            }
+            tokio::join!(b.close(stream), async {
+                let to = path("target");
+                while share.files.path_is_open(&to, true) {
+                    tokio::task::yield_now().await;
+                }
+                create.release();
+                assert_eq!(rename.await, ntstatus::STATUS_ACCESS_DENIED);
+            });
+        });
+    })
+    .await
+    .expect("queued rename and stream removal must finish");
+
+    let old = b.open(Create::new("target")).await;
+    assert_eq!(b.read(old, 0, 3).await.unwrap(), b"old");
+    b.close(old).await;
+    for name in old_streams {
+        assert_eq!(
+            b.create(Create::new(name)).await.err(),
+            Some(ntstatus::STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+    }
+    assert_eq!(a.rename(source, "target", true).await, 0);
+    // The source open still requires delete sharing at the new name.
+    assert_eq!(
+        b.create(Create::new("target").access(READ, SHARE_READ | SHARE_WRITE))
+            .await
+            .err(),
+        Some(ntstatus::STATUS_SHARING_VIOLATION)
+    );
+    let incoming = b.open(Create::new("target:s")).await;
+    assert_eq!(b.read(incoming, 0, 8).await.unwrap(), b"incoming");
+    b.close(incoming).await;
+    a.close(source).await;
+}
+
+#[tokio::test]
+async fn replacement_is_denied_while_stream_removal_holds_the_rename_lock() {
+    use crate::tests::gated::{Gated, Op};
+
+    let files = Gated::new(MemFsBackend::new().with_file("source", b"new"));
+    let removal = files.arm_at(Op::RemoveStream, "target");
+    let state = server_on(Share::new("home", files).public());
+    let mut a = Client::new(&state).await;
+    let mut b = Client::new(&state).await;
+    let source = a
+        .open(Create::new("source").access(DELETE, SHARE_ALL))
+        .await;
+    let stream = b
+        .open(
+            Create::new("target:s")
+                .access(RW | DELETE, SHARE_ALL)
+                .disposition(FILE_CREATE)
+                .options(FILE_DELETE_ON_CLOSE),
+        )
+        .await;
+    tokio::join!(b.close(stream), async {
+        removal.reached().await;
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            a.rename(source, "target", true),
+        )
+        .await
+        .expect("rename must return while remove_stream is blocked");
+        assert_eq!(status, ntstatus::STATUS_ACCESS_DENIED);
+        removal.release();
+    });
+    assert_eq!(a.rename(source, "target", true).await, 0);
+    a.close(source).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "localfs"))]
+#[tokio::test]
+async fn closing_a_stream_removes_it_through_the_surviving_hard_link() {
+    use crate::tests::gated::{Gated, Op};
+    use crate::tests::util::path;
+
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("a"), b"data").unwrap();
+    std::fs::hard_link(root.join("a"), root.join("b")).unwrap();
+    let local = crate::LocalFsBackend::new(root).unwrap();
+    if !local.capabilities().named_streams {
+        return;
+    }
+    let files = Gated::new(local);
+    let unlink = files.arm_at(Op::Unlink, "a");
+    let state = server_on(Share::new("home", files).public());
+    let share = state.find_share("home").await.unwrap();
+    let mut a = Client::new(&state).await;
+    let mut b = Client::new(&state).await;
+    let link = a
+        .open(Create::new("a").access(DELETE | READ, SHARE_ALL))
+        .await;
+    let stream = b
+        .open(
+            Create::new("b:s")
+                .access(DELETE | RW, SHARE_ALL)
+                .disposition(FILE_CREATE),
+        )
+        .await;
+    assert_eq!(b.write(stream, 0, b"stream").await, 0);
+    assert_eq!(a.set_info(link, DISPOSITION, vec![1]).await, 0);
+    assert_eq!(b.set_info(stream, DISPOSITION, vec![1]).await, 0);
+
+    tokio::join!(a.close(link), async {
+        unlink.reached().await;
+        let base = path("b");
+        assert!(share.files.path_is_open(&base, true));
+        tokio::join!(b.close(stream), async {
+            while share.files.path_is_open(&base, true) {
+                tokio::task::yield_now().await;
+            }
+            unlink.release();
+        });
+    });
+    assert!(!root.join("a").exists());
+    assert_eq!(std::fs::read(root.join("b")).unwrap(), b"data");
+    assert_eq!(
+        b.create(Create::new("b:s")).await.err(),
+        Some(ntstatus::STATUS_OBJECT_NAME_NOT_FOUND)
+    );
+}
+
+#[tokio::test]
 async fn a_file_keeps_its_streams_pending_removal_through_a_rename() {
     let files = MemFsBackend::new();
     let state = server(&files).await;

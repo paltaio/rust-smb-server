@@ -513,7 +513,7 @@ impl Spec {
 /// One connection to the share `home` of a server over a backend.
 pub(super) struct Smb {
     peer: Peer,
-    state: Arc<ServerState>,
+    pub(super) state: Arc<ServerState>,
     /// The opens that are not closed.
     opened: Vec<FileId>,
     /// How many tasks that record closed files the backend is running.
@@ -534,6 +534,15 @@ impl Smb {
             state,
             opened: Vec::new(),
             saves,
+        }
+    }
+
+    pub(super) async fn another_connection(&self) -> Self {
+        Smb {
+            peer: Peer::new(&self.state, false).await,
+            state: Arc::clone(&self.state),
+            opened: Vec::new(),
+            saves: self.saves.clone(),
         }
     }
 

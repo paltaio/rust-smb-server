@@ -364,6 +364,85 @@ async fn a_directory_rename_waits_for_handle_caching_below_it_to_be_given_up() {
 }
 
 #[tokio::test]
+async fn an_open_child_blocks_a_directory_rename_over_a_closing_target() {
+    rename_over_closing_target(false).await;
+}
+
+#[tokio::test]
+async fn a_directory_rename_over_a_closing_target_breaks_the_child_lease() {
+    rename_over_closing_target(true).await;
+}
+
+async fn rename_over_closing_target(leased: bool) {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::write(root.join("d").join("child"), b"data").unwrap();
+    std::fs::write(root.join("target"), b"old").unwrap();
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            unlink_gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut a = server.client().await;
+    let mut b = server.client().await;
+    let mut closer = server.client().await;
+    let child = if leased {
+        hold_rh(&mut a, "d\\child", KEY_A, SHARE_ALL).await
+    } else {
+        a.open("d\\child", FILE_READ_DATA, SHARE_ALL).await.unwrap()
+    };
+    let dir = b
+        .open_with_options("d", DELETE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    let target = closer
+        .open_with_options(
+            "target",
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_DELETE_ON_CLOSE,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        tokio::join!(closer.close(target), async {
+            counters.unlink_started.notified().await;
+            let mid = b
+                .send_no_wait(Command::SetInfo, &rename_body(dir, "target", true))
+                .await;
+            if leased {
+                let frame = b.next_frame().await;
+                assert_eq!(status(&frame), ntstatus::STATUS_PENDING);
+                let notice = a.next_break(WAIT).await.expect("child lease break");
+                assert_break(&notice, KEY_A, RH, R);
+                assert_eq!(ack(&mut a, KEY_A, R).await, (0, Some(R)));
+            }
+            assert_eq!(
+                b.recv(mid, Command::SetInfo).await.0,
+                ntstatus::STATUS_ACCESS_DENIED
+            );
+            a.close(child).await;
+            assert_eq!(
+                b.rename(dir, "target", true).await,
+                ntstatus::STATUS_DELETE_PENDING
+            );
+            counters.unlink_gate.as_ref().unwrap().add_permits(1);
+        });
+    })
+    .await
+    .expect("rename must finish while the target unlink is blocked");
+    b.close(dir).await;
+    assert!(!root.join("target").exists());
+    assert_eq!(
+        std::fs::read(root.join("d").join("child")).unwrap(),
+        b"data"
+    );
+}
+
+#[tokio::test]
 async fn renaming_the_share_root_is_refused_without_breaking_leases() {
     let (server, _td) = server().await;
     let mut a = server.client().await;

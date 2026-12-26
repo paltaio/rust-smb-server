@@ -615,6 +615,15 @@ impl Client {
         self.set_info_raw(file_id, 1, class, buffer).await
     }
 
+    pub async fn rename(&mut self, file: FileId, to: &str, replace: bool) -> u32 {
+        let name = utf16le(to);
+        let mut buf = vec![0u8; 16];
+        buf[0] = u8::from(replace);
+        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&name);
+        self.set_info(file, FILE_RENAME_INFORMATION, buf).await
+    }
+
     pub async fn set_delete(&mut self, file_id: FileId, delete: bool) -> u32 {
         self.set_info(file_id, FILE_DISPOSITION_INFORMATION, vec![delete.into()])
             .await
@@ -834,6 +843,9 @@ pub async fn encrypted(root: &Path) -> smb_server::EncryptedBackend<LocalFsBacke
 #[derive(Default)]
 pub struct Counters {
     pub opens: AtomicUsize,
+    pub open_attempts: AtomicUsize,
+    pub capability_checks: AtomicUsize,
+    pub renames: AtomicUsize,
     pub closes: AtomicUsize,
     pub flushes: AtomicUsize,
     pub stats: AtomicUsize,
@@ -843,6 +855,9 @@ pub struct Counters {
     pub open_gate: Option<Semaphore>,
     /// When set, every read waits for a permit.
     pub read_gate: Option<Semaphore>,
+    pub unlink_started: tokio::sync::Notify,
+    pub unlink_gate: Option<Semaphore>,
+    pub rename_gate: Option<Semaphore>,
     /// Writes that have reached the backend.
     pub writes: AtomicUsize,
     /// When set, every write waits for a permit.
@@ -879,6 +894,7 @@ impl ShareBackend for Probe {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.counters.open_attempts.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = &self.counters.open_gate {
             gate.acquire().await.expect("gate").forget();
         }
@@ -895,11 +911,26 @@ impl ShareBackend for Probe {
         self.inner.unlink(path).await
     }
 
+    async fn unlink_open(&self, path: &SmbPath, file_index: u64) -> SmbResult<()> {
+        if let Some(gate) = &self.counters.unlink_gate {
+            self.counters.unlink_started.notify_one();
+            gate.acquire().await.expect("gate").forget();
+        }
+        self.inner.unlink_open(path, file_index).await
+    }
+
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
+        self.counters.renames.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.counters.rename_gate {
+            gate.acquire().await.expect("gate").forget();
+        }
         self.inner.rename(from, to, replace_if_exists).await
     }
 
     fn capabilities(&self) -> BackendCapabilities {
+        self.counters
+            .capability_checks
+            .fetch_add(1, Ordering::SeqCst);
         self.inner.capabilities()
     }
 }

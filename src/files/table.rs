@@ -111,7 +111,7 @@ static NEXT_LEASE_SERIAL: AtomicU64 = AtomicU64::new(1);
 /// Source of [`Breaking::seq`].
 static NEXT_BREAK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Every file on one share that has an open.
+/// Files on one share with opens or a removal in progress.
 #[derive(Default)]
 pub(crate) struct FileTable {
     files: Mutex<HashMap<FileKey, Arc<FileNode>>>,
@@ -126,6 +126,26 @@ pub(super) struct FileNode {
     eas: tokio::sync::Mutex<()>,
 }
 
+struct PendingLink {
+    path: SmbPath,
+    /// The last open owns the removal, even if a parent directory moves.
+    closing: Option<u64>,
+}
+
+struct PendingStream {
+    name: StreamName,
+    /// The last stream open's link can differ from the file's first name.
+    closing_path: Option<SmbPath>,
+}
+
+#[derive(Default)]
+pub(crate) struct RenameTarget {
+    pub open: bool,
+    pub pending: bool,
+    pub closing: bool,
+    pub is_directory: bool,
+}
+
 struct FileState {
     /// The node holding this state.
     me: Weak<FileNode>,
@@ -134,12 +154,11 @@ struct FileState {
     name: SmbPath,
     is_directory: bool,
     opens: Vec<OpenEntry>,
-    /// The name to remove once the last open closes, while the file is
-    /// delete-pending.
-    delete_pending: Option<SmbPath>,
+    case_sensitive: bool,
+    pending_links: Vec<PendingLink>,
     /// Named streams marked for deletion, each removed once the last open
     /// on it closes (MS-FSA Stream.IsDeleted).
-    deleted_streams: Vec<StreamName>,
+    deleted_streams: Vec<PendingStream>,
     locks: Vec<RangeLock>,
     /// Leases held by the opens, one per LeaseId.
     leases: Vec<FileLease>,
@@ -444,22 +463,20 @@ impl FileNode {
 }
 
 impl FileState {
-    /// MS-FSA 2.1.5.1: a delete-pending file, or a named stream marked for
-    /// deletion, opens for nobody; otherwise the sharing checks of
-    /// 2.1.5.1.2.1 and 2.1.5.1.2.2 run against every open on the file for
-    /// an open on `stream`. Waiting CREATEs and the open `except` take no
-    /// part.
+    /// A pending link or stream refuses new opens. Sharing checks still
+    /// cover the whole file, except waiting CREATEs and the open `except`.
     ///
     /// A supersede also fails while an open of a named stream does not
     /// share delete access; an overwrite does not.
     fn admit(
         &self,
+        path: &SmbPath,
         sharing: Sharing,
         stream: Option<&StreamName>,
         supersede: bool,
         except: Option<u64>,
     ) -> Result<(), u32> {
-        if self.delete_pending.is_some() || stream.is_some_and(|s| self.stream_deleted(s)) {
+        if self.link_deleted(path) || stream.is_some_and(|s| self.stream_deleted(s)) {
             return Err(ntstatus::STATUS_DELETE_PENDING);
         }
         let blocks_supersede = |e: &OpenEntry| {
@@ -478,9 +495,84 @@ impl FileState {
         Ok(())
     }
 
+    fn open_at(&self, path: &SmbPath, case_sensitive: bool) -> bool {
+        self.opens
+            .iter()
+            .any(|entry| same_path(&entry.path, path, case_sensitive))
+    }
+
+    fn pending_link(&self, path: &SmbPath, case_sensitive: bool) -> Option<&PendingLink> {
+        self.pending_links
+            .iter()
+            .find(|link| same_path(&link.path, path, case_sensitive))
+    }
+
+    fn link_deleted(&self, path: &SmbPath) -> bool {
+        self.pending_link(path, self.case_sensitive).is_some()
+    }
+
+    fn mark_link(&mut self, path: SmbPath) {
+        if !self.link_deleted(&path) {
+            self.pending_links.push(PendingLink {
+                path,
+                closing: None,
+            });
+        }
+    }
+
+    fn rename_links(&mut self, from: &SmbPath, to: &SmbPath, case_sensitive: bool) {
+        let mut moved = false;
+        for link in &mut self.pending_links {
+            if let Some(path) = rebase(&link.path, from, to, case_sensitive) {
+                link.path = path;
+                moved = true;
+            }
+        }
+        if moved && self.pending_links.len() > 1 {
+            // Both hard links can be marked while the backend renames one
+            // over the other. Only one close can own the resulting link.
+            self.pending_links
+                .sort_by_cached_key(|link| path_key(&link.path, case_sensitive));
+            self.pending_links.dedup_by(|duplicate, kept| {
+                if !same_path(&duplicate.path, &kept.path, case_sensitive) {
+                    return false;
+                }
+                kept.closing = kept.closing.or(duplicate.closing);
+                true
+            });
+        }
+    }
+
+    /// A rename over a sibling hard link can bring opens to the link
+    /// while the last close waits. Leave its mark for their last close.
+    fn closing_link(&mut self, owner: u64) -> Option<usize> {
+        let at = self
+            .pending_links
+            .iter()
+            .position(|link| link.closing == Some(owner))?;
+        if self.open_at(&self.pending_links[at].path, self.case_sensitive) {
+            self.pending_links[at].closing = None;
+            return None;
+        }
+        Some(at)
+    }
+
+    fn unused(&self) -> bool {
+        self.opens.is_empty() && self.pending_links.is_empty() && self.deleted_streams.is_empty()
+    }
+
     /// Whether the named stream `stream` is marked for deletion.
     fn stream_deleted(&self, stream: &StreamName) -> bool {
-        self.deleted_streams.iter().any(|s| s.matches(stream))
+        self.deleted_streams.iter().any(|s| s.name.matches(stream))
+    }
+
+    fn mark_stream(&mut self, name: StreamName) {
+        if !self.stream_deleted(&name) {
+            self.deleted_streams.push(PendingStream {
+                name,
+                closing_path: None,
+            });
+        }
     }
 
     /// Whether an open is on the named stream `stream`.
@@ -765,13 +857,11 @@ impl FileTable {
     }
 
     /// True if an open on the share currently has `path` as its name.
+    #[cfg(test)]
     pub(crate) fn path_is_open(&self, path: &SmbPath, case_sensitive: bool) -> bool {
-        self.files().values().any(|node| {
-            node.state()
-                .opens
-                .iter()
-                .any(|e| same_path(&e.path, path, case_sensitive))
-        })
+        self.files()
+            .values()
+            .any(|node| node.state().open_at(path, case_sensitive))
     }
 
     /// For each of `paths`, whether an open on the share that may write
@@ -797,18 +887,34 @@ impl FileTable {
             .collect()
     }
 
-    /// True if the file named `path` is delete-pending.
     pub(crate) fn delete_pending_at(&self, path: &SmbPath, case_sensitive: bool) -> bool {
-        self.files().values().any(|node| {
+        self.files()
+            .values()
+            .any(|node| node.state().pending_link(path, case_sensitive).is_some())
+    }
+
+    /// Check opens and pending removals together. CLOSE can move a link
+    /// from one to the other without taking the rename lock.
+    pub(crate) fn rename_target(&self, path: &SmbPath, source: &FileRef) -> RenameTarget {
+        let mut target = RenameTarget::default();
+        for node in self.files().values().filter(|node| !source.is_on(node)) {
             let state = node.state();
-            state.delete_pending.as_ref().is_some_and(|pending| {
-                same_path(pending, path, case_sensitive)
-                    || state
-                        .opens
-                        .iter()
-                        .any(|e| same_path(&e.path, path, case_sensitive))
-            })
-        })
+            let pending = state.pending_link(path, state.case_sensitive);
+            // A stream removal still needs its base name, but only a
+            // pending link makes that name delete-pending.
+            let closing_stream = state.deleted_streams.iter().any(|stream| {
+                stream
+                    .closing_path
+                    .as_ref()
+                    .is_some_and(|base| same_path(base, path, state.case_sensitive))
+            });
+            let open = closing_stream || state.open_at(path, state.case_sensitive);
+            target.open |= open;
+            target.pending |= pending.is_some();
+            target.closing |= closing_stream || pending.is_some_and(|link| link.closing.is_some());
+            target.is_directory |= state.is_directory && (open || pending.is_some());
+        }
+        target
     }
 
     /// Whether the file `info` describes, reached through `path`, has an
@@ -835,30 +941,25 @@ impl FileTable {
             return false;
         };
         let state = node.state();
-        state.delete_pending.is_some() || state.stream_deleted(stream)
+        state.pending_link(path, case_sensitive).is_some() || state.stream_deleted(stream)
     }
 
-    /// Breaks the handle caching of the leases on the file open as `path`,
-    /// all but `exempt` (MS-FSA 2.1.4.12, SET_INFORMATION rename), when
-    /// `start`. Returns a wait for the break to complete while one is in
-    /// progress.
+    /// Breaks handle caching on distinct files open at the target when
+    /// `start`. Returns a wait while a break is in progress.
     pub(crate) fn break_handles_at(
         &self,
         path: &SmbPath,
         case_sensitive: bool,
-        exempt: Option<LeaseId>,
+        source: &FileRef,
         start: bool,
     ) -> Option<BreakWait> {
+        let exempt = source.lease_id();
         let mut all = Vec::new();
         let mut wait = None;
         let files = self.files();
-        for node in files.values() {
+        for node in files.values().filter(|node| !source.is_on(node)) {
             let mut state = node.state();
-            if !state
-                .opens
-                .iter()
-                .any(|e| same_path(&e.path, path, case_sensitive))
-            {
+            if !state.open_at(path, case_sensitive) {
                 continue;
             }
             let waits = if start {
@@ -950,20 +1051,19 @@ impl FileTable {
                     entry.path = path;
                 }
             }
-            if let Some(path) = state
-                .delete_pending
-                .as_ref()
-                .and_then(|p| rebase(p, from, to, case_sensitive))
-            {
-                state.delete_pending = Some(path);
+            state.rename_links(from, to, case_sensitive);
+            for stream in &mut state.deleted_streams {
+                if let Some(base) = &mut stream.closing_path
+                    && let Some(path) = rebase(base, from, to, case_sensitive)
+                {
+                    *base = path;
+                }
             }
             if let Some(path) = rebase(&state.name, from, to, case_sensitive) {
                 state.name = path;
             }
-            if matches!(state.key, FileKey::Path(_))
-                && let Some(entry) = state.opens.first()
-            {
-                let key = FileKey::Path(path_key(&entry.path, case_sensitive));
+            if matches!(state.key, FileKey::Path(_)) {
+                let key = FileKey::Path(path_key(&state.name, case_sensitive));
                 if key != state.key {
                     rekeyed.push((state.key.clone(), key));
                 }
@@ -1022,7 +1122,8 @@ impl FileRef {
                         name: path.clone(),
                         is_directory: info.is_directory,
                         opens: Vec::new(),
-                        delete_pending: None,
+                        case_sensitive,
+                        pending_links: Vec::new(),
                         deleted_streams: Vec::new(),
                         locks: Vec::new(),
                         leases: Vec::new(),
@@ -1034,7 +1135,9 @@ impl FileRef {
             })
             .clone();
         let mut state = node.state();
-        if let Err(status) = state.admit(req.sharing, req.stream.as_ref(), req.supersede, None) {
+        if let Err(status) =
+            state.admit(path, req.sharing, req.stream.as_ref(), req.supersede, None)
+        {
             let mut wait = None;
             let mut notices = Notices::default();
             // MS-FSA 2.1.5.1.2: a violation breaks the handle caching of
@@ -1107,7 +1210,13 @@ impl FileRef {
         if state.write_break_pending(lease, On::Stream(stream.as_ref())) {
             return Ok(Some(state.wait()));
         }
-        state.admit(sharing, stream.as_ref(), supersede, Some(self.id))?;
+        state.admit(
+            &entry.path,
+            sharing,
+            stream.as_ref(),
+            supersede,
+            Some(self.id),
+        )?;
         if let Some(entry) = state.opens.iter_mut().find(|e| e.id == self.id) {
             entry.waiting = false;
         }
@@ -1170,7 +1279,10 @@ impl FileRef {
             opens: &opens,
             leases: &leases,
             has_locks: state.locks.iter().any(|l| here(&l.stream)),
-            delete_pending: state.delete_pending.is_some() || deleted,
+            delete_pending: state
+                .entry(self.id)
+                .is_some_and(|e| state.link_deleted(&e.path))
+                || deleted,
         };
         let existing = state.leases.iter().position(|l| l.id == req.id);
         let current = existing.map(|at| Current {
@@ -1343,7 +1455,7 @@ impl FileRef {
     }
 
     /// The lease this open holds.
-    pub(crate) fn lease_id(&self) -> Option<LeaseId> {
+    fn lease_id(&self) -> Option<LeaseId> {
         self.node.state().entry(self.id).and_then(|e| e.lease)
     }
 
@@ -1386,18 +1498,11 @@ impl FileRef {
         file_index != 0 && self.node.state().key == FileKey::Index(file_index)
     }
 
-    /// Whether the file is delete-pending (MS-FSA Link.IsDeleted).
-    #[cfg(test)]
     pub(crate) fn delete_pending(&self) -> bool {
-        self.node.state().delete_pending.is_some()
-    }
-
-    pub(crate) fn link_delete_pending(&self, path: &SmbPath, case_sensitive: bool) -> bool {
-        self.node
-            .state()
-            .delete_pending
-            .as_ref()
-            .is_some_and(|pending| same_path(pending, path, case_sensitive))
+        let state = self.node.state();
+        state
+            .entry(self.id)
+            .is_some_and(|entry| state.link_deleted(&entry.path))
     }
 
     pub(crate) fn is_directory(&self) -> bool {
@@ -1421,15 +1526,16 @@ impl FileRef {
         self.node.eas.lock().await
     }
 
-    /// Whether the stream this open is on is marked for deletion: the
-    /// file for an open on its default stream or directory, the named
-    /// stream for an open on one (MS-FSA Stream.IsDeleted).
+    /// An open on a named stream reports its stream's disposition.
+    /// Other opens report the disposition of their link.
     pub(crate) fn stream_delete_pending(&self) -> bool {
         let state = self.node.state();
-        match state.entry(self.id).and_then(|e| e.stream.as_ref()) {
-            Some(stream) => state.stream_deleted(stream),
-            None => state.delete_pending.is_some(),
-        }
+        state
+            .entry(self.id)
+            .is_some_and(|entry| match &entry.stream {
+                Some(stream) => state.stream_deleted(stream),
+                None => state.link_deleted(&entry.path),
+            })
     }
 
     /// The named stream this open is on, under its current name; `None`
@@ -1517,9 +1623,9 @@ impl FileRef {
             }
             if let Some(from) = from {
                 let marked = state.stream_deleted(from);
-                state.deleted_streams.retain(|s| !s.matches(from));
+                state.deleted_streams.retain(|s| !s.name.matches(from));
                 if let Some(to) = to.filter(|_| marked) {
-                    state.deleted_streams.push(to.clone());
+                    state.mark_stream(to.clone());
                 }
             }
             let mut notices = Notices::default();
@@ -1541,11 +1647,8 @@ impl FileRef {
         drop(notices);
     }
 
-    /// Sets or clears the delete-pending flag of the stream this open is on
-    /// (MS-FSA 2.1.5.15.3). On the default stream or the directory that is
-    /// the file's flag: the file is removed under this open's name when its
-    /// last open closes. A named stream is removed when the last open on it
-    /// closes.
+    /// Marks or clears this open's link or named stream. Its last close
+    /// removes it.
     ///
     /// Marking the file or the stream breaks the handle caching of the
     /// leases on the stream this open is on, all but this open's, under the
@@ -1562,25 +1665,28 @@ impl FileRef {
             let (lease, path, stream) = (entry.lease, entry.path.clone(), entry.stream.clone());
             match stream {
                 Some(stream) => {
-                    state.deleted_streams.retain(|s| !s.matches(&stream));
                     if delete {
                         let notices = state
                             .break_for(Trigger::Handle, lease, On::Stream(Some(&stream)))
                             .0;
-                        state.deleted_streams.push(stream);
+                        state.mark_stream(stream);
                         notices
                     } else {
+                        state.deleted_streams.retain(|s| !s.name.matches(&stream));
                         Notices::default()
                     }
                 }
                 None if delete => {
-                    state.delete_pending = Some(path);
+                    state.mark_link(path);
                     let mut notices = state.break_for(Trigger::Handle, lease, On::Stream(None)).0;
                     notices.close(state.doom_kept_on_streams(true));
                     notices
                 }
                 None => {
-                    state.delete_pending = None;
+                    let case_sensitive = state.case_sensitive;
+                    state
+                        .pending_links
+                        .retain(|link| !same_path(&link.path, &path, case_sensitive));
                     Notices::default()
                 }
             }
@@ -1603,9 +1709,7 @@ impl FileRef {
                     .break_for(Trigger::Handle, None, On::Stream(Some(&stream)))
                     .0,
             );
-            if !state.stream_deleted(&stream) {
-                state.deleted_streams.push(stream.clone());
-            }
+            state.mark_stream(stream.clone());
             if !state.stream_open(&stream) {
                 unopened.push(stream);
             }
@@ -1640,7 +1744,7 @@ impl FileRef {
         let mut state = self.node.state();
         state
             .deleted_streams
-            .retain(|d| !streams.iter().any(|s| s.matches(d)));
+            .retain(|d| !streams.iter().any(|s| s.matches(&d.name)));
     }
 
     /// Takes a byte-range lock for this open (MS-FSA 2.1.5.8). Fails with
@@ -1742,11 +1846,8 @@ impl FileRef {
         Ok(())
     }
 
-    /// Removes the open and its byte-range locks from the table (MS-FSA
-    /// 2.1.5.5). With `delete_on_close` the file becomes delete-pending.
-    /// When that leaves a delete-pending file with no opens, returns the
-    /// removal still to be done; until that is dropped, the file opens for
-    /// nobody.
+    /// Releases the open and its locks. A marked link or stream remains
+    /// reserved from its last close until the removal finishes.
     pub(crate) fn release(mut self, delete_on_close: bool) -> Option<PendingDelete> {
         self.detach(delete_on_close)
     }
@@ -1789,37 +1890,47 @@ impl FileRef {
         let entry = entry?;
         if delete_on_close {
             match &entry.stream {
-                Some(stream) if !state.stream_deleted(stream) => {
-                    state.deleted_streams.push(stream.clone());
-                }
-                Some(_) => {}
+                Some(stream) => state.mark_stream(stream.clone()),
                 None => {
-                    state.delete_pending = Some(entry.path.clone());
+                    state.mark_link(entry.path.clone());
                     doomed.close(state.doom_kept_on_streams(true));
                 }
             }
         }
-        let is_directory = state.is_directory;
-        let pending = |path, stream| PendingDelete {
-            share: Arc::clone(&self.share),
-            node: Arc::clone(&self.node),
-            path,
-            stream,
-            is_directory,
+        let case_sensitive = state.case_sensitive;
+        let link = if !state.pending_links.is_empty()
+            && !state.open_at(&entry.path, case_sensitive)
+            && let Some(link) = state.pending_links.iter_mut().find(|link| {
+                link.closing.is_none() && same_path(&link.path, &entry.path, case_sensitive)
+            }) {
+            link.closing = Some(entry.id);
+            Some(entry.id)
+        } else {
+            None
         };
-        if state.opens.is_empty()
-            && let Some(path) = state.delete_pending.clone()
-        {
-            return Some(pending(path, None));
-        }
-        if let Some(stream) = entry.stream
-            && state.stream_deleted(&stream)
+        let stream = if let Some(stream) = entry.stream
+            && !state.deleted_streams.is_empty()
             && !state.stream_open(&stream)
+            && let Some(mark) = state
+                .deleted_streams
+                .iter_mut()
+                .find(|s| s.name.matches(&stream))
         {
-            return Some(pending(entry.path, Some(stream)));
+            mark.closing_path = Some(entry.path);
+            Some(stream)
+        } else {
+            None
+        };
+        if link.is_some() || stream.is_some() {
+            return Some(PendingDelete {
+                share: Arc::clone(&self.share),
+                node: Arc::clone(&self.node),
+                link,
+                stream,
+                is_directory: state.is_directory,
+            });
         }
-        // A stream removal still running keeps the node until it is done.
-        if !state.opens.is_empty() || !state.deleted_streams.is_empty() {
+        if !state.unused() {
             return None;
         }
         let key = state.key.clone();
@@ -1855,14 +1966,12 @@ fn remove_node(files: &mut HashMap<FileKey, Arc<FileNode>>, key: &FileKey, node:
     }
 }
 
-/// A delete-pending file whose last open has closed, or a named stream
-/// marked for deletion whose last open has closed. Dropping it frees the
-/// name, or the stream, in the table, whether or not the removal ran.
+/// A last close can retire both a link and a named stream. Dropping
+/// the removal releases only the marks owned by this close.
 pub(crate) struct PendingDelete {
     share: Arc<ShareBindings>,
     node: Arc<FileNode>,
-    path: SmbPath,
-    /// The named stream to remove; `None` to remove the file.
+    link: Option<u64>,
     stream: Option<StreamName>,
     is_directory: bool,
 }
@@ -1870,7 +1979,25 @@ pub(crate) struct PendingDelete {
 impl PendingDelete {
     /// Whether this removes a named stream, not the file.
     pub(crate) fn is_stream(&self) -> bool {
-        self.stream.is_some()
+        self.link.is_none()
+    }
+
+    fn stream_target(&self, stream: &StreamName) -> Option<(SmbPath, u64)> {
+        let state = self.node.state();
+        if state.stream_open(stream) {
+            return None;
+        }
+        let mark = state
+            .deleted_streams
+            .iter()
+            .find(|s| s.name.matches(stream))?;
+        Some((mark.closing_path.clone()?, state.key.file_index()))
+    }
+
+    fn link_target(&self) -> Option<(SmbPath, u64)> {
+        let mut state = self.node.state();
+        let at = state.closing_link(self.link?)?;
+        Some((state.pending_links[at].path.clone(), state.key.file_index()))
     }
 
     /// Removes the file from the share, reports the removal to the share's
@@ -1879,37 +2006,26 @@ impl PendingDelete {
     /// directory that gained entries stays (MS-FSA 2.1.5.5). A named
     /// stream is removed from the file its opens are on.
     pub(crate) async fn run(self) {
-        if let Some(stream) = self.stream.clone() {
+        if let Some(stream) = &self.stream {
             // No CREATE runs until the mark is cleared, so none can make the
             // stream again in between, and no rename moves the file.
             let share = Arc::clone(&self.share);
             let _renames = share.files.rename_lock().await;
-            let (path, file_index) = {
-                let state = self.node.state();
-                (state.name.clone(), state.key.file_index())
-            };
-            if let Err(e) = share
-                .backend
-                .remove_stream(&path, file_index, &stream)
-                .await
+            if let Some((path, file_index)) = self.stream_target(stream)
+                && let Err(e) = share.backend.remove_stream(&path, file_index, stream).await
             {
                 let e = stream_error(e);
                 debug!(error = %e, path = %path, stream = ?stream.as_str(), "stream removal failed");
             }
-            drop(self);
-            return;
+            if self.is_stream() {
+                drop(self);
+                return;
+            }
         }
-        let _names = self.share.files.names_lock().await;
-        // A rename that ran while this waited moved the name.
-        let (path, file_index) = {
-            let state = self.node.state();
-            (
-                state
-                    .delete_pending
-                    .clone()
-                    .unwrap_or_else(|| self.path.clone()),
-                state.key.file_index(),
-            )
+        let share = Arc::clone(&self.share);
+        let _names = share.files.names_lock().await;
+        let Some((path, file_index)) = self.link_target() else {
+            return;
         };
         let filter = if self.is_directory {
             FILE_NOTIFY_CHANGE_DIR_NAME
@@ -1931,6 +2047,8 @@ impl PendingDelete {
             }
             Err(e) => warn!(error = %e, path = %path, "delete-on-close failed"),
         }
+        // Free the name before a waiting rename can reuse its path key.
+        drop(self);
     }
 }
 
@@ -1938,14 +2056,21 @@ impl Drop for PendingDelete {
     fn drop(&mut self) {
         let mut files = self.share.files.files();
         let mut state = self.node.state();
-        if let Some(stream) = &self.stream {
-            state.deleted_streams.retain(|s| !s.matches(stream));
-            if !state.opens.is_empty()
-                || state.delete_pending.is_some()
-                || !state.deleted_streams.is_empty()
-            {
-                return;
+        if let Some(stream) = &self.stream
+            && !state.stream_open(stream)
+        {
+            state.deleted_streams.retain(|s| !s.name.matches(stream));
+        }
+        if let Some(id) = self.link
+            && let Some(at) = state.closing_link(id)
+        {
+            state.pending_links.remove(at);
+            if let Some(entry) = state.opens.first() {
+                state.name = entry.path.clone();
             }
+        }
+        if !state.unused() {
+            return;
         }
         let key = state.key.clone();
         drop(state);
@@ -2124,7 +2249,7 @@ mod tests {
         );
         assert!(a.release(false).is_none());
         let pending = b.release(false).expect("last close removes the file");
-        assert_eq!(pending.path, p("f"));
+        assert_eq!(pending.link_target(), Some((p("f"), 7)));
         assert_eq!(
             open(&s, "f", FILE_READ_DATA, ALL).err(),
             Some(ntstatus::STATUS_DELETE_PENDING)
@@ -2142,6 +2267,148 @@ mod tests {
         drop(pending.run());
         assert!(s.files.files().is_empty());
         assert!(open(&s, "f", FILE_READ_DATA, ALL).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_delete_waiting_for_a_rename_frees_the_name() {
+        let s = share();
+        let path = p("d\\f");
+        let open = FileRef::register(&s, &info(0), &path, Sharing::default().into())
+            .unwrap()
+            .0;
+        let _rename = s.files.rename_lock().await;
+        let pending = open.release(true).unwrap();
+        let mut removal = Box::pin(pending.run());
+        tokio::select! {
+            biased;
+            () = &mut removal => panic!("delete passed the rename lock"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(!s.files.path_is_open(&path, false));
+        assert!(!s.files.open_below(&p("d"), false));
+        assert!(s.files.delete_pending_at(&path, false));
+        drop(removal);
+        assert!(s.files.files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_link_removal_keeps_the_mark_for_a_renamed_open() {
+        let s = share();
+        let source = open(&s, "source", DELETE, ALL).unwrap();
+        let target = open(&s, "target", DELETE, ALL).unwrap();
+        let _rename = s.files.rename_lock().await;
+        let pending = target.release(true).unwrap();
+        s.files.rename_paths(&p("source"), &p("target"), false);
+        drop(pending);
+        assert!(source.delete_pending());
+        let last = source.release(false).expect("last close owns the removal");
+        drop(last);
+        assert!(s.files.files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_renamed_open_can_clear_the_mark_before_unlink_resumes() {
+        let files = MemFsBackend::new().with_file("target", b"data");
+        let s = share_on(files.clone());
+        let source = open(&s, "source", DELETE, ALL).unwrap();
+        let target = open(&s, "target", DELETE, ALL).unwrap();
+        let guard = s.files.rename_lock().await;
+        let pending = target.release(true).unwrap();
+        s.files.rename_paths(&p("source"), &p("target"), false);
+        source.set_delete_pending(false);
+        assert!(!source.delete_pending());
+        drop(guard);
+        pending.run().await;
+        assert!(source.release(false).is_none());
+        assert_eq!(files.contents("target").unwrap(), b"data");
+        assert!(s.files.files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn merged_link_marks_leave_one_removal_for_the_last_close() {
+        let files = MemFsBackend::new().with_file("B", b"data");
+        let s = share_on(files.clone());
+        let source = open(&s, "a", DELETE, ALL).unwrap();
+        let target = open(&s, "B", DELETE, ALL).unwrap();
+        target.set_delete_pending(true);
+        let guard = s.files.rename_lock().await;
+        source.set_delete_pending(true);
+        s.files.rename_paths(&p("a"), &p("b"), false);
+        drop(guard);
+        assert!(target.release(false).is_none());
+        source.release(false).unwrap().run().await;
+        assert!(files.contents("B").is_none());
+        assert!(s.files.files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_superseded_link_removal_cannot_clear_the_surviving_mark() {
+        let files = MemFsBackend::new().with_file("b", b"data");
+        let s = share_on(files.clone());
+        let source = open(&s, "a", DELETE, ALL).unwrap();
+        let target = open(&s, "b", DELETE, ALL).unwrap();
+        let guard = s.files.rename_lock().await;
+        let first = target.release(true).unwrap();
+        let second = source.release(true).unwrap();
+        s.files.rename_paths(&p("a"), &p("b"), false);
+        drop(guard);
+        let (owner, superseded) = if first.link_target().is_some() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        superseded.run().await;
+        assert_eq!(files.contents("b").unwrap(), b"data");
+        assert!(s.files.delete_pending_at(&p("b"), false));
+        owner.run().await;
+        assert!(files.contents("b").is_none());
+        assert!(s.files.files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_closing_stream_follows_its_link_through_a_parent_rename() {
+        let files = MemFsBackend::new()
+            .with_dir("e")
+            .with_file("e\\b", b"data")
+            .with_stream("e\\b", "s", b"stream");
+        let s = share_on(files.clone());
+        let other = open(&s, "a", DELETE, ALL).unwrap();
+        let request = OpenRequest {
+            stream: Some("s".parse().unwrap()),
+            ..OpenRequest::default()
+        };
+        let (stream, _) = FileRef::register(&s, &info(7), &p("d\\b"), request).unwrap();
+        let guard = s.files.rename_lock().await;
+        let pending = stream.release(true).unwrap();
+        s.files.rename_paths(&p("d"), &p("e"), false);
+        drop(guard);
+        pending.run().await;
+        assert!(files.stream_names("e\\b").is_empty());
+        assert!(other.release(false).is_none());
+        assert!(s.files.files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_link_removal_keeps_the_other_after_a_parent_rename() {
+        let s = share_on(MemFsBackend::new().with_dir("e").with_file("e\\b", b"data"));
+        let a = open(&s, "d\\a", DELETE, ALL).unwrap();
+        let b = open(&s, "d\\b", DELETE, ALL).unwrap();
+        let guard = s.files.rename_lock().await;
+        let first = a.release(true).unwrap();
+        let second = b.release(true).unwrap();
+        assert!(s.files.delete_pending_at(&p("d\\a"), false));
+        assert!(s.files.delete_pending_at(&p("d\\b"), false));
+        s.files.rename_paths(&p("d"), &p("e"), false);
+        drop(first);
+        assert!(!s.files.delete_pending_at(&p("e\\a"), false));
+        assert!(s.files.delete_pending_at(&p("E\\B"), false));
+        drop(guard);
+        second.run().await;
+        assert!(s.files.files().is_empty());
+        assert!(matches!(
+            s.backend.open(&p("e\\b"), OpenOptions::default()).await,
+            Err(SmbError::NotFound)
+        ));
     }
 
     #[test]
@@ -2297,7 +2564,7 @@ mod tests {
         a.set_delete_pending(true);
         assert!(s.files.delete_pending_at(&p("e\\f"), false));
         let pending = a.release(false).expect("pending removal");
-        assert_eq!(pending.path, p("e\\f"));
+        assert_eq!(pending.link_target(), Some((p("e\\f"), 0)));
         drop(pending);
         assert!(s.files.files().is_empty());
     }

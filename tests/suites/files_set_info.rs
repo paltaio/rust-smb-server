@@ -68,12 +68,162 @@ async fn rename_with_a_root_directory_is_refused() {
     assert!(td.path().join("f.txt").exists());
 }
 
-async fn rename(c: &mut Client, file: FileId, to: &str) -> u32 {
-    let name = common::utf16le(to);
-    let mut buf = vec![0u8; 16];
-    buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&name);
-    c.set_info(file, FILE_RENAME_INFORMATION, buf).await
+async fn rename_checks_the_replacement_of_a_stale_hard_link() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("a"), b"source").unwrap();
+    std::fs::hard_link(root.join("a"), root.join("b")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    let a = c.open("a", RW | DELETE, SHARE_ALL).await.unwrap();
+    let stale = c.open("b", RW | DELETE, SHARE_ALL).await.unwrap();
+    std::fs::remove_file(root.join("b")).unwrap();
+    std::fs::write(root.join("b"), b"target").unwrap();
+    let b = c.open("b", RW | DELETE, SHARE_ALL).await.unwrap();
+    assert_eq!(c.set_delete(b, true).await, 0);
+    assert_eq!(
+        c.rename(a, "b", true).await,
+        ntstatus::STATUS_DELETE_PENDING
+    );
+    assert_eq!(std::fs::read(root.join("a")).unwrap(), b"source");
+    assert_eq!(std::fs::read(root.join("b")).unwrap(), b"target");
+    assert_eq!(c.set_delete(b, false).await, 0);
+    assert_eq!(c.rename(a, "b", true).await, ntstatus::STATUS_ACCESS_DENIED);
+    c.close(b).await;
+    c.close(stale).await;
+    c.close(a).await;
+}
+
+async fn rename_onto_an_open_sibling_of_a_marked_link() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("source"), b"new").unwrap();
+    std::fs::write(root.join("a"), b"old").unwrap();
+    std::fs::hard_link(root.join("a"), root.join("b")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    let source = c.open("source", RW | DELETE, SHARE_ALL).await.unwrap();
+    let a = c.open("a", RW | DELETE, SHARE_ALL).await.unwrap();
+    let b = c.open("b", RW | DELETE, SHARE_ALL).await.unwrap();
+    assert_eq!(c.set_delete(a, true).await, 0);
+    assert_eq!(
+        c.rename(source, "b", true).await,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    c.close(a).await;
+    c.close(b).await;
+    c.close(source).await;
+    assert_eq!(std::fs::read(root.join("source")).unwrap(), b"new");
+    assert_eq!(std::fs::read(root.join("b")).unwrap(), b"old");
+}
+
+async fn rename_cannot_replace_a_pending_directory() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::create_dir(root.join("source")).unwrap();
+    std::fs::create_dir(root.join("target")).unwrap();
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            unlink_gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Counters::default()
+        },
+    );
+    let server = Server::public(backend).await;
+    let mut other = server.client().await;
+    let mut c = server.client().await;
+    let source = c
+        .open_with_options("source", RW | DELETE, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    let target = other
+        .open_with_options("target", RW | DELETE, FILE_DIRECTORY_FILE)
+        .await
+        .unwrap();
+    assert_eq!(other.set_delete(target, true).await, 0);
+    assert_eq!(
+        c.rename(source, "target", false).await,
+        ntstatus::STATUS_OBJECT_NAME_COLLISION
+    );
+    assert_eq!(
+        c.rename(source, "target", true).await,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    assert!(root.join("source").is_dir());
+    assert!(root.join("target").is_dir());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(other.close(target), async {
+            counters.unlink_started.notified().await;
+            assert_eq!(
+                c.rename(source, "target", true).await,
+                ntstatus::STATUS_ACCESS_DENIED
+            );
+            counters.unlink_gate.as_ref().unwrap().add_permits(1);
+        });
+    })
+    .await
+    .expect("rename must return while directory removal is blocked");
+    c.close(source).await;
+}
+
+async fn rename_cannot_replace_a_pending_file_made_read_only() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("source"), b"new").unwrap();
+    std::fs::write(root.join("target"), b"old").unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    let source = c.open("source", RW | DELETE, SHARE_ALL).await.unwrap();
+    let target = c.open("target", RW | DELETE, SHARE_ALL).await.unwrap();
+    assert_eq!(c.set_delete(target, true).await, 0);
+    let mut basic = vec![0; 40];
+    basic[32..36].copy_from_slice(&FILE_ATTRIBUTE_READONLY.to_le_bytes());
+    assert_eq!(c.set_info(target, FILE_BASIC_INFORMATION, basic).await, 0);
+    assert_eq!(
+        c.rename(source, "target", false).await,
+        ntstatus::STATUS_OBJECT_NAME_COLLISION
+    );
+    assert_eq!(
+        c.rename(source, "target", true).await,
+        ntstatus::STATUS_ACCESS_DENIED
+    );
+    assert_eq!(std::fs::read(root.join("source")).unwrap(), b"new");
+    assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
+    c.close(target).await;
+    c.close(source).await;
+}
+
+async fn rename_delete_pending_target_status() {
+    let td = tempdir().unwrap();
+    let root = td.path();
+    std::fs::write(root.join("source"), b"new").unwrap();
+    std::fs::write(root.join("target"), b"old").unwrap();
+    std::fs::hard_link(root.join("target"), root.join("link")).unwrap();
+    let server = Server::public(local(root)).await;
+    let mut c = server.client().await;
+    let source = c.open("source", RW | DELETE, SHARE_ALL).await.unwrap();
+    let target = c.open("target", RW | DELETE, SHARE_ALL).await.unwrap();
+    let link = c.open("link", RW | DELETE, SHARE_ALL).await.unwrap();
+
+    assert_eq!(c.set_delete(target, true).await, 0);
+    assert_eq!(
+        c.rename(source, "target", false).await,
+        ntstatus::STATUS_OBJECT_NAME_COLLISION
+    );
+    assert_eq!(
+        c.rename(source, "target", true).await,
+        ntstatus::STATUS_DELETE_PENDING
+    );
+    assert_eq!(std::fs::read(root.join("source")).unwrap(), b"new");
+    assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
+
+    assert_eq!(c.rename(link, "target", true).await, 0);
+    assert!(!root.join("link").exists());
+    assert_eq!(std::fs::read(root.join("target")).unwrap(), b"old");
+    c.close(link).await;
+    c.close(target).await;
+    assert!(!root.join("target").exists());
+    c.close(source).await;
 }
 
 async fn rename_delete_pending_source_rejected() {
@@ -90,23 +240,23 @@ async fn rename_delete_pending_source_rejected() {
 
     assert_eq!(a.set_delete(first, true).await, 0);
     assert_eq!(
-        rename(&mut a, first, "g.txt").await,
+        a.rename(first, "g.txt", false).await,
         ntstatus::STATUS_ACCESS_DENIED
     );
     assert_eq!(
-        rename(&mut b, second, "g.txt").await,
+        b.rename(second, "g.txt", false).await,
         ntstatus::STATUS_ACCESS_DENIED
     );
     assert!(root.join("f.txt").exists());
     assert!(!root.join("g.txt").exists());
 
-    assert_eq!(rename(&mut b, link, "other.txt").await, 0);
+    assert_eq!(b.rename(link, "other.txt", false).await, 0);
     assert!(!root.join("link.txt").exists());
     assert!(root.join("other.txt").exists());
     b.close(link).await;
 
     assert_eq!(b.set_delete(second, false).await, 0);
-    assert_eq!(rename(&mut a, first, "g.txt").await, 0);
+    assert_eq!(a.rename(first, "g.txt", false).await, 0);
     assert!(!root.join("f.txt").exists());
     a.close(first).await;
     b.close(second).await;
@@ -115,7 +265,7 @@ async fn rename_delete_pending_source_rejected() {
         .open_with_options("g.txt", RW | DELETE, FILE_DELETE_ON_CLOSE)
         .await
         .unwrap();
-    assert_eq!(rename(&mut a, flagged, "h.txt").await, 0);
+    assert_eq!(a.rename(flagged, "h.txt", false).await, 0);
     assert!(root.join("h.txt").exists());
     a.close(flagged).await;
     assert!(!root.join("h.txt").exists());
@@ -166,7 +316,7 @@ async fn rename_to_a_stream_name_is_refused_on_a_share_without_streams() {
         "g.txt:",
     ] {
         assert_eq!(
-            rename(&mut c, f, to).await,
+            c.rename(f, to, false).await,
             ntstatus::STATUS_OBJECT_NAME_INVALID,
             "{to}"
         );
@@ -178,8 +328,13 @@ async fn rename_to_a_stream_name_is_refused_on_a_share_without_streams() {
 instances! {
     both: [],
     plain_only: [
+        rename_checks_the_replacement_of_a_stale_hard_link,
+        rename_onto_an_open_sibling_of_a_marked_link,
+        rename_cannot_replace_a_pending_directory,
+        rename_cannot_replace_a_pending_file_made_read_only,
         rename_with_a_root_directory_is_refused,
         rename_delete_pending_source_rejected,
+        rename_delete_pending_target_status,
         #[cfg(target_os = "linux")] disposition_counts_names_the_listing_hides,
         rename_to_a_stream_name_is_refused_on_a_share_without_streams,
         set_info_checks_the_open_first_then_the_request,
