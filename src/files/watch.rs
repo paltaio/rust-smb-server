@@ -638,16 +638,17 @@ impl Watch {
         } else if state.entries.is_empty() {
             return None;
         } else {
-            let carried = entries_len(&state.entries, state.last);
+            let mut entries = std::mem::take(&mut state.entries);
+            self.budget.refund(entries.len());
+            let carried = entries_len(&entries, state.last);
             let answer = if carried > ticket.len.min(self.limit) as usize
                 || (state.nested && !ticket.tree)
             {
                 Answer::EnumDir
             } else {
-                Answer::Changes(state.entries[..carried].to_vec())
+                entries.truncate(carried);
+                Answer::Changes(entries)
             };
-            self.budget.refund(state.entries.len());
-            state.entries.clear();
             state.last = None;
             state.nested = false;
             answer
@@ -1678,6 +1679,36 @@ mod tests {
         }
         let ticket = watch.enqueue(u32::MAX, true);
         assert_eq!(watch.take(&ticket), Some(Answer::EnumDir));
+    }
+
+    #[test]
+    fn answered_watches_release_buffer_capacity() {
+        let budget = Arc::default();
+        let watch = Watch::new(p(""), 0, NAMES, false, MAX_NOTIFY_BUFFER, &budget).unwrap();
+        // Each 249-unit name makes a 510-byte entry padded to 512 bytes.
+        let prefix = "n".repeat(246);
+        let batch: Batch = (0..128)
+            .map(|i| {
+                let name = format!("{prefix}{i:03}").encode_utf16().collect();
+                (FILE_ACTION_ADDED, name)
+            })
+            .collect();
+        let carried = MAX_NOTIFY_BUFFER - 2;
+        for i in 0..500 {
+            watch.push(&batch);
+            assert_eq!(budget.bytes(), MAX_NOTIFY_BUFFER as usize);
+            let (len, expected) = if i % 2 == 0 {
+                let bytes = watch.state().entries[..carried as usize].to_vec();
+                (carried, Answer::Changes(bytes))
+            } else {
+                (carried - 1, Answer::EnumDir)
+            };
+            assert_eq!(watch.take(&watch.enqueue(len, false)), Some(expected));
+            let state = watch.state();
+            assert!(state.entries.is_empty());
+            assert_eq!(state.entries.capacity(), 0);
+            assert_eq!(budget.bytes(), 0);
+        }
     }
 
     #[test]
