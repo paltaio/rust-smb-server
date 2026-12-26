@@ -345,6 +345,98 @@ async fn entries_that_do_not_fit_wait_for_the_next_query<I: Instance>() {
     c.close(root).await;
 }
 
+async fn unfinished_cursors_respect_memory_cap() {
+    let td = tempdir().unwrap();
+    let mut expected = Vec::new();
+    for i in 0..16 {
+        let name = format!("{i:02}-{}", "x".repeat(160));
+        std::fs::write(td.path().join(&name), b"").unwrap();
+        expected.push(name);
+    }
+    let server = Server::start(
+        smb_server::SmbServer::builder()
+            .max_directory_cursor_bytes(2 * 1024)
+            .share(smb_server::Share::new("share", local(td.path())).public()),
+    )
+    .await;
+    let mut c = server.client().await;
+    let first = c.open_dir("").await;
+    let second = c.open_dir("").await;
+    let refused = Err(ntstatus::STATUS_INSUFFICIENT_RESOURCES);
+
+    // The names alone exceed 2 KiB.
+    assert_eq!(c.list(first, SINGLE, "*").await.unwrap(), ["."]);
+    assert_eq!(c.list(second, SINGLE, "*").await, refused);
+    let mut other = server.client().await;
+    let independent = other.open_dir("").await;
+    assert_eq!(other.list(independent, SINGLE, "*").await.unwrap(), ["."]);
+    drop(other);
+
+    for flag in [RESTART, REOPEN] {
+        assert_eq!(c.list(first, flag | SINGLE, "*").await.unwrap(), ["."]);
+    }
+    assert_eq!(c.list(first, SINGLE, "").await.unwrap(), [".."]);
+    assert_eq!(c.list(second, SINGLE, ".*").await, refused);
+
+    // With one file left, a second scan of just the dot entries fits.
+    let mut seen = Vec::new();
+    for _ in 1..expected.len() {
+        seen.extend(c.list(first, SINGLE, "").await.unwrap());
+    }
+    assert_eq!(c.list(second, SINGLE, ".*").await.unwrap(), ["."]);
+    assert_eq!(c.list(second, REOPEN | SINGLE, "*").await, refused);
+    assert_eq!(c.list(second, SINGLE, "").await.unwrap(), [".."]);
+    seen.extend(c.list(first, SINGLE, "").await.unwrap());
+    seen.sort();
+    assert_eq!(seen, expected);
+
+    assert_eq!(c.list(second, RESTART | SINGLE, "*").await.unwrap(), ["."]);
+    assert_eq!(
+        c.list(first, 0, "").await,
+        Err(ntstatus::STATUS_NO_MORE_FILES)
+    );
+    assert_eq!(c.list(first, RESTART | SINGLE, "*").await, refused);
+    c.close(second).await;
+    assert_eq!(c.list(first, RESTART | SINGLE, "*").await.unwrap(), ["."]);
+    c.close(first).await;
+}
+
+async fn tree_disconnect_and_logoff_release_cursors() {
+    use crate::common::{finish_anonymous_session_setup, start_ntlm_session_setup, tree_connect};
+
+    let td = tempdir().unwrap();
+    let server = Server::start(
+        smb_server::SmbServer::builder()
+            .max_directory_cursor_bytes(0)
+            .share(smb_server::Share::new("share", local(td.path())).public()),
+    )
+    .await;
+    let mut c = server.client().await;
+    let root = c.open_dir("").await;
+    assert_eq!(c.list(root, SINGLE, "*").await.unwrap(), ["."]);
+    assert_eq!(c.tree_disconnect().await, ntstatus::STATUS_SUCCESS);
+
+    let mid = c.take_mid();
+    c.tree_id = tree_connect(&mut c.s, "\\\\127.0.0.1\\share", c.session_id, mid).await;
+    let root = c.open_dir("").await;
+    assert_eq!(c.list(root, SINGLE, "*").await.unwrap(), ["."]);
+    assert_eq!(c.logoff().await, ntstatus::STATUS_SUCCESS);
+
+    let mid = c.take_mid();
+    let (status, session) = start_ntlm_session_setup(&mut c.s, mid).await;
+    assert_eq!(status, ntstatus::STATUS_MORE_PROCESSING_REQUIRED);
+    let mid = c.take_mid();
+    assert_eq!(
+        finish_anonymous_session_setup(&mut c.s, mid, session).await,
+        ntstatus::STATUS_SUCCESS
+    );
+    c.session_id = session;
+    let mid = c.take_mid();
+    c.tree_id = tree_connect(&mut c.s, "\\\\127.0.0.1\\share", session, mid).await;
+    let root = c.open_dir("").await;
+    assert_eq!(c.list(root, SINGLE, "*").await.unwrap(), ["."]);
+}
+
 async fn listing_requires_list_directory_access() {
     let td = tempdir().expect("tempdir");
     let (_server, mut c) = client::<Plain>(td.path()).await;
@@ -474,6 +566,8 @@ instances! {
         patterns_are_validated_and_kept_across_restarts,
     ],
     plain_only: [
+        unfinished_cursors_respect_memory_cap,
+        tree_disconnect_and_logoff_release_cursors,
         patterns_at_the_root_apply_to_dot_entries,
         #[cfg(target_os = "linux")] listing_and_open_agree_on_names,
         listing_requires_list_directory_access,

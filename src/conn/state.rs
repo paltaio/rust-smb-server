@@ -1,9 +1,9 @@
 //! Connection / session / tree / open state held during a single TCP
 //! connection's lifetime.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::proto::auth::ntlm::{Identity, NtlmServer};
 use crate::proto::crypto::{Cipher, PreauthIntegrity, SessionCipher, SigningAlgo};
@@ -11,7 +11,7 @@ use crate::proto::messages::{Dialect, FileId};
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
-use crate::backend::Handle;
+use crate::backend::{DirEntry, Handle};
 use crate::builder::Access;
 use crate::conn::outbound::Outbound;
 use crate::conn::pending::{PendingOps, Stop};
@@ -103,6 +103,8 @@ pub struct Connection {
     /// bytes they buffer.
     pub(crate) notify_budget: Arc<NotifyBudget>,
 
+    pub(crate) directory_cursors: Arc<Mutex<DirCursorUsage>>,
+
     /// Set once an `AAPL` reply on the connection granted READ_DIR_ATTR,
     /// after which directory listings carry Finder data. It covers the
     /// client's session because no other channel can be bound to it.
@@ -145,6 +147,7 @@ impl Connection {
             pending: PendingOps::default(),
             pipe_budget: Arc::default(),
             notify_budget: Arc::default(),
+            directory_cursors: Arc::default(),
             aapl_read_dir_attr: AtomicBool::new(false),
             aapl_copyfile: AtomicBool::new(false),
             copy_turn: Semaphore::new(1),
@@ -549,16 +552,167 @@ impl Drop for Open {
     }
 }
 
-/// Iterator state for a directory listing across multiple QUERY_DIRECTORY
-/// calls. We snapshot the entries once and consume them in order; subsequent
-/// calls advance `next` until exhaustion.
+#[derive(Default)]
+pub(crate) struct DirCursorUsage {
+    active: usize,
+    bytes: usize,
+}
+
+/// An exhausted search keeps its pattern for RESTART_SCANS.
 pub struct DirCursor {
-    pub entries: Vec<crate::backend::DirEntry>,
-    pub next: usize,
-    /// Pattern used for the current listing. RESTART_SCANS and REOPEN re-list
-    /// with the request's pattern.
+    pub entries: VecDeque<DirEntry>,
+    usage: Arc<Mutex<DirCursorUsage>>,
+    bytes: usize,
     pub pattern: Option<String>,
     /// The entries' named streams are read for Finder data: the backend
     /// has not refused to read them in this listing.
     pub peek_streams: bool,
+}
+
+impl DirCursor {
+    pub(crate) fn start(
+        slot: &mut Option<Self>,
+        usage: &Arc<Mutex<DirCursorUsage>>,
+        limit: usize,
+        mut entries: Vec<DirEntry>,
+        pattern: Option<String>,
+    ) -> Result<(), u32> {
+        entries.shrink_to_fit();
+        let bytes = entries.capacity() * size_of::<DirEntry>()
+            + entries
+                .iter()
+                .map(|e| e.info.name.capacity())
+                .sum::<usize>();
+        let previous = slot.as_ref().map_or(0, |cursor| cursor.bytes);
+        let mut held = usage.lock().unwrap_or_else(PoisonError::into_inner);
+        let others = held.active - usize::from(previous != 0);
+        let total = held.bytes - previous + bytes;
+        if others != 0 && total > limit {
+            return Err(crate::ntstatus::STATUS_INSUFFICIENT_RESOURCES);
+        }
+        held.active = others + usize::from(bytes != 0);
+        held.bytes = total;
+        drop(held);
+
+        // The previous charge was credited in the same operation as admission.
+        if let Some(old) = slot {
+            old.bytes = 0;
+        }
+        *slot = Some(Self {
+            entries: entries.into(),
+            usage: Arc::clone(usage),
+            bytes,
+            pattern,
+            peek_streams: true,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn advance(&mut self, count: usize) {
+        let capacity = self.entries.capacity();
+        let names = self
+            .entries
+            .drain(..count)
+            .map(|e| e.info.name.capacity())
+            .sum::<usize>();
+        // Shrink geometrically to avoid copying the whole tail on every page.
+        if self.entries.len() <= capacity / 2 {
+            self.entries.shrink_to_fit();
+        }
+        self.release(names + (capacity - self.entries.capacity()) * size_of::<DirEntry>());
+    }
+
+    fn release(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.bytes -= bytes;
+        let mut held = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
+        held.bytes -= bytes;
+        if self.bytes == 0 {
+            held.active -= 1;
+        }
+    }
+}
+
+impl Drop for DirCursor {
+    fn drop(&mut self) {
+        self.release(self.bytes);
+    }
+}
+
+#[cfg(test)]
+mod query_directory {
+    use super::*;
+    use crate::backend::FileInfo;
+    use crate::ntstatus::STATUS_INSUFFICIENT_RESOURCES;
+
+    fn entries(count: usize) -> Vec<DirEntry> {
+        (0..count)
+            .map(|i| {
+                let mut name = String::with_capacity(32);
+                name.push_str(&i.to_string());
+                DirEntry {
+                    info: FileInfo::new(name),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cursor_bytes_follow_pages_restarts_and_drops() {
+        let usage = Arc::new(Mutex::new(DirCursorUsage::default()));
+        let totals = || {
+            let held = usage.lock().unwrap();
+            (held.active, held.bytes)
+        };
+        let entry = size_of::<DirEntry>() + 32;
+        let start = |slot: &mut Option<DirCursor>, count| {
+            DirCursor::start(slot, &usage, 4 * entry, entries(count), None)
+        };
+        let mut first = None;
+        let mut second = None;
+        start(&mut first, 8).unwrap();
+        start(&mut first, 6).unwrap();
+        assert_eq!(totals(), (1, 6 * entry));
+        first.as_mut().unwrap().advance(1);
+        assert_eq!(totals(), (1, 6 * entry - 32));
+        first.as_mut().unwrap().advance(2);
+        assert_eq!(totals(), (1, 3 * entry));
+
+        start(&mut second, 1).unwrap();
+        start(&mut first, 3).unwrap();
+        assert_eq!(start(&mut first, 4), Err(STATUS_INSUFFICIENT_RESOURCES));
+        assert_eq!(totals(), (2, 4 * entry));
+        first.as_mut().unwrap().advance(3);
+        assert_eq!(totals(), (1, entry));
+        drop(second);
+        assert_eq!(totals(), (0, 0));
+        start(&mut first, 8).unwrap();
+        drop(first);
+        assert_eq!(totals(), (0, 0));
+    }
+
+    #[test]
+    fn concurrent_scans_cannot_both_exceed_the_limit() {
+        let usage = Arc::new(Mutex::new(DirCursorUsage::default()));
+        let ready = std::sync::Barrier::new(2);
+        let scan = || {
+            let mut slot = None;
+            ready.wait();
+            DirCursor::start(&mut slot, &usage, 0, entries(1), None).map(|()| slot)
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(scan);
+            let first = scan();
+            let second = other.join().unwrap();
+            assert!(matches!(
+                (first, second),
+                (Ok(Some(_)), Err(STATUS_INSUFFICIENT_RESOURCES))
+                    | (Err(STATUS_INSUFFICIENT_RESOURCES), Ok(Some(_)))
+            ));
+        });
+        let held = usage.lock().unwrap();
+        assert_eq!((held.active, held.bytes), (0, 0));
+    }
 }

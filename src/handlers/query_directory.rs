@@ -28,7 +28,7 @@ use crate::wildcard::Pattern;
 const UNSUPPORTED_CLASSES: [u8; 5] = [0x3C, 0x4E, 0x4F, 0x50, 0x51];
 
 pub async fn handle(
-    _server: &Arc<ServerState>,
+    server: &Arc<ServerState>,
     conn: &Arc<Connection>,
     hdr: &Smb2Header,
     body: &[u8],
@@ -103,17 +103,27 @@ pub async fn handle(
 
     // MS-FSA 2.1.5.6.3: the first query sets the pattern ("*" when empty); a
     // restart replaces it only with a non-empty one.
-    if first_query || (restart && !requested.is_empty()) {
-        if !requested.is_empty() && !is_valid_pattern(&requested) {
-            return HandlerResponse::err(ntstatus::STATUS_OBJECT_NAME_INVALID);
-        }
-        let pattern = (!requested.is_empty() && requested != "*").then_some(requested);
-        if let Err(status) = start_scan(&mut open, backend.as_ref(), pattern, ea_size).await {
-            return HandlerResponse::err(status);
-        }
-    } else if restart {
-        let pattern = open.search_state.as_mut().and_then(|c| c.pattern.take());
-        if let Err(status) = start_scan(&mut open, backend.as_ref(), pattern, ea_size).await {
+    if first_query || restart {
+        let pattern = if !first_query && requested.is_empty() {
+            open.search_state.as_ref().and_then(|c| c.pattern.clone())
+        } else {
+            if !requested.is_empty() && !is_valid_pattern(&requested) {
+                return HandlerResponse::err(ntstatus::STATUS_OBJECT_NAME_INVALID);
+            }
+            (!requested.is_empty() && requested != "*").then_some(requested)
+        };
+        let entries = match list_entries(&open, backend.as_ref(), pattern.as_deref(), ea_size).await
+        {
+            Ok(entries) => entries,
+            Err(status) => return HandlerResponse::err(status),
+        };
+        if let Err(status) = DirCursor::start(
+            &mut open.search_state,
+            &conn.directory_cursors,
+            server.config.limits.max_directory_cursor_bytes,
+            entries,
+            pattern,
+        ) {
             return HandlerResponse::err(status);
         }
     }
@@ -121,7 +131,7 @@ pub async fn handle(
     let open = &mut *open;
     let dir = open.handle.as_deref();
     let cursor = open.search_state.as_mut().expect("scan started");
-    let page = &cursor.entries[cursor.next..];
+    let page = cursor.entries.make_contiguous();
     let page = &page[..page_len(page, name_offset, cap, single_entry)];
     let finder_data = if finder {
         // An entry alone past the buffer goes back as STATUS_BUFFER_OVERFLOW
@@ -165,12 +175,8 @@ pub async fn handle(
         }
     }
     if status == ntstatus::STATUS_SUCCESS {
-        cursor.next += page.len();
-    }
-    if cursor.next >= cursor.entries.len() {
-        // Exhausted: later queries return STATUS_NO_MORE_FILES.
-        cursor.entries = Vec::new();
-        cursor.next = 0;
+        let count = page.len();
+        cursor.advance(count);
     }
     if buf.is_empty() {
         return HandlerResponse::err(if first_query {
@@ -193,27 +199,25 @@ pub async fn handle(
     response
 }
 
-/// Lists the directory of `open` from the start with `pattern` (`None`
-/// matches every name) and stores the listing as its search state. On the
-/// first query and every restart the listing starts with "." and "..",
-/// when the pattern matches them. At the share root, ".." describes the
+/// Lists the directory of `open` with "." and ".." first when the
+/// pattern matches them. At the share root, ".." describes the
 /// share root itself, with file id 0. The backend fills the entries' EA
 /// sizes when `ea_size` asks for them, and later queries that carry on the
 /// listing report them as listed here.
-async fn start_scan(
-    open: &mut Open,
+async fn list_entries(
+    open: &Open,
     backend: &dyn ShareBackend,
-    pattern: Option<String>,
+    pattern: Option<&str>,
     ea_size: bool,
-) -> Result<(), u32> {
+) -> Result<Vec<DirEntry>, u32> {
     let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
     let listed = handle
-        .list_dir_sized(pattern.as_deref(), ea_size)
+        .list_dir_sized(pattern, ea_size)
         .await
         .map_err(|e| e.to_nt_status())?;
 
     let mut entries = Vec::with_capacity(listed.len() + 2);
-    let matcher = pattern.as_deref().map(|p| Pattern::new(p, true));
+    let matcher = pattern.map(|p| Pattern::new(p, true));
     let matches = |name: &str| matcher.as_ref().is_none_or(|m| m.matches(name));
     if matches(".") || matches("..") {
         let mut this = handle.stat().await.map_err(|e| e.to_nt_status())?;
@@ -237,13 +241,7 @@ async fn start_scan(
             .filter(|e| e.info.name != "." && e.info.name != ".."),
     );
 
-    open.search_state = Some(DirCursor {
-        entries,
-        next: 0,
-        pattern,
-        peek_streams: true,
-    });
-    Ok(())
+    Ok(entries)
 }
 
 /// How many of `entries` the next response carries: those that fit in

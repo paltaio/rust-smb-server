@@ -547,6 +547,15 @@ impl SmbServerBuilder {
         self
     }
 
+    /// Bytes one connection may retain for unfinished directory listings.
+    /// A single listing may exceed the limit. With another listing in
+    /// progress, a QUERY_DIRECTORY that would exceed the limit fails with
+    /// STATUS_INSUFFICIENT_RESOURCES. Defaults to 64 MiB.
+    pub fn max_directory_cursor_bytes(mut self, bytes: usize) -> Self {
+        self.limits.max_directory_cursor_bytes = bytes;
+        self
+    }
+
     /// Answer clients that list the server's shares: Explorer and `net
     /// view` on Windows, the Finder and `smbutil view` on macOS, `smbclient
     /// -L` and file managers on Linux. A client sees the shares its session

@@ -48,6 +48,8 @@ pub struct Limits {
     /// Most connections served at once, counting every client together.
     /// Per-host limits belong in the firewall.
     pub max_connections: usize,
+    /// Bytes retained by concurrent directory listings on one connection.
+    pub max_directory_cursor_bytes: usize,
     /// Time a new connection has to establish its first session, and each
     /// SESSION_SETUP exchange has to finish.
     pub handshake_timeout: Duration,
@@ -70,6 +72,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_connections: 1024,
+            max_directory_cursor_bytes: 64 * 1024 * 1024,
             handshake_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_mins(15),
             io_timeout: Duration::from_secs(60),

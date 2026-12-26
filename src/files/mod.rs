@@ -136,6 +136,7 @@ pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -
     // the close reports anything (MS-SMB2 3.3.5.10). CLOSE takes the watch
     // out first and ends it once its response is queued.
     drop(open.watch.take());
+    open.search_state = None;
     let closing = Closing::announce(&open);
     let eas_changed = open.eas_changed.load(Ordering::Acquire);
     let handle = open.handle.take();
