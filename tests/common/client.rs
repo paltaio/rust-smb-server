@@ -853,6 +853,9 @@ pub struct Counters {
     pub fail_stats_after: AtomicUsize,
     /// When set, every open waits for a permit.
     pub open_gate: Option<Semaphore>,
+    /// Holds a newly created file before the server registers its handle.
+    pub created_gate: Option<Semaphore>,
+    pub close_gate: Option<Semaphore>,
     /// When set, every read waits for a permit.
     pub read_gate: Option<Semaphore>,
     pub unlink_started: tokio::sync::Notify,
@@ -900,6 +903,11 @@ impl ShareBackend for Probe {
         }
         let (inner, action) = self.inner.open(path, opts).await?;
         self.counters.opens.fetch_add(1, Ordering::SeqCst);
+        if action == OpenAction::Created
+            && let Some(gate) = &self.counters.created_gate
+        {
+            gate.acquire().await.expect("gate").forget();
+        }
         let handle = ProbeHandle {
             inner,
             counters: Arc::clone(&self.counters),
@@ -989,6 +997,9 @@ impl Handle for ProbeHandle {
 
     async fn close(self: Box<Self>) -> SmbResult<()> {
         self.counters.closes.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.counters.close_gate {
+            gate.acquire().await.expect("gate").forget();
+        }
         self.inner.close().await
     }
 }

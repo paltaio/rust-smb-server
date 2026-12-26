@@ -1053,6 +1053,7 @@ async fn attempt(
                 Ok(Some(wait)) => return Step::Wait(wait, Stage::Reserved(reserved)),
                 Ok(None) => {}
                 Err(status) => {
+                    drop(names);
                     Stage::Reserved(reserved).release().await;
                     return fail(status);
                 }

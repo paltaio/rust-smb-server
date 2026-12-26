@@ -2,9 +2,15 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::client::*;
-use smb_server::ntstatus;
+use common::lease::{RWH, lease_reply, leased, rqls_v1};
+use smb_server::wire::header::Command;
+use smb_server::wire::messages::{CreateContext, CreateResponse};
+use smb_server::{ShareBackend, ntstatus};
 use tempfile::tempdir;
+use tokio::sync::Semaphore;
 
 #[tokio::test]
 async fn exclusive_open_refuses_other_opens() {
@@ -98,4 +104,94 @@ async fn delete_access_needs_share_delete() {
         Err(ntstatus::STATUS_SHARING_VIOLATION)
     );
     b.close(fb).await;
+}
+
+#[tokio::test]
+async fn ea_release_no_deadlock() {
+    let td = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = td.path();
+    std::fs::write(root.join("source"), b"data").unwrap();
+    let (backend, counters) = Probe::new(
+        root,
+        Counters {
+            created_gate: Some(Semaphore::new(0)),
+            close_gate: Some(Semaphore::new(1)),
+            ..Counters::default()
+        },
+    );
+    if !backend.capabilities().extended_attributes {
+        eprintln!("skipping: no extended attributes on {}", root.display());
+        return;
+    }
+    let server = Server::public(backend).await;
+    let mut maker = server.client().await;
+    let mut holder = server.client().await;
+    let mut mover = server.client().await;
+    let source = mover.open("source", DELETE, SHARE_ALL).await.unwrap();
+    let mut create = Create {
+        name: "new",
+        disposition: FILE_CREATE,
+        ..Create::default()
+    };
+    CreateContext::encode_chain(
+        &[CreateContext {
+            name: CreateContext::NAME_EXTA.to_vec(),
+            data: b"\0\0\0\0\0\x01\x01\0n\0v".to_vec(),
+        }],
+        &mut create.contexts,
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Take a write lease between creation on disk and registration in the file table.
+        let mid = maker.send_no_wait(Command::Create, &create.body()).await;
+        assert!(eventually(|| Counters::get(&counters.opens) == 2).await);
+        let held = holder
+            .create(Create {
+                access: RW | DELETE,
+                options: FILE_DELETE_ON_CLOSE,
+                ..leased("new", rqls_v1([1; 16], RWH))
+            })
+            .await
+            .unwrap();
+        assert_eq!(lease_reply(&held).unwrap().state, RWH);
+        let created = counters.created_gate.as_ref().unwrap();
+        created.add_permits(1);
+        maker.recv_interim(mid).await;
+
+        // Closing the lease holder marks the file for deletion. The waiting
+        // CREATE fails its sharing check and closes the last handle.
+        holder.close(held.file_id).await;
+        assert!(eventually(|| Counters::get(&counters.closes) == 2).await);
+
+        // Keep a reader on the names lock until the rename queues for it.
+        let sibling = Create {
+            name: "sibling",
+            disposition: FILE_CREATE,
+            ..Create::default()
+        };
+        let other = holder.send_no_wait(Command::Create, &sibling.body()).await;
+        assert!(eventually(|| Counters::get(&counters.opens) == 4).await);
+        let checks = Counters::get(&counters.capability_checks);
+        let (status, ()) = tokio::join!(mover.rename(source, "moved", false), async {
+            assert!(eventually(|| Counters::get(&counters.capability_checks) > checks).await);
+            counters.close_gate.as_ref().unwrap().add_permits(3);
+            created.add_permits(1);
+        });
+        assert_eq!(status, 0);
+        assert_eq!(
+            maker.recv(mid, Command::Create).await.0,
+            ntstatus::STATUS_DELETE_PENDING
+        );
+        let (status, body) = holder.recv(other, Command::Create).await;
+        assert_eq!(status, 0);
+        holder
+            .close(CreateResponse::parse(&body).unwrap().file_id)
+            .await;
+        mover.close(source).await;
+    })
+    .await
+    .expect("EA cleanup and the queued rename must finish");
+    assert!(!root.join("new").exists());
+    assert_eq!(std::fs::read(root.join("moved")).unwrap(), b"data");
 }
