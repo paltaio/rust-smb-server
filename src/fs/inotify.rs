@@ -459,6 +459,9 @@ fn read_events(
 async fn read(fd: &AsyncFd<OwnedFd>, shared: &Shared) -> io::Result<()> {
     let inotify = fd.get_ref().as_fd();
     let mut buf = vec![MaybeUninit::<u8>::uninit(); 16 * 1024];
+    // The reader holds the offset and length of any events left in buf
+    // when the wakeup limit falls in the middle of a read.
+    let mut reader = inotify::Reader::new(inotify, &mut buf);
     let mut held: Vec<RawEvent> = Vec::new();
     loop {
         let ready = if held.is_empty() {
@@ -473,9 +476,7 @@ async fn read(fd: &AsyncFd<OwnedFd>, shared: &Shared) -> io::Result<()> {
         };
         let mut ready = ready?;
         let carried = events.len();
-        let mut reader = inotify::Reader::new(inotify, &mut buf);
-        // Past the cap the instance stays ready, and the rest is read after
-        // other tasks ran.
+        // Keep readiness until the reader exhausts both buf and the fd.
         let mut capped = false;
         loop {
             if events.len() - carried >= EVENTS_PER_WAKEUP {

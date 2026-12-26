@@ -1033,6 +1033,34 @@ async fn changes_made_on_disk_are_reported() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn inotify_burst_never_drops_filtered_events_silently() {
+    let (srv, td) = server().await;
+    let mut watcher = srv.client().await;
+    let dir = watcher.open_dir("d").await;
+    let mid = arm(&mut watcher, dir, 4096, FILE_NOTIFY_CHANGE_FILE_NAME, false).await;
+
+    // Queue the whole burst before the reader runs on this thread. The
+    // directory name makes each event 48 bytes, so twelve 16 KiB reads
+    // hold 4092 events. The next read spans the yield and the file create.
+    let d = td.path().join("d");
+    let ignored = d.join("ignored-directory");
+    for _ in 0..2048 {
+        std::fs::create_dir(&ignored).unwrap();
+        std::fs::remove_dir(&ignored).unwrap();
+    }
+    std::fs::File::create(d.join("last")).unwrap();
+
+    let (status, entries) = wait_notify(&mut watcher, mid, 4096).await;
+    if status == STATUS_NOTIFY_ENUM_DIR {
+        assert!(entries.is_empty());
+    } else {
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(entries, [added("last")]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn a_change_made_through_the_server_is_reported_once() {
     let (srv, td) = server().await;
     let mut watcher = srv.client().await;
