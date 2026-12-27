@@ -638,7 +638,7 @@ impl State {
         match found {
             Found::File(file) => {
                 self.may_exist = true;
-                self.key = file.key.clone();
+                debug_assert_eq!(self.key, file.key);
                 self.prior = Some(file.head.etag.clone()).filter(|etag| !etag.is_empty());
                 let same = self
                     .base
@@ -650,7 +650,7 @@ impl State {
             }
             Found::Dir(dir) => {
                 self.may_exist = dir.marker.is_some();
-                self.key = dir.key;
+                debug_assert_eq!(self.key, dir.key);
                 self.base = dir.marker.map(|head| {
                     let key = format!("{}/", self.key);
                     Base::new(ahead, key, head, false)

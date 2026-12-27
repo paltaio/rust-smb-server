@@ -167,11 +167,24 @@ impl Shared {
                 Lookup::Pending(held) => return Ok(held),
                 Lookup::Store(observed) => observed,
             };
-            let found = match self.lookup(path, retry).await {
+            let mut found = match self.lookup(path, retry).await {
                 Ok(found) => found,
                 Err(SmbError::NotFound | SmbError::PathNotFound) if read.changed() => continue,
                 Err(e) => return Err(e),
             };
+            // Some stores answer HEAD for any spelling of one object.
+            // Keep its open handles together only when the store agrees.
+            if let (Some(old), Found::File(file)) = (&observed, &mut found)
+                && let Some(other) = old.other_file(&file.key)
+                && self
+                    .one_object(&other, &file.key, retry)
+                    .await
+                    .map_err(S3Error::into_smb_error)?
+                    .is_some()
+            {
+                file.name = last_name(&other).to_owned();
+                file.key = other;
+            }
             #[cfg(test)]
             super::jobs::pause(&self.jobs.pause_found).await;
             if let Some(held) = self

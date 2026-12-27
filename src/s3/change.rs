@@ -124,6 +124,7 @@ pub(super) async fn write(
 fn write_data(shared: &Shared, entry: &Entry, offset: u64, data: &[u8]) -> SmbResult<()> {
     let cache = shared.local()?;
     let _io = entry.lock_io();
+    let _change = shared.overlay.first_change(entry)?;
     let file = ensure_local(cache, entry, None)?;
     let end = offset + data.len() as u64;
     if let Err(e) = cache.write_data(&file, data, offset) {
@@ -219,6 +220,7 @@ fn set_len(shared: &Shared, entry: &Arc<Entry>, new_len: u64, force: bool) -> Sm
         return Ok(());
     }
     let now = now_filetime();
+    let _change = shared.overlay.first_change(entry)?;
     // The bytes that stay are those of the base.
     let file = ensure_local(cache, entry, Some(new_len.min(old_len)))?;
 
@@ -757,6 +759,7 @@ fn change_own(shared: &Shared, entry: &Arc<Entry>, change: impl FnOnce(&mut Own)
     let cache = shared.local()?;
     let _io = entry.lock_io();
     let _seal = entry.lock_seal();
+    let _change = shared.overlay.first_change(entry)?;
     let (own, record) = {
         let mut state = entry.state();
         state.attached()?;

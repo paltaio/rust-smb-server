@@ -68,7 +68,8 @@ struct Watch {
 struct Index {
     /// Whether names match without regard to case.
     fold: bool,
-    entries: BTreeMap<Slot, Arc<Entry>>,
+    /// Keys in one slot share request fences but keep separate handles and data.
+    entries: BTreeMap<(Slot, String), Arc<Entry>>,
     /// The keys to delete from the bucket that no entry owns, by key.
     tombs: HashMap<String, Tomb>,
     next_seq: u64,
@@ -88,6 +89,8 @@ struct Index {
     sources: HashMap<Slot, Vec<Source>>,
     /// How many requests delete a key of each slot now.
     deleting: HashMap<Slot, usize>,
+    /// Slots in which a first change has started but may not be visible yet.
+    changing: HashSet<Slot>,
     /// The names a rename is about to take.
     reserved: HashSet<Slot>,
     /// The directories being renamed or deleted, by the slot of the prefix of
@@ -180,6 +183,22 @@ impl Index {
         slot(key, self.fold)
     }
 
+    /// All spellings of a name, in key order.
+    fn at(&self, name: &Slot) -> impl Iterator<Item = &Arc<Entry>> {
+        self.entries
+            .range((name.clone(), String::new())..)
+            .take_while(move |((slot, _), _)| slot == name)
+            .map(|(_, entry)| entry)
+    }
+
+    fn exact(&self, key: &str) -> Option<&Arc<Entry>> {
+        self.entries.get(&(self.slot(key), key.to_owned()))
+    }
+
+    fn matching(&self, key: &str) -> Option<&Arc<Entry>> {
+        self.exact(key).or_else(|| self.at(&self.slot(key)).next())
+    }
+
     /// Whether `key` is to be deleted from the bucket, or a key of its slot
     /// that the store does not keep apart from `key`.
     fn hides(&self, key: &str) -> bool {
@@ -225,18 +244,11 @@ impl Index {
     /// Whether an entry is at the directory `key` or below it. A file at the
     /// name is not at the directory.
     fn has_entry_at_or_below(&self, key: &str) -> bool {
-        if self
-            .entries
-            .get(&self.slot(key))
-            .is_some_and(|entry| entry.is_dir())
-        {
+        if self.at(&self.slot(key)).any(|entry| entry.is_dir()) {
             return true;
         }
         let below = self.slot(&dir_prefix(key));
-        self.entries
-            .range(below.clone()..)
-            .next()
-            .is_some_and(|(held, _)| held.starts_with(&below))
+        self.entries_under(&below).next().is_some()
     }
 
     /// Whether the directory `key` is gone: its marker key is to be deleted
@@ -274,8 +286,7 @@ impl Index {
             let state = entry.state();
             !state.detached
                 && self
-                    .entries
-                    .get(&self.slot(&state.key))
+                    .exact(&state.key)
                     .is_some_and(|held| Arc::ptr_eq(held, entry))
         });
         if !all_there {
@@ -287,27 +298,21 @@ impl Index {
             .map(|moved| Arc::as_ptr(&moved.entry))
             .collect();
         moves.iter().all(|moved| {
-            self.entries
-                .get(&self.slot(&moved.to))
-                .is_none_or(|held| leaving.contains(&Arc::as_ptr(held)))
+            self.at(&self.slot(&moved.to))
+                .all(|held| leaving.contains(&Arc::as_ptr(held)))
         })
     }
 
-    /// The entries below the directory whose key prefix has the slot `prefix`.
-    fn entries_under(&self, prefix: &Slot) -> Vec<Arc<Entry>> {
+    /// All entries below a directory, including every spelling in each slot.
+    fn entries_under(&self, prefix: &Slot) -> impl Iterator<Item = &Arc<Entry>> {
         self.entries
-            .range(prefix.clone()..)
-            .take_while(|(slot, _)| slot.starts_with(prefix))
-            .map(|(_, entry)| Arc::clone(entry))
-            .collect()
+            .range((prefix.clone(), String::new())..)
+            .take_while(move |((slot, _), _)| slot.starts_with(prefix))
+            .map(|(_, entry)| entry)
     }
 
-    /// How many entries are below the directory whose key prefix has the slot
-    /// `prefix`, counted up to `limit + 1`.
     fn count_under(&self, prefix: &Slot, limit: usize) -> usize {
-        self.entries
-            .range(prefix.clone()..)
-            .take_while(|(slot, _)| slot.starts_with(prefix))
+        self.entries_under(prefix)
             .take(limit.saturating_add(1))
             .count()
     }
@@ -327,17 +332,11 @@ impl Index {
         }
     }
 
-    /// Puts `entry` in the slot `name`, and returns the entry that was there.
-    fn put_entry(&mut self, name: Slot, entry: Arc<Entry>) -> Option<Arc<Entry>> {
+    fn put_entry(&mut self, entry: Arc<Entry>) -> Option<Arc<Entry>> {
+        let key = entry.state().key.clone();
+        let name = self.slot(&key);
         self.touched(&name);
-        self.entries.insert(name, entry)
-    }
-
-    /// Takes the entry out of the slot `name`.
-    fn remove_entry(&mut self, name: &Slot) {
-        if self.entries.remove(name).is_some() {
-            self.touched(name);
-        }
+        self.entries.insert((name, key), entry)
     }
 
     /// Notes that `key` is to be deleted, by an entry or as a key no entry
@@ -387,7 +386,7 @@ impl Index {
     /// Locks the state of the entry at the slot unless it is in `except`.
     fn held(&self, key: &str, except: &[&Arc<Entry>]) -> bool {
         let name = key.strip_suffix('/').unwrap_or(key);
-        self.entries.get(&self.slot(name)).is_some_and(|entry| {
+        self.exact(name).is_some_and(|entry| {
             entry.is_dir() == (name.len() < key.len())
                 && !except.iter().any(|other| Arc::ptr_eq(other, entry))
                 && {
@@ -400,7 +399,7 @@ impl Index {
     /// Whether the name `to` belongs to an entry other than `entry` and
     /// `replaced`.
     fn taken(&self, to: &str, entry: &Arc<Entry>, replaced: Option<&Arc<Entry>>) -> bool {
-        self.entries.get(&self.slot(to)).is_some_and(|held| {
+        self.at(&self.slot(to)).any(|held| {
             !Arc::ptr_eq(held, entry) && !replaced.is_some_and(|other| Arc::ptr_eq(held, other))
         })
     }
@@ -409,12 +408,14 @@ impl Index {
     /// entries that wait for the key.
     fn vacate(&mut self, key: &str, entry: &Arc<Entry>) {
         let name = self.slot(key);
+        let key_at = (name.clone(), key.to_owned());
         if self
             .entries
-            .get(&name)
+            .get(&key_at)
             .is_some_and(|held| Arc::ptr_eq(held, entry))
         {
-            self.remove_entry(&name);
+            self.entries.remove(&key_at);
+            self.touched(&name);
         }
         self.cleared(key);
     }
@@ -722,32 +723,23 @@ impl Index {
         }
     }
 
-    /// The entry that holds the name of `key` under another spelling, when
-    /// names ignore case, with the key of its object. A key that ends in `/`
-    /// is the marker of a directory, and the entry is a directory.
-    fn twin(&self, key: &str) -> Option<(String, Arc<Entry>)> {
-        if !self.fold {
-            return None;
-        }
-        let (name, marker) = match key.strip_suffix('/') {
-            Some(name) => (name, true),
-            None => (key, false),
-        };
-        let entry = self.entries.get(&self.slot(name))?;
-        if entry.is_dir() != marker {
-            return None;
-        }
-        let state = entry.state();
-        (!state.detached && state.key != name).then(|| (state.write_key(), Arc::clone(entry)))
-    }
-
-    /// Notes that a request deletes `keys`. Returns the keys among them that
-    /// name the other spelling of a key an entry holds, each with that key.
+    /// Check each other spelling before deleting a key on a store that
+    /// might treat two spellings as one object.
     fn claim(&mut self, keys: &[String]) -> Vec<(String, String)> {
-        let twins: Vec<(String, String)> = keys
-            .iter()
-            .filter_map(|key| self.twin(key).map(|(twin, _)| (key.clone(), twin)))
-            .collect();
+        let mut twins = Vec::new();
+        if self.fold {
+            for key in keys {
+                let name = key.strip_suffix('/').unwrap_or(key);
+                for entry in self.at(&self.slot(name)) {
+                    if entry.is_dir() == key.ends_with('/') {
+                        let state = entry.state();
+                        if !state.detached && state.key != name {
+                            twins.push((key.clone(), state.write_key()));
+                        }
+                    }
+                }
+            }
+        }
         for key in keys {
             let name = self.slot(key);
             add(&mut self.deleting, name);
@@ -1251,7 +1243,7 @@ impl Subtree {
             .iter()
             .map(|held| Arc::as_ptr(&held.entry))
             .collect();
-        for entry in index.entries_under(&self.prefix) {
+        for entry in index.entries_under(&self.prefix).cloned() {
             if known.insert(Arc::as_ptr(&entry)) {
                 entry.state().handles += 1;
                 self.held.push(self.overlay.held(entry));
@@ -1290,6 +1282,17 @@ impl Drop for Subtree {
         let mut index = self.overlay.lock();
         index.moving.remove(&self.prefix);
         index.unfence(&self.prefix);
+    }
+}
+
+pub(super) struct FirstChange<'a> {
+    overlay: &'a Overlay,
+    name: Slot,
+}
+
+impl Drop for FirstChange<'_> {
+    fn drop(&mut self) {
+        self.overlay.lock().changing.remove(&self.name);
     }
 }
 
@@ -1375,6 +1378,12 @@ pub(super) struct Observed {
 }
 
 impl Observed {
+    pub(super) fn other_file(&self, key: &str) -> Option<String> {
+        let state = self.entry.state();
+        (!state.is_dir() && state.key != key && self.matches(&self.entry, &state))
+            .then(|| state.key.clone())
+    }
+
     fn matches(&self, entry: &Arc<Entry>, state: &State) -> bool {
         Arc::ptr_eq(&self.entry, entry)
             && self.generation == state.generation
@@ -1585,13 +1594,20 @@ impl Overlay {
     /// Take pending changes immediately, or remember which base the
     /// lookup starts from.
     pub(super) fn begin_lookup(self: &Arc<Self>, key: &str) -> Lookup {
-        let slot = self.slot(key);
         let index = self.lock();
-        let Some(entry) = index.entries.get(&slot) else {
+        let Some(entry) = index.matching(key) else {
             return Lookup::Store(None);
         };
         let mut state = entry.state();
-        if !state.pending() {
+        // An edit to an existing object must not mask an exact lookup of
+        // another spelling. Local creates and renames still own the name.
+        let check_spelling = state.key != key
+            && state
+                .base
+                .as_ref()
+                .is_some_and(|base| state.is_write_key(&base.key))
+            && !state.gone.iter().any(|old| old == key);
+        if !state.pending() || check_spelling {
             return Lookup::Store(Some(Observed {
                 entry: Arc::clone(entry),
                 generation: state.generation,
@@ -1605,7 +1621,7 @@ impl Overlay {
     /// The entry for `key`, if there is one that holds something that is not
     /// in the bucket.
     pub(super) fn peek(&self, key: &str) -> Option<Arc<Entry>> {
-        let entry = self.lock().entries.get(&self.slot(key)).cloned()?;
+        let entry = self.lock().matching(key).cloned()?;
         let pending = entry.state().pending();
         pending.then_some(entry)
     }
@@ -1637,7 +1653,7 @@ impl Overlay {
         if changed() {
             return Ok(None);
         }
-        let held = index.entries.get(&slot).cloned();
+        let held = index.exact(&key).cloned();
         if let Some(entry) = &held {
             let mut state = entry.state();
             let refresh = io.is_some()
@@ -1653,6 +1669,11 @@ impl Overlay {
                 drop(state);
                 return Ok(Some(self.held(Arc::clone(entry))));
             }
+        }
+        // Another lookup may have installed a different spelling while the
+        // request ran. Check whether the store treats them as one object.
+        if observed.is_none() && index.at(&slot).next().is_some() {
+            return Ok(None);
         }
         if index.reserved.contains(&slot) || (!is_dir && index.hides(&key)) {
             return Err(SmbError::NotFound);
@@ -1670,11 +1691,11 @@ impl Overlay {
             state.detached = state.handles > 0;
             index.recount(&entry, &mut state, false);
             drop(state);
-            index.remove_entry(&slot);
+            index.vacate(&key, &entry);
         }
         let entry = Entry::found(found, ahead);
         entry.state().handles = 1;
-        index.put_entry(slot, Arc::clone(&entry));
+        index.put_entry(Arc::clone(&entry));
         Ok(Some(self.held(entry)))
     }
 
@@ -1691,7 +1712,7 @@ impl Overlay {
         let key = entry.state().key.clone();
         let slot = self.slot(&key);
         let mut index = self.lock();
-        if index.entries.contains_key(&slot) || index.reserved.contains(&slot) {
+        if index.at(&slot).next().is_some() || index.reserved.contains(&slot) {
             return Err(SmbError::Exists);
         }
         if index.below(&index.moving, &key) {
@@ -1706,7 +1727,7 @@ impl Overlay {
             state.may_exist |= index.hides(&state.key);
             self.schedule(&entry, &mut state);
         }
-        index.put_entry(slot, Arc::clone(&entry));
+        index.put_entry(Arc::clone(&entry));
         Ok(self.held(entry))
     }
 
@@ -1737,21 +1758,17 @@ impl Overlay {
     pub(super) fn spelling(&self, key: &str) -> Option<String> {
         let (prefix, depth) = self.below_bounds(key);
         let index = self.lock();
-        index
-            .entries
-            .range(prefix.clone()..)
-            .take_while(|(slot, _)| slot.starts_with(&prefix))
-            .find_map(|(_, entry)| {
-                let state = entry.state();
-                state.pending().then(|| {
-                    state
-                        .key
-                        .split('/')
-                        .take(depth)
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
+        index.entries_under(&prefix).find_map(|entry| {
+            let state = entry.state();
+            state.pending().then(|| {
+                state
+                    .key
+                    .split('/')
+                    .take(depth)
+                    .collect::<Vec<_>>()
+                    .join("/")
             })
+        })
     }
 
     /// The entries below the directory `key` that hold something that is not
@@ -1760,12 +1777,7 @@ impl Overlay {
         let (prefix, depth) = self.below_bounds(key);
         let entries: Vec<Arc<Entry>> = {
             let index = self.lock();
-            index
-                .entries
-                .range(prefix.clone()..)
-                .take_while(|(slot, _)| slot.starts_with(&prefix))
-                .map(|(_, entry)| Arc::clone(entry))
-                .collect()
+            index.entries_under(&prefix).cloned().collect()
         };
         let mut below = Below::default();
         for entry in entries {
@@ -1899,7 +1911,7 @@ impl Overlay {
         index.moving.insert(prefix.clone());
         let held = index
             .entries_under(&prefix)
-            .into_iter()
+            .cloned()
             .map(|entry| {
                 entry.state().handles += 1;
                 self.held(entry)
@@ -1923,13 +1935,12 @@ impl Overlay {
         let mut index = self.lock();
         let count = entries.len();
         for entry in entries {
-            let slot = self.slot(&entry.state().key);
             {
                 let mut state = entry.state();
                 index.recount(&entry, &mut state, true);
                 self.schedule(&entry, &mut state);
             }
-            let taken = index.put_entry(slot, entry);
+            let taken = index.put_entry(entry);
             debug_assert!(taken.is_none(), "two recovered entries have one name");
         }
         let now = Instant::now();
@@ -1964,6 +1975,33 @@ impl Overlay {
         self.drop_entry(&mut index, entry, keys, id);
         drop(index);
         self.touch();
+    }
+
+    /// Recovery accepts one pending record per slot. Hold the slot from
+    /// the first edit until the entry itself shows the pending change.
+    /// The caller holds the entry's `io` lock.
+    pub(super) fn first_change(&self, entry: &Entry) -> SmbResult<Option<FirstChange<'_>>> {
+        if !self.fold {
+            return Ok(None);
+        }
+        let name = {
+            let state = entry.state();
+            state.attached()?;
+            if state.pending() {
+                return Ok(None);
+            }
+            self.slot(&state.key)
+        };
+        let mut index = self.lock();
+        if index.at(&name).any(|held| held.state().pending())
+            || !index.changing.insert(name.clone())
+        {
+            return Err(SmbError::Sharing);
+        }
+        Ok(Some(FirstChange {
+            overlay: self,
+            name,
+        }))
     }
 
     /// Reserves the name `to` for a rename of `entry`, which replaces
@@ -2022,7 +2060,7 @@ impl Overlay {
             index.recount(entry, &mut state, true);
             self.schedule(entry, &mut state);
         }
-        let displaced = index.put_entry(self.slot(to), Arc::clone(entry));
+        let displaced = index.put_entry(Arc::clone(entry));
         debug_assert!(
             displaced.is_none(),
             "an entry holds a name that a rename reserved"
@@ -2082,7 +2120,7 @@ impl Overlay {
                 index.recount(&moved.entry, &mut state, true);
                 self.schedule(&moved.entry, &mut state);
             }
-            index.put_entry(self.slot(&moved.to), Arc::clone(&moved.entry));
+            index.put_entry(Arc::clone(&moved.entry));
         }
         drop(index);
         self.touch();
@@ -2202,8 +2240,7 @@ impl Overlay {
         let mut index = self.lock();
         let mut state = entry.state();
         let attached = index
-            .entries
-            .get(&self.slot(&state.key))
+            .exact(&state.key)
             .is_some_and(|held| Arc::ptr_eq(held, entry));
         index.recount(entry, &mut state, attached);
     }
@@ -2355,7 +2392,7 @@ impl Overlay {
         keys.iter()
             .filter(|key| index.tombs.contains_key(*key))
             .filter(|key| {
-                index.entries.get(&index.slot(key)).is_some_and(|entry| {
+                index.exact(key).is_some_and(|entry| {
                     let state = entry.state();
                     !entry.is_dir() && !state.detached && state.key == **key && state.recorded
                 })
@@ -2803,7 +2840,7 @@ mod tests {
         let new = overlay.insert_new(plain("f")).unwrap();
         drop(old);
         assert_eq!(overlay.len(), 1);
-        let held = Arc::clone(overlay.lock().entries.get(&overlay.slot("f")).unwrap());
+        let held = Arc::clone(overlay.lock().exact("f").unwrap());
         assert!(Arc::ptr_eq(&held, &new.entry));
     }
 
@@ -4266,7 +4303,7 @@ mod tests {
         let reservation = overlay.reserve("t", &renamed, Some(&replaced)).unwrap();
         assert!(overlay.reserve("T", &renamed, Some(&replaced)).is_err());
         assert!(overlay.insert_new(plain("free")).is_ok());
-        drop(overlay.lock().entries.remove(&overlay.slot("t")));
+        overlay.lock().vacate("T", &replaced);
         assert!(overlay.insert_new(plain("t")).is_err(), "reserved");
         drop(reservation);
         assert!(overlay.insert_new(plain("t")).is_ok());
