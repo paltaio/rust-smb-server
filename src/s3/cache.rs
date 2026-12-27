@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
 use super::backend::Shared;
 use super::keys::{DirListing, FileStamp, Row, RowEdit, Slot, last_name, parent_key, slot};
+use super::lookup::{HeadFetch, HeadKey, Reading};
 use super::object::ObjectHead;
 
 /// Most keys the cache remembers a lookup of.
@@ -237,6 +238,7 @@ struct Read {
     /// after the rows were dropped, after a change to another spelling of
     /// `dir`, after more changes than are kept, or once the read is done.
     keep: bool,
+    superseded: bool,
 }
 
 impl Read {
@@ -276,7 +278,7 @@ pub(super) struct KeyRead {
     cache: Arc<Mutex<MetaCache>>,
     name: Slot,
     epoch: Arc<AtomicU64>,
-    start: u64,
+    pub(super) start: u64,
 }
 
 impl Shared {
@@ -347,6 +349,8 @@ pub(super) struct MetaCache {
     listings: Lru<Learned<Arc<DirListing>>>,
     reads: HashMap<u64, Read>,
     next_read: u64,
+    pub(super) lists: HashMap<String, (u64, Weak<Reading>)>,
+    pub(super) heads: HashMap<HeadKey, (u64, Weak<HeadFetch>)>,
 }
 
 impl MetaCache {
@@ -364,6 +368,8 @@ impl MetaCache {
             listings: Lru::new(rows, fold),
             reads: HashMap::new(),
             next_read: 0,
+            lists: HashMap::new(),
+            heads: HashMap::new(),
         }
     }
 
@@ -570,8 +576,7 @@ impl MetaCache {
     /// store.
     pub(super) fn begin_read(&mut self, dir: &str, now: Instant) -> (u64, Option<Arc<DirListing>>) {
         let cached = self.listing(dir, now);
-        let id = self.next_read;
-        self.next_read += 1;
+        let id = self.read_id();
         self.reads.insert(
             id,
             Read {
@@ -580,9 +585,25 @@ impl MetaCache {
                 changed: false,
                 changes: Vec::new(),
                 keep: cached.is_none(),
+                superseded: false,
             },
         );
         (id, cached)
+    }
+
+    pub(super) fn read_id(&mut self) -> u64 {
+        let id = self.next_read;
+        self.next_read += 1;
+        id
+    }
+
+    /// A later fetch has its own view of the store. Only it can fill the cache.
+    pub(super) fn supersede(&mut self, dir: &str) {
+        if let Some((id, _)) = self.lists.remove(dir)
+            && let Some(read) = self.reads.get_mut(&id)
+        {
+            read.superseded = true;
+        }
     }
 
     /// Ends the read `id`.
@@ -627,7 +648,9 @@ impl MetaCache {
         match replay(listing, changes, fold) {
             Ok(listing) => {
                 let listing = Arc::new(listing);
-                self.put_listing(&dir, Arc::clone(&listing), now);
+                if !read.superseded {
+                    self.put_listing(&dir, Arc::clone(&listing), now);
+                }
                 listing
             }
             Err(listing) => Arc::new(listing),

@@ -1,8 +1,11 @@
 //! What a path names in the store, and the entries of a directory.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
 
-use tokio::time::Instant;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
 
 use crate::backend::FileInfo;
 use crate::error::{SmbError, SmbResult};
@@ -10,7 +13,7 @@ use crate::path::{SmbPath, is_valid_component};
 
 use super::backend::Shared;
 use super::cache::{KeyRead, Known};
-use super::client::{ListRequest, MAX_LISTED};
+use super::client::{ListRequest, MAX_LISTED, S3Client};
 use super::error::S3Error;
 use super::keys::{
     DirListing, ListingBuilder, MAX_KEY_LEN, Row, RowKind, child_key, dir_prefix, join_key,
@@ -47,6 +50,12 @@ pub(super) struct FileRef {
 pub(super) enum Located {
     Present(Held, String),
     Missing(KeyRead, String),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Probe {
+    Read,
+    Claim,
 }
 
 /// What a name resolves to.
@@ -183,7 +192,10 @@ impl Shared {
                 Lookup::Store(observed) => observed,
             };
             let result = match parent {
-                Some(dir) => self.lookup_in(dir, last_name(&key), retry).await,
+                Some(dir) => {
+                    self.lookup_in(dir, last_name(&key), retry, Probe::Claim)
+                        .await
+                }
                 None => self.lookup(path, retry).await,
             };
             let mut found = match result {
@@ -382,7 +394,7 @@ impl Shared {
                 Err(SmbError::PathNotFound)
             };
         }
-        if let Some(found) = self.exact(&dir, name, retry).await? {
+        if let Some(found) = self.exact(&dir, name, retry, Probe::Read).await? {
             return Ok(found);
         }
         if !self.case_insensitive {
@@ -394,12 +406,12 @@ impl Shared {
             None => true,
             Some((parent, above)) => {
                 let grandparent = path_key(&self.prefix, above)?;
-                let found = self.exact(&grandparent, parent, retry).await?;
+                let found = self.exact(&grandparent, parent, retry, Probe::Read).await?;
                 matches!(found, Some(Found::Dir(_)))
             }
         };
         if exact_parent {
-            self.fold_in(&dir, name, retry).await
+            self.fold_in(&dir, name, retry, Probe::Read).await
         } else {
             self.lookup_folded(parents, name, retry).await
         }
@@ -412,14 +424,15 @@ impl Shared {
         dir: &DirRef,
         name: &str,
         retry: &Retry,
+        probe: Probe,
     ) -> SmbResult<Found> {
         if !is_valid_component(name) {
             return Err(SmbError::NotFound);
         }
-        let found = if let Some(found) = self.exact(&dir.key, name, retry).await? {
+        let found = if let Some(found) = self.exact(&dir.key, name, retry, probe).await? {
             Ok(found)
         } else if self.case_insensitive {
-            self.fold_in(&dir.key, name, retry).await
+            self.fold_in(&dir.key, name, retry, probe).await
         } else {
             Err(SmbError::NotFound)
         };
@@ -435,12 +448,16 @@ impl Shared {
     /// The error for a name that no key spells exactly in the directory
     /// `parents` names, spelled as given: `NotFound` if the directory exists,
     /// else `PathNotFound`.
-    async fn missing_in(&self, parents: &[String], retry: &Retry) -> SmbResult<SmbError> {
+    async fn missing_in(
+        self: &Arc<Self>,
+        parents: &[String],
+        retry: &Retry,
+    ) -> SmbResult<SmbError> {
         let Some((name, above)) = parents.split_last() else {
             return Ok(SmbError::NotFound);
         };
         let dir = path_key(&self.prefix, above)?;
-        Ok(match self.exact(&dir, name, retry).await? {
+        Ok(match self.exact(&dir, name, retry, Probe::Read).await? {
             Some(Found::Dir(_)) => SmbError::NotFound,
             _ => SmbError::PathNotFound,
         })
@@ -464,13 +481,19 @@ impl Shared {
             };
             dir = child_key(&dir, &row.name)?;
         }
-        self.fold_in(&dir, name, retry).await
+        self.fold_in(&dir, name, retry, Probe::Read).await
     }
 
     /// The entry of `dir` named `name` or, failing that, spelled with other
     /// case.
-    async fn fold_in(self: &Arc<Self>, dir: &str, name: &str, retry: &Retry) -> SmbResult<Found> {
-        let listing = self.listing(dir, retry).await?;
+    async fn fold_in(
+        self: &Arc<Self>,
+        dir: &str,
+        name: &str,
+        retry: &Retry,
+        probe: Probe,
+    ) -> SmbResult<Found> {
+        let listing = self.listed(dir, retry, probe).await?.rows;
         let Some(row) =
             listing.find_folded(name, |row| self.row_visible(&join_key(dir, &row.name), row))
         else {
@@ -492,7 +515,13 @@ impl Shared {
 
     /// The entry of `dir` named exactly `name`, from what is cached, or else
     /// from the store. `None` if there is no such entry.
-    async fn exact(&self, dir: &str, name: &str, retry: &Retry) -> SmbResult<Option<Found>> {
+    async fn exact(
+        self: &Arc<Self>,
+        dir: &str,
+        name: &str,
+        retry: &Retry,
+        probe: Probe,
+    ) -> SmbResult<Option<Found>> {
         let key = child_key(dir, name)?;
         let now = Instant::now();
         let (known, parent) = {
@@ -514,7 +543,7 @@ impl Shared {
                 // A lookup past a pending delete may have cached this listing
                 // before another client added a sibling.
                 None if self.case_insensitive && self.overlay.has_hidden_below(dir) => {
-                    self.known_from_store(&key, retry).await?
+                    self.known_from_store(&key, retry, probe).await?
                 }
                 _ => Known::Missing,
             },
@@ -525,7 +554,7 @@ impl Shared {
                 {
                     return Ok(None);
                 }
-                self.known_from_store(&key, retry).await?
+                self.known_from_store(&key, retry, probe).await?
             }
         };
         Ok(found(key, name, known).and_then(|found| self.visible(found)))
@@ -533,17 +562,29 @@ impl Shared {
 
     /// What the store has at `key`: a HEAD of the key and a listing of the
     /// keys below it go out together, and a directory wins over an object.
-    async fn known_from_store(&self, key: &str, retry: &Retry) -> SmbResult<Known> {
-        let read = self.read_key(key);
+    async fn known_from_store(
+        self: &Arc<Self>,
+        key: &str,
+        retry: &Retry,
+        probe: Probe,
+    ) -> SmbResult<Known> {
+        let read = Arc::new(self.read_key(key));
         let prefix = dir_prefix(key);
-        let (head, first) = tokio::join!(
-            self.head_if_any(key, retry),
-            self.first_key_below(&prefix, retry),
-        );
+        // A create or rename must be able to claim a name while a previous
+        // probe is still waiting for its answer.
+        let head = async {
+            match probe {
+                Probe::Read => self.head_if_any(key, None, &read, retry).await,
+                Probe::Claim => object_head(&self.client, key, retry.clone()).await,
+            }
+        };
+        let (head, first) = tokio::join!(head, self.first_key_below(&prefix, retry));
         let known = match first.map_err(S3Error::into_smb_error)? {
             Some(first) => {
                 let marker = if first == prefix {
-                    self.marker_head(&prefix, retry).await?
+                    self.head_if_any(&prefix, None, &read, retry)
+                        .await
+                        .map_err(S3Error::into_smb_error)?
                 } else {
                     None
                 };
@@ -559,28 +600,37 @@ impl Shared {
     }
 
     /// What the store has at `key` when a listing has named the entry.
-    async fn known_from_row(&self, key: &str, row: &Row, retry: &Retry) -> SmbResult<Known> {
-        let read = self.read_key(key);
-        let known = match &row.kind {
-            RowKind::Dir => {
-                if let Some(known @ Known::Dir(_)) = self.cache().known(key, Instant::now()) {
-                    return Ok(known);
-                }
-                Known::Dir(self.marker_head(&dir_prefix(key), retry).await?)
-            }
-            RowKind::File(stamp) => {
-                if let Some(head) = self.cache().head_for_row(key, stamp) {
-                    return Ok(Known::File(head));
-                }
-                match self.head_if_any(key, retry).await {
-                    Ok(Some(head)) => Known::File(head),
-                    Ok(None) => Known::Missing,
-                    Err(e) => return Err(e.into_smb_error()),
-                }
-            }
-        };
-        read.publish(key, known.clone());
-        Ok(known)
+    async fn known_from_row(
+        self: &Arc<Self>,
+        key: &str,
+        row: &Row,
+        retry: &Retry,
+    ) -> SmbResult<Known> {
+        let read = Arc::new(self.read_key(key));
+        let head = self
+            .head_if_any(key, Some(&row.kind), &read, retry)
+            .await
+            .map_err(S3Error::into_smb_error)?;
+        Ok(match row.kind {
+            RowKind::Dir => Known::Dir(head),
+            RowKind::File(_) => head.map_or_else(
+                || {
+                    read.publish(key, Known::Missing);
+                    Known::Missing
+                },
+                Known::File,
+            ),
+        })
+    }
+
+    pub(super) async fn row_head(
+        self: &Arc<Self>,
+        key: &str,
+        kind: &RowKind,
+        retry: &Retry,
+    ) -> Result<Option<Arc<ObjectHead>>, S3Error> {
+        let read = Arc::new(self.read_key(key));
+        self.head_if_any(key, Some(kind), &read, retry).await
     }
 
     /// The first key below `prefix`, if there is any.
@@ -608,23 +658,73 @@ impl Shared {
     }
 
     /// The description of the object at `key`, or `None` if there is none.
-    pub(super) async fn head_if_any(
-        &self,
+    async fn head_if_any(
+        self: &Arc<Self>,
         key: &str,
+        kind: Option<&RowKind>,
+        read: &Arc<KeyRead>,
         retry: &Retry,
     ) -> Result<Option<Arc<ObjectHead>>, S3Error> {
-        match self.client.head_object(key, retry.clone()).await {
-            Ok(head) => Ok(Some(Arc::new(head))),
-            Err(e) if e.is_no_such_key() => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// The marker object of a directory whose keys start with `prefix`.
-    async fn marker_head(&self, prefix: &str, retry: &Retry) -> SmbResult<Option<Arc<ObjectHead>>> {
-        self.head_if_any(prefix, retry)
+        let at = if matches!(kind, Some(RowKind::Dir)) {
+            dir_prefix(key)
+        } else {
+            key.to_owned()
+        };
+        let version = match kind {
+            Some(RowKind::File(stamp)) => {
+                Some((stamp.etag.clone(), stamp.size, stamp.last_modified))
+            }
+            _ => None,
+        };
+        let id = HeadKey {
+            at: at.clone(),
+            version,
+            epoch: read.start,
+        };
+        let fetch = {
+            let mut cache = self.cache();
+            // Another listing may have filled the cache while this row waited.
+            match kind {
+                Some(RowKind::Dir) => {
+                    if let Some(Known::Dir(marker)) = cache.known(key, Instant::now()) {
+                        return Ok(marker);
+                    }
+                }
+                Some(RowKind::File(stamp)) => {
+                    if let Some(head) = cache.head_for_row(key, stamp) {
+                        return Ok(Some(head));
+                    }
+                }
+                None => {}
+            }
+            if let Some(fetch) = cache.heads.get(&id).and_then(|(_, fetch)| fetch.upgrade()) {
+                fetch
+            } else {
+                let serial = cache.read_id();
+                let pending = Pending::Head(Arc::clone(self), id.clone(), serial);
+                let fetch = Arc::new(Flight::new(pending));
+                cache.heads.insert(id, (serial, Arc::downgrade(&fetch)));
+                fetch
+            }
+        };
+        fetch
+            .wait(retry, || {
+                let client = self.client.clone();
+                let object = at;
+                let row = kind.map(|_| Arc::clone(read));
+                async move {
+                    let head = object_head(&client, &object, store_retry()).await?;
+                    if let Some(read) = row {
+                        if let Some(key) = object.strip_suffix('/') {
+                            read.publish(key, Known::Dir(head.clone()));
+                        } else if let Some(head) = &head {
+                            read.publish(&object, Known::File(Arc::clone(head)));
+                        }
+                    }
+                    Ok(head)
+                }
+            })
             .await
-            .map_err(S3Error::into_smb_error)
     }
 
     /// All the entries of the directory with key `dir`, from the cache if it
@@ -635,7 +735,7 @@ impl Shared {
         dir: &str,
         retry: &Retry,
     ) -> SmbResult<Arc<DirListing>> {
-        Ok(self.listed(dir, retry).await?.rows)
+        Ok(self.listed(dir, retry, Probe::Read).await?.rows)
     }
 
     /// [`listing`](Self::listing), with a note of whether the backend changed
@@ -646,8 +746,9 @@ impl Shared {
         self: &Arc<Self>,
         dir: &str,
         retry: &Retry,
-    ) -> SmbResult<Listed<'_>> {
-        let listed = self.read_listing(dir, retry).await?;
+        probe: Probe,
+    ) -> SmbResult<Listed> {
+        let listed = self.read_listing(dir, retry, probe).await?;
         if self.case_insensitive && self.overlay.has_hidden_below(dir) {
             self.distinguish_rows(dir, &listed.rows, retry).await?;
         }
@@ -698,14 +799,69 @@ impl Shared {
         Ok(())
     }
 
-    async fn read_listing(&self, dir: &str, retry: &Retry) -> SmbResult<Listed<'_>> {
-        let (read, cached) = {
-            let (id, cached) = self.cache().begin_read(dir, Instant::now());
-            (Reading { shared: self, id }, cached)
+    async fn read_listing(
+        self: &Arc<Self>,
+        dir: &str,
+        retry: &Retry,
+        probe: Probe,
+    ) -> SmbResult<Listed> {
+        let read = {
+            let mut cache = self.cache();
+            // A name claim needs its own probe even when a browse is waiting.
+            if matches!(probe, Probe::Read)
+                && let Some((id, pending)) = cache.lists.get(dir)
+                && !cache.read_changed(*id)
+                && let Some(read) = pending.upgrade()
+            {
+                read
+            } else {
+                cache.supersede(dir);
+                let (id, cached) = cache.begin_read(dir, Instant::now());
+                let shared = Arc::clone(self);
+                if let Some(rows) = cached {
+                    return Ok(Listed {
+                        rows,
+                        read: Arc::new(Reading {
+                            shared,
+                            id,
+                            flight: None,
+                        }),
+                    });
+                }
+                let pending = Pending::List(Arc::clone(self), dir.to_owned(), id);
+                let flight = Flight::new(pending);
+                let read = Arc::new(Reading {
+                    shared,
+                    id,
+                    flight: Some(flight),
+                });
+                cache
+                    .lists
+                    .insert(dir.to_owned(), (id, Arc::downgrade(&read)));
+                read
+            }
         };
-        if let Some(rows) = cached {
-            return Ok(Listed { rows, read });
-        }
+        let flight = read
+            .flight
+            .as_ref()
+            .expect("a cold listing has a store request");
+        let rows = flight
+            .wait(retry, || {
+                let store = Arc::clone(self);
+                let key = dir.to_owned();
+                let id = read.id;
+                async move {
+                    let listing = store.fetch_listing(&key).await?;
+                    Ok(store.cache().keep_read(id, listing, Instant::now()))
+                }
+            })
+            .await
+            .map_err(S3Error::into_smb_error)?;
+        Ok(Listed { rows, read })
+    }
+
+    async fn fetch_listing(&self, dir: &str) -> Result<DirListing, S3Error> {
+        let retry = store_retry();
         let prefix = dir_prefix(dir);
         let mut builder = ListingBuilder::new(prefix.clone());
         let mut token: Option<String> = None;
@@ -716,20 +872,14 @@ impl Shared {
                 continuation_token: token.as_deref(),
                 max_keys: None,
             };
-            let page = self
-                .client
-                .list_objects(&request, retry.clone())
-                .await
-                .map_err(S3Error::into_smb_error)?;
+            let page = self.client.list_objects(&request, retry.clone()).await?;
             builder.add(&page);
             token = page.next_token;
             if token.is_none() {
                 break;
             }
         }
-        let listing = builder.finish().unwrap_or_default();
-        let rows = self.cache().keep_read(read.id, listing, Instant::now());
-        Ok(Listed { rows, read })
+        Ok(builder.finish().unwrap_or_default())
     }
 
     /// Whether the directory with key `dir` holds nothing: no entry of the
@@ -775,12 +925,12 @@ impl Shared {
 
 /// The rows of a directory. The cache notes the changes the backend makes to
 /// them until this is dropped.
-pub(super) struct Listed<'a> {
+pub(super) struct Listed {
     pub(super) rows: Arc<DirListing>,
-    read: Reading<'a>,
+    read: Arc<Reading>,
 }
 
-impl Listed<'_> {
+impl Listed {
     /// Whether the backend changed the rows of the directory since the read of
     /// them began. The rows already show the changes made until the read
     /// ended.
@@ -791,20 +941,138 @@ impl Listed<'_> {
 
 /// A read of a directory listing, which the cache knows of until this is
 /// dropped.
-struct Reading<'a> {
-    shared: &'a Shared,
+pub(super) struct Reading {
+    shared: Arc<Shared>,
+    flight: Option<Flight<Arc<DirListing>>>,
     id: u64,
 }
 
-impl Reading<'_> {
+impl Reading {
     fn changed(&self) -> bool {
         self.shared.cache().read_changed(self.id)
     }
 }
 
-impl Drop for Reading<'_> {
+impl Drop for Reading {
     fn drop(&mut self) {
         self.shared.cache().end_read(self.id);
+    }
+}
+
+async fn object_head(
+    client: &S3Client,
+    key: &str,
+    retry: Retry,
+) -> Result<Option<Arc<ObjectHead>>, S3Error> {
+    match client.head_object(key, retry).await {
+        Ok(head) => Ok(Some(Arc::new(head))),
+        Err(e) if e.is_no_such_key() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct HeadKey {
+    at: String,
+    version: Option<(String, u64, SystemTime)>,
+    epoch: u64,
+}
+
+pub(super) type HeadFetch = Flight<Option<Arc<ObjectHead>>>;
+
+// The task drops its registration before waking waiters, including on panic.
+// The last waiter also removes it synchronously when cancelling the task.
+#[derive(Clone)]
+enum Pending {
+    List(Arc<Shared>, String, u64),
+    Head(Arc<Shared>, HeadKey, u64),
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        match self {
+            Self::List(shared, dir, id) => {
+                let mut cache = shared.cache();
+                if cache
+                    .lists
+                    .get(dir)
+                    .is_some_and(|(current, _)| current == id)
+                {
+                    cache.lists.remove(dir);
+                }
+            }
+            Self::Head(shared, key, id) => {
+                let mut cache = shared.cache();
+                if cache
+                    .heads
+                    .get(key)
+                    .is_some_and(|(current, _)| current == id)
+                {
+                    cache.heads.remove(key);
+                }
+            }
+        }
+    }
+}
+
+// Each waiter bounds the request by its own deadline. The last waiter
+// aborts the task, even when the store is still waiting for a reply.
+fn store_retry() -> Retry {
+    Retry::within(Duration::MAX)
+}
+
+pub(super) struct Flight<T> {
+    pending: Pending,
+    task: OnceLock<Fetch<T>>,
+}
+
+struct Fetch<T> {
+    task: JoinHandle<()>,
+    result: watch::Receiver<Result<T, S3Error>>,
+}
+
+impl<T: Clone + Send + Sync + 'static> Flight<T> {
+    fn new(pending: Pending) -> Self {
+        Self {
+            pending,
+            task: OnceLock::new(),
+        }
+    }
+
+    async fn wait<F>(&self, retry: &Retry, fetch: impl FnOnce() -> F) -> Result<T, S3Error>
+    where
+        F: Future<Output = Result<T, S3Error>> + Send + 'static,
+    {
+        // Spawn outside the cache lock. Shutdown can drop the task immediately.
+        let task = self.task.get_or_init(|| {
+            let (send, result) = watch::channel(Err(S3Error::Stopped));
+            let guard = self.pending.clone();
+            let work = fetch();
+            let task = tokio::spawn(async move {
+                let answer = work.await;
+                drop(guard);
+                let _ = send.send(answer);
+            });
+            Fetch { task, result }
+        });
+        let mut result = task.result.clone();
+        match retry {
+            Retry::Foreground { deadline } => timeout_at(*deadline, result.changed())
+                .await
+                .map_err(|_| S3Error::DeadlineExceeded)?,
+            Retry::Background { stop } => tokio::select! {
+                ready = result.changed() => ready,
+                () = stop.stopped() => return Err(S3Error::Stopped),
+            },
+        }
+        .map_err(|_| S3Error::Stopped)?;
+        result.borrow().clone()
+    }
+}
+
+impl<T> Drop for Fetch<T> {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

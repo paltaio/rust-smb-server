@@ -15,8 +15,8 @@ use crate::wildcard::{Pattern, has_wildcard, without_match_all};
 
 use super::backend::Shared;
 use super::cache::Known;
-use super::keys::{Row, RowKind, dir_prefix, join_key};
-use super::lookup::DirRef;
+use super::keys::{Row, RowKind, join_key};
+use super::lookup::{DirRef, Probe};
 use super::merge::{Direct, Picked, Source, merge};
 use super::meta;
 use super::object::ObjectHead;
@@ -27,7 +27,6 @@ struct Fetch {
     /// Where the entry is among the rows.
     at: usize,
     key: String,
-    is_dir: bool,
 }
 
 /// How many times the listing of a directory is read, when the directory
@@ -68,7 +67,7 @@ pub(super) async fn list_entries(
     let (listing, below, direct, hidden) = loop {
         let started = Instant::now();
         let read_retry = Retry::Foreground { deadline: limit };
-        let listed = match shared.listed(&dir.key, &read_retry).await {
+        let listed = match shared.listed(&dir.key, &read_retry, Probe::Read).await {
             Ok(listed) => listed,
             Err(e) => match earlier.take() {
                 Some(read) => {
@@ -199,7 +198,7 @@ async fn single(
             info: entry.info(shared.built),
         }]);
     }
-    match shared.lookup_in(dir, name, retry).await {
+    match shared.lookup_in(dir, name, retry, Probe::Read).await {
         Ok(found) => Ok(vec![DirEntry {
             info: shared
                 .overlay
@@ -238,19 +237,11 @@ async fn row_heads(
             match &row.kind {
                 RowKind::File(stamp) => match cache.head_for_row(&key, stamp) {
                     Some(head) => heads[at] = Some(head),
-                    None => wanted.push_back(Fetch {
-                        at,
-                        key,
-                        is_dir: false,
-                    }),
+                    None => wanted.push_back(Fetch { at, key }),
                 },
                 RowKind::Dir => match cache.known(&key, now) {
                     Some(Known::Dir(marker)) => heads[at] = marker,
-                    _ => wanted.push_back(Fetch {
-                        at,
-                        key,
-                        is_dir: true,
-                    }),
+                    _ => wanted.push_back(Fetch { at, key }),
                 },
             }
         }
@@ -266,8 +257,20 @@ async fn row_heads(
             {
                 let shared = Arc::clone(shared);
                 let retry = retry.clone();
+                let kind = rows[fetch.at].kind.clone();
                 running.spawn(async move {
-                    let head = shared.fetch_head(&fetch.key, fetch.is_dir, &retry).await;
+                    let head = shared
+                        .row_head(&fetch.key, &kind, &retry)
+                        .await
+                        .unwrap_or_else(|e| {
+                            debug!(
+                                status = e.http_status(),
+                                code = e.code(),
+                                request_id = e.request_id(),
+                                "a listed entry's times were not read"
+                            );
+                            None
+                        });
                     (fetch.at, head)
                 });
             }
@@ -284,44 +287,6 @@ async fn row_heads(
     // them.
     let _ = timeout_at(deadline, read).await;
     heads
-}
-
-impl Shared {
-    /// The description of the object at `key`, or of the marker of the
-    /// directory with that key, remembered for later lookups. `None` when
-    /// there is none or the request failed.
-    async fn fetch_head(&self, key: &str, is_dir: bool, retry: &Retry) -> Option<Arc<ObjectHead>> {
-        let at = if is_dir {
-            dir_prefix(key)
-        } else {
-            key.to_owned()
-        };
-        let read = self.read_key(key);
-        let (known, head) = match self.head_if_any(&at, retry).await {
-            Ok(Some(head)) => {
-                let known = if is_dir {
-                    Known::Dir(Some(Arc::clone(&head)))
-                } else {
-                    Known::File(Arc::clone(&head))
-                };
-                (Some(known), Some(head))
-            }
-            Ok(None) => (is_dir.then_some(Known::Dir(None)), None),
-            Err(e) => {
-                debug!(
-                    status = e.http_status(),
-                    code = e.code(),
-                    request_id = e.request_id(),
-                    "a listed entry's times were not read"
-                );
-                (None, None)
-            }
-        };
-        if let Some(known) = known {
-            read.publish(key, known);
-        }
-        head
-    }
 }
 
 #[cfg(test)]

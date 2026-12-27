@@ -344,6 +344,27 @@ impl S3Backend {
         self.shared.cache().limit_rows(rows);
     }
 
+    pub(crate) fn metadata_waiters(&self) -> (usize, usize) {
+        let cache = self.shared.cache();
+        (
+            cache
+                .lists
+                .values()
+                .map(|(_, read)| read.strong_count())
+                .sum(),
+            cache
+                .heads
+                .values()
+                .map(|(_, fetch)| fetch.strong_count())
+                .sum(),
+        )
+    }
+
+    pub(crate) fn metadata_requests(&self) -> usize {
+        let cache = self.shared.cache();
+        cache.lists.len() + cache.heads.len()
+    }
+
     /// How many reads of a directory listing are under way.
     pub(crate) fn listing_reads(&self) -> usize {
         self.shared.cache().reads()
