@@ -81,6 +81,11 @@ pub(super) enum Fault {
     Reply(Reply),
     /// Passes the request on, then closes the connection without an answer.
     DropAnswer,
+    /// Signals when the gateway has answered and waits before forwarding it.
+    HoldAnswer {
+        ready: Arc<Notify>,
+        release: Arc<Notify>,
+    },
     /// Passes the request on and sends the head of the answer and half of its
     /// body, then closes the connection.
     CutBody,
@@ -398,6 +403,11 @@ async fn serve(state: &State, client: TcpStream) -> io::Result<()> {
         };
         match fault {
             Some(Fault::DropAnswer) => return Ok(()),
+            Some(Fault::HoldAnswer { ready, release }) => {
+                ready.notify_one();
+                release.notified().await;
+                client.write_all(&answer).await?;
+            }
             Some(Fault::CutBody | Fault::CutReply(_) | Fault::StallBody) => {
                 client.write_all(&answer[..halfway(&answer)]).await?;
                 if matches!(fault, Some(Fault::StallBody)) {

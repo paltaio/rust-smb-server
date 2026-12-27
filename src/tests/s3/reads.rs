@@ -12,6 +12,7 @@ use super::proxy::{Fault, Reply};
 use super::share::{
     Rig, filetime, heads, is_data_read, open_handle, put_with, reads, requests, wait_until,
 };
+use super::uploads::{stored, sync, uploading};
 use crate::Handle;
 use crate::ntstatus::{
     STATUS_END_OF_FILE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_UNEXPECTED_IO_ERROR,
@@ -468,6 +469,45 @@ async fn a_read_after_an_outside_overwrite_returns_the_new_object_and_never_a_mi
     assert_eq!(again.size, u64::try_from(new.len()).unwrap());
     assert_eq!(heads(&rig.proxy) - heads_before, 2);
     assert_eq!(key_checks(&rig) - key_checks_before, 1);
+}
+
+#[tokio::test]
+async fn delayed_head_does_not_clobber_synced_state() {
+    let rig = Rig::writable_with(uploading).await;
+    let old = put(rig.store(), "f.bin", b"old").await;
+    let handle = open_handle(&rig.backend, "f.bin").await;
+    rig.proxy.inject(
+        is_data_read,
+        Fault::Reply(Reply::error(412, "PreconditionFailed")),
+        1,
+    );
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    rig.proxy.inject(
+        |seen| seen.method == "HEAD" && seen.target.ends_with("/f.bin"),
+        Fault::HoldAnswer {
+            ready: Arc::clone(&ready),
+            release: Arc::clone(&release),
+        },
+        1,
+    );
+
+    let (read, synced) = tokio::join!(handle.read(0, 100), async {
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("the proxy holds the original HEAD response");
+        handle.write(0, b"new content").await.unwrap();
+        sync(&rig.backend).await.unwrap();
+        let (bytes, head) = stored(&rig, "f.bin").await;
+        assert_eq!(bytes, b"new content");
+        assert_ne!(head.etag, old);
+        release.notify_one();
+        head
+    });
+
+    assert_eq!(handle.stat().await.unwrap().end_of_file, synced.size);
+    assert_eq!(read.unwrap(), "new content");
+    assert_eq!(handle.read(0, 100).await.unwrap(), "new content");
 }
 
 #[tokio::test]

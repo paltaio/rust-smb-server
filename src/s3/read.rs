@@ -13,7 +13,7 @@ use crate::error::{SmbError, SmbResult};
 
 use super::backend::Shared;
 use super::data::{DataFile, disk_error, read_full_at};
-use super::entry::{Base, Entry};
+use super::entry::{Base, Entry, State};
 use super::error::S3Error;
 use super::object::{ByteRange, ObjectHead};
 use super::readahead::{Claim, Outcome, ReadAhead, Version, assemble, extent, span};
@@ -24,13 +24,32 @@ enum Plan {
     /// Nothing: the read is of no bytes or past the end.
     Empty,
     /// The object of the base, which the entry has no local data over.
-    Base { key: String, head: Arc<ObjectHead> },
+    Base(BasePlan),
     /// Pieces of local data and of the base, in order.
     Local {
         file: Arc<DataFile>,
         base: Option<(String, Arc<ObjectHead>)>,
         pieces: Vec<(Range<u64>, bool)>,
     },
+}
+
+struct BasePlan {
+    key: String,
+    head: Arc<ObjectHead>,
+    generation: u64,
+    moved_to: Option<String>,
+}
+
+impl BasePlan {
+    fn matches(&self, state: &State) -> bool {
+        state.generation == self.generation
+            && state.key == self.moved_to.as_deref().unwrap_or(&self.key)
+            && state.local().is_none()
+            && state
+                .base
+                .as_ref()
+                .is_some_and(|base| base.key == self.key && Arc::ptr_eq(&base.head, &self.head))
+    }
 }
 
 impl Entry {
@@ -46,7 +65,12 @@ impl Entry {
             .map(|base| (base.key.clone(), Arc::clone(&base.head)));
         match state.local() {
             None => match base {
-                Some((key, head)) => Plan::Base { key, head },
+                Some((key, head)) => Plan::Base(BasePlan {
+                    moved_to: (state.key != key).then(|| state.key.clone()),
+                    key,
+                    head,
+                    generation: state.generation,
+                }),
                 None => Plan::Empty,
             },
             Some(local) => {
@@ -60,33 +84,25 @@ impl Entry {
         }
     }
 
-    /// Reads from `head`, the object at `key`, from now on, if the entry has
-    /// no local data and that is the key of its base.
-    fn follow_head(&self, ahead: &Arc<ReadAhead>, key: &str, head: Arc<ObjectHead>) {
+    /// A sync can replace the base and clear the local data while HEAD is in flight.
+    fn follow_head(
+        &self,
+        ahead: &Arc<ReadAhead>,
+        plan: BasePlan,
+        reply: Result<Arc<ObjectHead>, S3Error>,
+    ) -> SmbResult<()> {
         let mut state = self.state();
-        if state.local().is_some() || state.base.as_ref().is_none_or(|base| base.key != key) {
-            return;
+        if !plan.matches(&state) {
+            return Ok(());
         }
-        if let Some(base) = state.base.take() {
-            if state.key == key {
-                state.prior = Some(head.etag.clone()).filter(|etag| !etag.is_empty());
-            }
-            // The new pin is taken before the old one ends, so a version
-            // that stays is never unpinned and the chunks other reads have
-            // in flight for it are still kept.
-            state.base = Some(Base::new(ahead, base.key, head, true));
+        let head = reply.map_err(S3Error::into_smb_error)?;
+        if state.key == plan.key {
+            state.prior = Some(head.etag.clone()).filter(|etag| !etag.is_empty());
         }
-    }
-
-    /// Whether a read of the entry is still planned from `head`, the object at
-    /// `key`: the entry has no local data and that object is its base.
-    fn reads_from(&self, key: &str, head: &ObjectHead) -> bool {
-        let state = self.state();
-        state.local().is_none()
-            && state
-                .base
-                .as_ref()
-                .is_some_and(|base| base.key == key && base.head.same_object(head))
+        // Pin the new base before dropping the old pin to keep in-flight
+        // chunks when the version stays the same.
+        state.base = Some(Base::new(ahead, plan.key, head, true));
+        Ok(())
     }
 
     /// Whether a read of the entry is still planned over the local data in
@@ -120,7 +136,7 @@ impl Entry {
         let retry = shared.retry();
         let (mut replanned, mut refreshed) = (false, false);
         loop {
-            let (key, head) = match self.plan(offset, len) {
+            let plan = match self.plan(offset, len) {
                 Plan::Empty => return Ok(Bytes::new()),
                 Plan::Local { file, base, pieces } => {
                     let read = self
@@ -141,29 +157,29 @@ impl Entry {
                     replanned = true;
                     continue;
                 }
-                Plan::Base { key, head } => (key, head),
+                Plan::Base(plan) => plan,
             };
-            let error = match shared.fetch_version(&key, &head, offset, len, &retry).await {
+            let error = match shared
+                .fetch_version(&plan.key, &plan.head, offset, len, &retry)
+                .await
+            {
                 Fetched::Data(data) => return Ok(data),
                 Fetched::Failed(e) => return Err(e),
                 Fetched::Changed(error) => error,
             };
-            if !replanned && !self.reads_from(&key, &head) {
+            if !replanned && !plan.matches(&self.state()) {
                 debug!("the object under an entry moved while it was read");
-                shared.forget_file(&key);
+                shared.forget_file(&plan.key);
                 replanned = true;
                 continue;
             }
             if refreshed {
-                shared.forget_file(&key);
+                shared.forget_file(&plan.key);
                 return Err(error.into_smb_error());
             }
             debug!("an object changed after it was opened");
-            let head = shared
-                .refresh(&key, &retry)
-                .await
-                .map_err(S3Error::into_smb_error)?;
-            self.follow_head(&shared.ahead, &key, head);
+            let reply = shared.refresh(&plan.key, &retry).await;
+            self.follow_head(&shared.ahead, plan, reply)?;
             refreshed = true;
         }
     }
@@ -417,7 +433,13 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::s3::entry::State;
+
+    fn base_plan(entry: &Entry) -> BasePlan {
+        let Plan::Base(plan) = entry.plan(0, 1) else {
+            panic!("expected a base read");
+        };
+        plan
+    }
 
     #[test]
     fn a_read_refresh_updates_only_the_etag_of_the_target_key() {
@@ -429,7 +451,9 @@ mod tests {
         let refresh = |etag: &str| {
             let mut head = Base::at("file").head;
             Arc::make_mut(&mut head).etag = etag.to_owned();
-            entry.follow_head(&ahead, "file", head);
+            entry
+                .follow_head(&ahead, base_plan(&entry), Ok(head))
+                .unwrap();
         };
         refresh("\"new\"");
         assert_eq!(entry.state().prior.as_deref(), Some("\"new\""));
@@ -438,6 +462,24 @@ mod tests {
         entry.state().key = "moved".to_owned();
         refresh("\"source\"");
         assert_eq!(entry.state().prior, None);
+    }
+
+    #[test]
+    fn a_late_refresh_keeps_newer_metadata_even_when_the_etag_matches() {
+        let ahead = Arc::new(ReadAhead::new());
+        let mut state = State::new("file".to_owned(), false);
+        state.base = Some(Base::at("file"));
+        let entry = Entry::from_state(state);
+        let pending = base_plan(&entry);
+        let old = Arc::clone(&pending.head);
+        let mut newer = (*old).clone();
+        newer.last_modified += Duration::from_secs(1);
+        let modified = newer.last_modified;
+        entry
+            .follow_head(&ahead, base_plan(&entry), Ok(Arc::new(newer)))
+            .unwrap();
+        entry.follow_head(&ahead, pending, Ok(old)).unwrap();
+        assert_eq!(base_plan(&entry).head.last_modified, modified);
     }
 
     #[tokio::test(start_paused = true)]
