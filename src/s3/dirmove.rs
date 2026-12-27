@@ -564,7 +564,7 @@ fn step(shared: &Shared, entry: &Arc<Entry>, fresh: bool, to: &str) -> SmbResult
         Entry::record(&mut state, &shared.prefix, shared.built).map_err(SmbError::Io)?;
     record.key = to.to_owned();
     record.path = path_below(&shared.prefix, to);
-    record.gone.clone_from(&gone);
+    record.set_gone(&gone);
     record.remote = may_exist;
     record.generation += 1;
     record.marker_pending = is_dir;

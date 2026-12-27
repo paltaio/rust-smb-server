@@ -38,7 +38,7 @@ pub(super) fn keys_to_delete(state: &State) -> Vec<String> {
     keys
 }
 
-/// [`write_tombs`] for an entry that may be in a batch of a directory rename,
+/// Removes an entry that may be in a batch of a directory rename,
 /// which must not bring it back. With keys to delete, the tombstone record
 /// stands for the entry, and the batch record is written without it before
 /// that record goes. Without, the batch record is written without the entry
@@ -51,15 +51,16 @@ pub(super) fn leave_batch(
     shared: &Shared,
     cache: &CacheDir,
     batch: Option<&Arc<Batch>>,
-    id: &RecordId,
+    record: &TombstoneRecord,
     recorded: bool,
-    keys: &[String],
 ) -> SmbResult<Option<Left>> {
-    if keys.is_empty() {
-        return drop_record(shared, cache, batch, Some(id), recorded);
+    if record.keys.is_empty() {
+        return drop_record(shared, cache, batch, Some(&record.id), recorded);
     }
-    write_tombs(cache, id, recorded, keys)?;
-    Ok(batch.and_then(|batch| shared.overlay.left_batch(batch, id)))
+    cache
+        .write_record(&record.id, &record.encode())
+        .map_err(disk_error)?;
+    Ok(batch.and_then(|batch| shared.overlay.left_batch(batch, &record.id)))
 }
 
 /// Takes the entry `id`, which has nothing left to keep, out of the batch
@@ -84,8 +85,8 @@ pub(super) fn drop_record(
         _ => None,
     };
     let removed = match id {
-        Some(id) => write_tombs(cache, id, recorded, &[]),
-        None => Ok(()),
+        Some(id) if recorded => cache.remove_record(id).map_err(disk_error),
+        _ => Ok(()),
     };
     if let Err(e) = removed {
         if let Some(left) = left
@@ -96,27 +97,6 @@ pub(super) fn drop_record(
         return Err(e);
     }
     Ok(left)
-}
-
-/// Turns the record `id` of an entry that leaves into the tombstone record of
-/// `keys`, or removes it when there are no keys and the entry had a record.
-pub(super) fn write_tombs(
-    cache: &CacheDir,
-    id: &RecordId,
-    recorded: bool,
-    keys: &[String],
-) -> SmbResult<()> {
-    if keys.is_empty() {
-        if recorded {
-            cache.remove_record(id).map_err(disk_error)?;
-        }
-        return Ok(());
-    }
-    let record = TombstoneRecord {
-        id: id.clone(),
-        keys: keys.to_vec(),
-    };
-    cache.write_record(id, &record.encode()).map_err(disk_error)
 }
 
 /// Takes `keys`, which entries hold, off the records of the keys to delete. A
@@ -219,14 +199,14 @@ fn unlink_entry(shared: &Shared, held: &Held) -> SmbResult<()> {
             state.batch.clone(),
         )
     };
-    let keys = shared.overlay.tomb_keys(entry, None);
-    leave_batch(shared, cache, batch.as_ref(), &id, recorded, &keys)?;
+    let record = shared.overlay.tomb_record(&id, entry, None);
+    leave_batch(shared, cache, batch.as_ref(), &record, recorded)?;
     if let Err(e) = cache.remove_data(&id) {
         warn!(error = %e, "a data file that is no longer needed could not be removed");
     }
-    shared.overlay.unlinked(entry, &keys, &id);
+    shared.overlay.unlinked(entry, &record.keys, &id);
     drop(tombs);
-    supersede(shared, &keys);
+    supersede(shared, &record.keys);
     Ok(())
 }
 

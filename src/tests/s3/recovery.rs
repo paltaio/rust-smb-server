@@ -361,6 +361,7 @@ async fn a_key_to_delete_is_hidden_from_lookups_and_listings() {
     let record = Record::Tombstone(TombstoneRecord {
         id: RecordId::parse(&"a".repeat(32)).unwrap(),
         keys: vec!["gone.txt".to_owned()],
+        apart: Vec::new(),
     });
     fs::write(
         cache.path().join("records").join("a".repeat(32)),
@@ -382,6 +383,7 @@ fn tombstone(id: &str, keys: &[&str]) -> Record {
     Record::Tombstone(TombstoneRecord {
         id: RecordId::parse(id).unwrap(),
         keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        apart: Vec::new(),
     })
 }
 

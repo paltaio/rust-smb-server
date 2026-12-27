@@ -420,7 +420,7 @@ fn seal_with(
         (data, record, sealed.is_none())
     };
     if let Some(gone) = &gone {
-        record.gone.clone_from(gone);
+        record.set_gone(gone);
     }
     prepare(&mut record);
     let sealed = Sealed {
@@ -569,7 +569,7 @@ fn record_with(
         Entry::record(&mut state, &shared.prefix, shared.built).map_err(SmbError::Io)?
     };
     if let Some(gone) = &gone {
-        record.gone.clone_from(gone);
+        record.set_gone(gone);
     }
     prepare(&mut record);
     write_record(cache, &record)?;

@@ -187,7 +187,26 @@ pub(super) fn take_over(
 pub(super) fn settle(shared: &Shared, found: Vec<Variant>) -> SmbResult<()> {
     for Variant { key, owner, same } in found {
         if !same {
-            shared.overlay.keep_apart(&key);
+            if let Some(owner) = owner {
+                let _io = owner.lock_io();
+                let _seal = owner.lock_seal();
+                let state = owner.state();
+                if !state.detached && state.gone.contains(&key) {
+                    if state.apart.contains(&key) {
+                        continue;
+                    }
+                    drop(state);
+                    persist_with(shared, &owner, true, None, None, |record| {
+                        record.apart.push(key.clone());
+                    })?;
+                    shared.overlay.keep_apart(&key);
+                    continue;
+                }
+            }
+            shared
+                .overlay
+                .keep_tomb_apart(shared.local()?, &key)
+                .map_err(disk_error)?;
             continue;
         }
         let name = key.strip_suffix('/').unwrap_or(&key).to_owned();

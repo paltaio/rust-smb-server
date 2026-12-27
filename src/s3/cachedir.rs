@@ -516,6 +516,7 @@ impl CacheDir {
             } else if tombstone.keys.is_empty() {
                 self.remove_record(&tombstone.id)?;
             } else {
+                tombstone.apart.retain(|key| !exact.contains(key));
                 self.write_record(&tombstone.id, &tombstone.encode())?;
                 recovered.tombstones.push(tombstone);
             }
@@ -867,6 +868,7 @@ mod tests {
             path: path.to_owned(),
             key: join_key("pre/fix", path),
             gone: Vec::new(),
+            apart: Vec::new(),
             base: Some(BaseRecord {
                 key: join_key("pre/fix", path),
                 bare: false,
@@ -1132,6 +1134,7 @@ mod tests {
         let tombstone = TombstoneRecord {
             id: new_id().unwrap(),
             keys: vec!["pre/fix/gone".to_owned()],
+            apart: Vec::new(),
         };
         store(&dir, &with_data, Some(b"hello"));
         store(&dir, &without, None);
@@ -1272,6 +1275,7 @@ mod tests {
         let record = TombstoneRecord {
             id: new_id().unwrap(),
             keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            apart: Vec::new(),
         };
         dir.write_record(&record.id, &record.encode()).unwrap();
         record
@@ -1323,6 +1327,7 @@ mod tests {
                 Some(Record::Tombstone(TombstoneRecord {
                     id: id.clone(),
                     keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+                    apart: Vec::new(),
                 }))
             };
             assert_eq!(on_disk(&some.id), keys(&some.id, &["pre/fix/other"]));
@@ -1401,6 +1406,7 @@ mod tests {
         let outside = TombstoneRecord {
             id: new_id().unwrap(),
             keys: vec!["pre/fix/in".to_owned(), "other/x".to_owned()],
+            apart: Vec::new(),
         };
         dir.write_record(&outside.id, &outside.encode()).unwrap();
 
@@ -1604,6 +1610,7 @@ mod tests {
         let tomb = TombstoneRecord {
             id: gone.id.clone(),
             keys: vec!["pre/fix/old/gone.txt".to_owned()],
+            apart: Vec::new(),
         };
         dir.write_record(&tomb.id, &tomb.encode()).unwrap();
 

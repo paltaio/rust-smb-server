@@ -79,6 +79,8 @@ pub(crate) struct TombstoneRecord {
     pub(crate) id: RecordId,
     /// At least one key.
     pub(crate) keys: Vec<String>,
+    /// Keys that hide only their exact spelling.
+    pub(crate) apart: Vec<String>,
 }
 
 /// The entries a directory rename gave new keys, written as one file so the
@@ -125,6 +127,8 @@ pub(crate) struct EntryRecord {
     pub(crate) key: String,
     /// Keys to delete from the bucket once the entry's content is stored.
     pub(crate) gone: Vec<String>,
+    /// Keys in `gone` that hide only their exact spelling.
+    pub(crate) apart: Vec<String>,
     pub(crate) base: Option<BaseRecord>,
     /// Whether `key` may exist in the bucket.
     pub(crate) remote: bool,
@@ -274,6 +278,11 @@ pub(super) fn copy_source<'a>(
 }
 
 impl EntryRecord {
+    pub(super) fn set_gone(&mut self, gone: &[String]) {
+        self.apart.retain(|key| gone.contains(key));
+        gone.clone_into(&mut self.gone);
+    }
+
     /// Whether storing the entry needs a job: it has local data, a marker
     /// object to put, new times or attributes, content to copy from another
     /// key, or keys to delete.
@@ -322,6 +331,9 @@ impl EntryRecord {
         line(out, "key", &escape_path(&self.key));
         for key in &self.gone {
             line(out, "gone", &escape_path(key));
+        }
+        for key in &self.apart {
+            line(out, "apart", &escape_path(key));
         }
         line(out, "remote", flag(self.remote));
         if let Some(local) = &self.local {
@@ -405,7 +417,7 @@ impl EntryRecord {
         if !valid_key(&key) {
             return Err(Malformed("key"));
         }
-        let gone = keys(fields, "gone")?;
+        let (gone, apart) = keys(fields, "gone")?;
         let remote = fields.flag("remote")?;
 
         let local = match fields.take("local")? {
@@ -492,6 +504,7 @@ impl EntryRecord {
             path,
             key,
             gone,
+            apart,
             base,
             remote,
             local,
@@ -601,22 +614,28 @@ impl TombstoneRecord {
         for key in &self.keys {
             line(&mut out, "key", &escape_path(key));
         }
+        for key in &self.apart {
+            line(&mut out, "apart", &escape_path(key));
+        }
         out.push_str("end\n");
         out
     }
 
     fn decode(fields: &mut Fields<'_>) -> Result<TombstoneRecord, Malformed> {
         let id = fields.id()?;
-        let keys = keys(fields, "key")?;
+        let (keys, apart) = keys(fields, "key")?;
         if keys.is_empty() {
             return Err(Malformed("key"));
         }
-        Ok(TombstoneRecord { id, keys })
+        Ok(TombstoneRecord { id, keys, apart })
     }
 }
 
-/// The keys of every line `name`, each once.
-fn keys(fields: &mut Fields<'_>, name: &'static str) -> Result<Vec<String>, Malformed> {
+/// The keys to delete and the subset that hide only their own spelling.
+fn keys(
+    fields: &mut Fields<'_>,
+    name: &'static str,
+) -> Result<(Vec<String>, Vec<String>), Malformed> {
     let mut seen = HashSet::new();
     let mut keys = Vec::new();
     for text in fields.all(name) {
@@ -628,7 +647,14 @@ fn keys(fields: &mut Fields<'_>, name: &'static str) -> Result<Vec<String>, Malf
         }
         keys.push(key);
     }
-    Ok(keys)
+    let mut apart = Vec::new();
+    for text in fields.all("apart") {
+        let key = unescape(text)
+            .filter(|key| seen.remove(key))
+            .ok_or(Malformed("apart"))?;
+        apart.push(key);
+    }
+    Ok((keys, apart))
 }
 
 /// The lines of a record not read yet.
@@ -808,6 +834,7 @@ mod tests {
             path: "dir one/f+ile%1.txt".into(),
             key: "pre/dir one/f+ile%1.txt".into(),
             gone: vec!["pre/old name.txt".into(), "pre/other/x%y".into()],
+            apart: Vec::new(),
             base: Some(BaseRecord {
                 key: "pre/old name.txt".into(),
                 head: head(),
@@ -848,6 +875,7 @@ mod tests {
             path: "d".into(),
             key: "d".into(),
             gone: Vec::new(),
+            apart: Vec::new(),
             base: None,
             remote: false,
             local: None,
@@ -919,6 +947,7 @@ mod tests {
         let tombstone = Record::Tombstone(TombstoneRecord {
             id: id(ID),
             keys: vec!["k".into()],
+            apart: Vec::new(),
         })
         .encode();
         assert_eq!(batch(&[tombstone]), Err(Malformed("member")));
@@ -948,7 +977,11 @@ mod tests {
             vec!["a b/c d/".to_owned()],
             vec!["x".to_owned(), "a b/c d/".to_owned(), "y%".to_owned()],
         ] {
-            let record = Record::Tombstone(TombstoneRecord { id: id(ID), keys });
+            let record = Record::Tombstone(TombstoneRecord {
+                id: id(ID),
+                apart: vec![keys[0].clone()],
+                keys,
+            });
             let text = record.encode();
             assert_eq!(Record::decode(text.as_bytes()).unwrap(), record);
         }
@@ -959,6 +992,7 @@ mod tests {
         let record = Record::Tombstone(TombstoneRecord {
             id: id(ID),
             keys: vec!["docs/a b.txt".into(), "old".into()],
+            apart: Vec::new(),
         });
         assert_eq!(
             record.encode(),
@@ -991,12 +1025,24 @@ mod tests {
         let text = Record::Tombstone(TombstoneRecord {
             id: id(ID),
             keys: vec!["a".into()],
+            apart: Vec::new(),
         })
         .encode();
         assert_eq!(fails_on(&text.replace("key a\n", "")), "key");
         assert_eq!(fails_on(&text.replace("key a\n", "key a\nkey a\n")), "key");
         assert_eq!(fails_on(&text.replace("key a\n", "key a b\n")), "key");
         assert_eq!(fails_on(&text.replace("key a\n", "key \n")), "key");
+    }
+
+    #[test]
+    fn apart_keys_must_be_unique_and_pending_deletion() {
+        for bad in [
+            "apart other",
+            "apart pre/old%20name.txt\napart pre/old%20name.txt",
+        ] {
+            let text = entry().encode().replace("end\n", &format!("{bad}\nend\n"));
+            assert_eq!(fails_on(&text), "apart");
+        }
     }
 
     #[test]
@@ -1023,6 +1069,7 @@ mod tests {
             path: "docs/a b.txt".into(),
             key: "docs/a b.txt".into(),
             gone: Vec::new(),
+            apart: Vec::new(),
             base: None,
             remote: false,
             local: Some(LocalRecord {
@@ -1365,6 +1412,7 @@ mod tests {
         let with_entry_field = Record::Tombstone(TombstoneRecord {
             id: id(ID),
             keys: vec!["k".into()],
+            apart: Vec::new(),
         })
         .encode()
         .replace("end\n", "remote 1\nend\n");

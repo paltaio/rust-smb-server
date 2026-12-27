@@ -182,6 +182,8 @@ pub(super) struct State {
     pub(super) failure: Option<S3Error>,
     /// Keys to delete from the bucket once the entry's content is stored.
     pub(super) gone: Vec<String>,
+    /// Keys in `gone` that hide only their exact spelling.
+    pub(super) apart: Vec<String>,
     /// Stops the job that is running for the entry.
     pub(super) job: Option<Stop>,
     /// The entry is in the queue for a job.
@@ -232,6 +234,7 @@ impl State {
             recorded: false,
             failure: None,
             gone: Vec::new(),
+            apart: Vec::new(),
             job: None,
             queued: false,
             eager: false,
@@ -445,6 +448,7 @@ impl State {
             base.self_copy = None;
         }
         self.recorded = true;
+        self.apart.clone_from(&record.apart);
         self.recorded_source = record.source().map(str::to_owned);
     }
 
@@ -841,6 +845,7 @@ impl Entry {
         state.recorded = true;
         state.recorded_source = source;
         state.gone = record.gone;
+        state.apart = record.apart;
         state.eager = true;
         Entry::from_state(state)
     }
@@ -903,6 +908,7 @@ impl Entry {
             path,
             key: state.key.clone(),
             gone: state.gone.clone(),
+            apart: state.apart.clone(),
             base: state.base.as_ref().map(|base| BaseRecord {
                 key: base.key.clone(),
                 head: (*base.head).clone(),

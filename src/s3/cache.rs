@@ -676,6 +676,16 @@ mod tests {
         cache.write_record(&id, &record.encode()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), CLEAN);
 
+        record.gone = vec!["Doc.txt".into(), "old name".into()];
+        record.apart = vec!["old name".into()];
+        cache.write_record(&id, &record.encode()).unwrap();
+        let mut record = recover();
+        assert_eq!(record.apart, ["old name"]);
+        record.apart.clear();
+        assert!(!record.encode().contains("apart "));
+        record.gone.clear();
+        assert_eq!(record.encode().as_bytes(), CLEAN);
+
         record.meta_pending = true;
         record.base.as_mut().unwrap().self_copy = Some(SelfCopy {
             checksum: Some(crate::s3::object::Checksum::Md5([1; 16])),

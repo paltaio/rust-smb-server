@@ -374,8 +374,7 @@ impl Index {
     /// Notes that the store holds the key to delete `key` as another object
     /// than the other spellings of its name, if it is still to be deleted.
     fn keep_apart(&mut self, key: &str) {
-        if self.hides_exact(key) {
-            self.apart.insert(key.to_owned());
+        if self.hides_exact(key) && self.apart.insert(key.to_owned()) {
             let name = self.slot(key);
             self.touched(&name);
         }
@@ -829,6 +828,7 @@ impl Index {
     /// again.
     fn recount(&mut self, entry: &Arc<Entry>, state: &mut State, attached: bool) {
         let attached = attached && !state.detached;
+        state.apart.retain(|key| state.gone.contains(key));
         let gone = if attached {
             state.gone.clone()
         } else {
@@ -846,6 +846,11 @@ impl Index {
                 .or_default()
                 .push(Arc::clone(entry));
             self.hide(key);
+        }
+        if attached {
+            for key in &state.apart {
+                self.keep_apart(key);
+            }
         }
         for key in &before.gone {
             if let Some(owners) = self.gone.get_mut(key) {
@@ -896,6 +901,26 @@ impl Index {
         if self.unpark(entry) {
             self.ready.push(Arc::clone(entry));
         }
+    }
+
+    fn tomb_record(&self, id: RecordId, keys: Vec<String>) -> TombstoneRecord {
+        let apart = keys
+            .iter()
+            .filter(|key| self.apart.contains(*key))
+            .cloned()
+            .collect();
+        TombstoneRecord { id, keys, apart }
+    }
+
+    fn remaining_tombs(&self, id: RecordId, removed: &[String]) -> TombstoneRecord {
+        let mut keys: Vec<_> = self
+            .tombs
+            .iter()
+            .filter(|(key, tomb)| tomb.id == id && !removed.contains(*key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.sort();
+        self.tomb_record(id, keys)
     }
 
     /// Makes `key` a key to delete that no entry owns, named by the record
@@ -1948,6 +1973,9 @@ impl Overlay {
             for key in &tombstone.keys {
                 index.add_tomb(key, &tombstone.id, now);
             }
+            for key in &tombstone.apart {
+                index.keep_apart(key);
+            }
         }
         count
     }
@@ -1956,16 +1984,17 @@ impl Overlay {
     /// does: it takes no more changes, and `keys` become keys to delete that
     /// the record `id` names.
     fn drop_entry(&self, index: &mut Index, entry: &Arc<Entry>, keys: &[String], id: &RecordId) {
+        // Keep the keys hidden while ownership changes, or unhide clears their spelling.
+        let due = Instant::now() + self.delay;
+        for key in keys {
+            index.add_tomb(key, id, due);
+        }
         let mut state = entry.state();
         let key = state.key.clone();
         state.detached = true;
         index.recount(entry, &mut state, false);
         drop(state);
         index.vacate(&key, entry);
-        let due = Instant::now() + self.delay;
-        for key in keys {
-            index.add_tomb(key, id, due);
-        }
     }
 
     /// Takes `entry` out of the overlay for an unlink: `keys` become keys to
@@ -2373,6 +2402,25 @@ impl Overlay {
         self.lock().keep_apart(key);
     }
 
+    /// The owner may have unlinked the file while the store compared the keys.
+    pub(super) fn keep_tomb_apart(&self, cache: &CacheDir, key: &str) -> io::Result<()> {
+        let _tombs = self.lock_tombs();
+        let mut record = {
+            let index = self.lock();
+            let Some(tomb) = index.tombs.get(key) else {
+                return Ok(());
+            };
+            if index.apart.contains(key) {
+                return Ok(());
+            }
+            index.remaining_tombs(tomb.id.clone(), &[])
+        };
+        record.apart.push(key.to_owned());
+        cache.write_record(&record.id, &record.encode())?;
+        self.keep_apart(key);
+        Ok(())
+    }
+
     /// The entries other than `entry` that own `key` to delete.
     pub(super) fn owners(&self, key: &str, entry: &Arc<Entry>) -> Vec<Arc<Entry>> {
         self.lock()
@@ -2417,17 +2465,18 @@ impl Overlay {
     /// delete, and keys another entry holds. The caller holds the lock of
     /// [`lock_tombs`](Self::lock_tombs) and the `io` and `seal` locks of both
     /// entries.
-    pub(super) fn tomb_keys(
+    pub(super) fn tomb_record(
         &self,
+        id: &RecordId,
         leaving: &Arc<Entry>,
         moving: Option<Moving<'_>>,
-    ) -> Vec<String> {
+    ) -> TombstoneRecord {
         let candidates = keys_to_delete(&leaving.state());
         let index = self.lock();
         let except: Vec<&Arc<Entry>> = std::iter::once(leaving)
             .chain(moving.as_ref().map(|moving| moving.entry))
             .collect();
-        candidates
+        let keys = candidates
             .into_iter()
             .filter(|key| !index.tombs.contains_key(key))
             .filter(|key| {
@@ -2436,7 +2485,8 @@ impl Overlay {
                     .is_none_or(|moving| key != moving.to && !moving.gone.contains(key))
             })
             .filter(|key| !index.held(key, &except))
-            .collect()
+            .collect();
+        index.tomb_record(id.clone(), keys)
     }
 
     /// Takes `keys` off the keys to delete that no entry owns: the records
@@ -2460,7 +2510,7 @@ impl Overlay {
         cache: &CacheDir,
         keys: &[String],
     ) -> io::Result<()> {
-        let rewrites: Vec<(RecordId, Vec<String>)> = {
+        let rewrites: Vec<_> = {
             let index = self.lock();
             let mut ids: Vec<RecordId> = keys
                 .iter()
@@ -2469,33 +2519,20 @@ impl Overlay {
             ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
             ids.dedup();
             ids.into_iter()
-                .map(|id| {
-                    let mut left: Vec<String> = index
-                        .tombs
-                        .iter()
-                        .filter(|(key, tomb)| tomb.id == id && !keys.contains(*key))
-                        .map(|(key, _)| key.clone())
-                        .collect();
-                    left.sort();
-                    (id, left)
-                })
+                .map(|id| index.remaining_tombs(id, keys))
                 .collect()
         };
         let removed: Vec<&RecordId> = rewrites
             .iter()
-            .filter(|(_, left)| left.is_empty())
-            .map(|(id, _)| id)
+            .filter(|record| record.keys.is_empty())
+            .map(|record| &record.id)
             .collect();
         self.flush_batches(cache, &removed)?;
-        for (id, left) in rewrites {
-            if left.is_empty() {
-                cache.remove_record(&id)?;
+        for record in rewrites {
+            if record.keys.is_empty() {
+                cache.remove_record(&record.id)?;
             } else {
-                let record = TombstoneRecord {
-                    id: id.clone(),
-                    keys: left,
-                };
-                cache.write_record(&id, &record.encode())?;
+                cache.write_record(&record.id, &record.encode())?;
             }
         }
         let mut index = self.lock();
@@ -3032,6 +3069,7 @@ mod tests {
         TombstoneRecord {
             id: RecordId::parse(&"0".repeat(32)).unwrap(),
             keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            apart: Vec::new(),
         }
     }
 
@@ -3084,6 +3122,33 @@ mod tests {
     }
 
     #[test]
+    fn a_tombstone_keeps_exact_spellings_after_a_retry_and_partial_delete() {
+        let dir = scratch_dir();
+        let cache = CacheDir::open(dir.path(), "identity").unwrap();
+        let overlay = test_overlay(true);
+        let record = tombstone(&["Old", "Keep", "Other"]);
+        cache.write_record(&record.id, &record.encode()).unwrap();
+        overlay.install(Vec::new(), vec![record]);
+
+        let records = dir.path().join("records");
+        let saved = dir.path().join("saved");
+        std::fs::rename(&records, &saved).unwrap();
+        assert!(overlay.keep_tomb_apart(&cache, "Keep").is_err());
+        assert!(overlay.tombstoned("keep"));
+        std::fs::rename(&saved, &records).unwrap();
+        overlay.keep_tomb_apart(&cache, "Keep").unwrap();
+        overlay.keep_tomb_apart(&cache, "Old").unwrap();
+        overlay.drop_tombs(&cache, &["Old".into()]).unwrap();
+        let recovered = cache.recover("", true).unwrap();
+        let overlay = test_overlay(true);
+        overlay.install(Vec::new(), recovered.tombstones);
+        assert!(overlay.tombstoned("Keep"));
+        assert!(!overlay.tombstoned("keep"));
+        assert!(overlay.tombstoned("other"));
+        assert!(!overlay.tombstoned("Old"));
+    }
+
+    #[test]
     fn a_key_is_kept_apart_only_while_it_is_to_be_deleted() {
         let dir = scratch_dir();
         let cache = CacheDir::open(&dir.path().join("c"), "identity").unwrap();
@@ -3098,6 +3163,7 @@ mod tests {
         let record = TombstoneRecord {
             id: id.clone(),
             keys: vec!["F".to_owned()],
+            apart: Vec::new(),
         };
         cache.write_record(&id, &record.encode()).unwrap();
         overlay.drop_tombs(&cache, &["F".to_owned()]).unwrap();
@@ -3504,6 +3570,7 @@ mod tests {
         let record = TombstoneRecord {
             id: id.clone(),
             keys: vec!["x".to_owned(), "y".to_owned()],
+            apart: Vec::new(),
         };
         cache.write_record(&id, &record.encode()).unwrap();
 
@@ -4986,6 +5053,7 @@ mod tests {
             let tomb = TombstoneRecord {
                 id: id.clone(),
                 keys: vec![key.to_owned()],
+                apart: Vec::new(),
             };
             cache.write_record(id, &tomb.encode()).unwrap();
             overlay.unlinked(entry, &[key.to_owned()], id);

@@ -1548,6 +1548,7 @@ async fn a_recovered_entry_at_a_key_to_delete_supersedes_it() {
     let tombstone = Record::Tombstone(TombstoneRecord {
         id: id.clone(),
         keys: vec!["x.txt".to_owned(), "y.txt".to_owned()],
+        apart: Vec::new(),
     });
     std::fs::write(
         cache.path().join("records").join(id.as_str()),

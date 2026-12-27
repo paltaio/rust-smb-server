@@ -208,6 +208,7 @@ fn write_pending_dir(cache: &std::path::Path, id: u8, path: &str) {
         path: path.to_owned(),
         key: path.to_owned(),
         gone: Vec::new(),
+        apart: Vec::new(),
         base: None,
         remote: true,
         local: None,

@@ -209,13 +209,13 @@ fn rename_file(shared: &Shared, source: &Held, to: &str, replaced: Option<Held>)
             to,
             gone: &gone,
         };
-        let keys = shared.overlay.tomb_keys(x, Some(moving));
-        let left = leave_batch(shared, cache, batch.as_ref(), &id, recorded, &keys)?;
+        let record = shared.overlay.tomb_record(&id, x, Some(moving));
+        let left = leave_batch(shared, cache, batch.as_ref(), &record, recorded)?;
         replacing = Some(Replaced {
             entry: x,
             id,
             recorded,
-            keys,
+            keys: record.keys,
             left,
         });
     }
@@ -351,7 +351,7 @@ fn move_record(
     let mut record = record.map_err(SmbError::Io)?;
     record.key = to.to_owned();
     record.path = path_below(&shared.prefix, to);
-    record.gone = gone.to_vec();
+    record.set_gone(gone);
     record.remote = may_exist;
     record.generation += 1;
     if let Some(data) = data {
