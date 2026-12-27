@@ -718,10 +718,25 @@ async fn commit_rename(rename: &Rename, ready: PreparedRename<'_>) -> Result<(),
     if outcome == RenameOutcome::Moved {
         destination.symlink_index = source.symlink_index;
     }
+    // HFS+ can decompose a new name. A case-only rename also leaves
+    // the destination probe with the old spelling.
+    let refreshed = if cfg!(target_os = "macos")
+        && outcome == RenameOutcome::Moved
+        && (to.file_name().is_some_and(|name| !name.is_ascii())
+            || destination.spelling().file_name() != to.file_name())
+        && let Ok(result) = share.backend.resolve_path(to).await
+        && result.entry_index == from_id
+    {
+        let mut link = LinkPath::resolved(to, result);
+        link.symlink_index = destination.symlink_index;
+        Some(link)
+    } else {
+        None
+    };
     // The file table and watches still use the ID recorded at open.
     let moved = share.files.rename_paths(
         &source,
-        &destination,
+        refreshed.as_ref().unwrap_or(&destination),
         source.symlink_index.unwrap_or(open_index),
         is_directory,
         case_sensitive,

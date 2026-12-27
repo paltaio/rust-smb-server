@@ -226,6 +226,7 @@ impl<B: ShareBackend> ShareBackend for EncryptedBackend<B> {
                     }
                 }
                 result.canonical = None;
+                result.stored_leaf = false;
                 result.missing_referent = None;
                 Ok(result)
             })

@@ -299,6 +299,8 @@ pub struct PathResolution {
     pub traversed_symlinks: Vec<(u64, usize)>,
     /// Share-relative spelling with parent links expanded, when available.
     pub canonical: Option<SmbPath>,
+    // The leaf in canonical (or the request if unchanged) is the exact directory entry.
+    pub(crate) stored_leaf: bool,
     // A dangling final link can create its referent during OPEN_IF.
     pub(crate) missing_referent: Option<SmbPath>,
     /// ID of the entry itself, or zero for a missing entry or unknown ID.

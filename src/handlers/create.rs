@@ -1407,6 +1407,20 @@ async fn attempt(
             drop(reserved);
             let overwrite = action == OpenAction::Overwritten;
             let creation = claim.as_ref().filter(|_| action == OpenAction::Created);
+            // HFS+ can decompose the leaf on creation. Keep the original
+            // claim and client path if the host has already moved the file.
+            let link = if cfg!(target_os = "macos")
+                && created_base
+                && stream.is_none()
+                && info.file_index != 0
+                && path.file_name().is_some_and(|name| !name.is_ascii())
+                && let Ok(result) = backend.resolve_path(path).await
+                && result.entry_index == info.file_index
+            {
+                LinkPath::resolved(path, result)
+            } else {
+                link
+            };
             match FileRef::register_with_claim(
                 &share,
                 &info,

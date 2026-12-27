@@ -37,7 +37,9 @@ use crate::backend::{
     OpenIntent, OpenOptions, PathResolution, RenameOutcome, ShareBackend,
 };
 use crate::error::{SmbError, SmbResult};
-use crate::path::{SmbPath, same_path};
+use crate::path::SmbPath;
+#[cfg(not(target_os = "macos"))]
+use crate::path::same_path;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::stream::StreamName;
 use crate::utils::{FILETIME_OFFSET, system_time_to_filetime};
@@ -802,41 +804,16 @@ fn walk_parent(root: &Dir, rel: &Path, walk: &mut LinkWalk) -> io::Result<()> {
     }
     let name = rel.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     match dir.symlink_metadata(name) {
-        Ok(metadata) => walk.record(&metadata),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use rustix::fs::{Mode, OFlags, fstat, getpath, openat};
-        use std::os::unix::ffi::OsStrExt as _;
-
-        // O_NOFOLLOW rejects the link with ELOOP even with O_SYMLINK set.
-        let link_mode = if walk.result.is_symlink {
-            OFlags::from_bits_retain(libc::O_SYMLINK as _)
-        } else {
-            OFlags::NOFOLLOW
-        };
-        // Even O_EVTONLY can wait for a writer when the entry is a FIFO.
-        let flags = OFlags::from_bits_retain(libc::O_EVTONLY as _)
-            | link_mode
-            | OFlags::NONBLOCK
-            | OFlags::CLOEXEC;
-        // F_GETPATH can return another name for a multiply linked vnode.
-        if let Ok(fd) = openat(&dir, name, flags, Mode::empty())
-            && (walk.result.is_directory || fstat(&fd)?.st_nlink == 1)
-            && let Ok(parent) = getpath(&dir)
-            && let Ok(path) = getpath(&fd)
-        {
-            let parent = Path::new(std::ffi::OsStr::from_bytes(parent.as_bytes()));
-            let path = Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()));
-            if path.parent() == Some(parent)
-                && let Some(leaf) = path.file_name()
+        Ok(metadata) => {
+            walk.record(&metadata);
+            #[cfg(target_os = "macos")]
             {
-                walk.path.push(leaf);
+                walk.path.push(stored_link_name(&dir, &metadata, name)?);
                 return Ok(());
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     walk.path.push(name);
     Ok(())
@@ -1276,6 +1253,71 @@ pub(super) fn file_index(root_dev: Option<u64>, key: Option<(u64, u64)>) -> u64 
     ino ^ x ^ (x >> 31)
 }
 
+// F_GETPATH can name a sibling hard link. Ask for the name and file ID
+// together in the parent directory, without following a final symlink.
+#[cfg(target_os = "macos")]
+fn stored_link_name(dir: &Dir, md: &Metadata, name: &std::ffi::OsStr) -> io::Result<String> {
+    use cap_std::fs::MetadataExt as _;
+    use std::ffi::{CStr, CString};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    #[repr(C)]
+    struct Reply {
+        length: u32,
+        name: libc::attrreference_t,
+        // Darwin packs attributes on four-byte boundaries.
+        file_id: [u8; 8],
+        data: [u8; libc::PATH_MAX as usize],
+    }
+
+    let name = CString::new(name.as_bytes())?;
+    let mut request = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_NAME | libc::ATTR_CMN_FILEID,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // SAFETY: The reply contains only integers and byte arrays.
+    let mut reply: Reply = unsafe { std::mem::zeroed() };
+    // SAFETY: The directory and NUL-terminated name live through the call.
+    // The request and output buffer are disjoint and the size covers the reply.
+    let result = unsafe {
+        libc::getattrlistat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            (&raw mut request).cast(),
+            (&raw mut reply).cast(),
+            size_of::<Reply>(),
+            libc::FSOPT_NOFOLLOW.into(),
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let start = std::mem::offset_of!(Reply, data);
+    let len = reply.name.attr_length as usize;
+    if reply.name.attr_dataoffset as usize != start - std::mem::offset_of!(Reply, name)
+        || len > reply.data.len()
+        || start + len > reply.length as usize
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    if u64::from_ne_bytes(reply.file_id) != md.ino() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    CStr::from_bytes_with_nul(&reply.data[..len])
+        .ok()
+        .and_then(|leaf| leaf.to_str().ok())
+        .filter(|leaf| !leaf.is_empty() && !leaf.contains('/') && !matches!(*leaf, "." | ".."))
+        .map(str::to_owned)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn same_parent(a: &Dir, from: &Path, b: &Dir, to: &Path) -> io::Result<bool> {
     let parent_key = |base: &Dir, path: &Path| -> io::Result<_> {
         let md = match path.parent() {
@@ -2786,13 +2828,14 @@ impl ShareBackend for LocalFsBackend {
             }
             _ => io_to_smb(e),
         })?;
-        walk.result.canonical = walk
+        let canonical = walk
             .path
             .to_str()
             .and_then(|name| name.parse::<SmbPath>().ok())
-            .filter(|resolved| {
-                resolved != path && resolved.components().len() == walk.result.ancestors.len() + 1
-            });
+            .filter(|resolved| resolved.components().len() == walk.result.ancestors.len() + 1);
+        walk.result.stored_leaf =
+            cfg!(target_os = "macos") && walk.result.entry_index != 0 && canonical.is_some();
+        walk.result.canonical = canonical.filter(|resolved| resolved != path);
         Ok(walk.result)
     }
 
@@ -2924,12 +2967,14 @@ impl ShareBackend for LocalFsBackend {
         if (from_at.checked && from_at.rel == dot) || (to_at.checked && to_at.rel == dot) {
             return Err(SmbError::AccessDenied);
         }
-        let case_sensitive = self.case_sensitive;
-        let same_name = same_path(from, to, case_sensitive);
-        let same_leaf = from.file_name() == to.file_name()
-            || (!case_sensitive
-                && from.file_name().map(str::to_lowercase)
-                    == to.file_name().map(str::to_lowercase));
+        #[cfg(not(target_os = "macos"))]
+        let (same_name, same_leaf) = {
+            let case_sensitive = self.case_sensitive;
+            let same_leaf = from.file_name().zip(to.file_name()).is_some_and(|(a, b)| {
+                a == b || (!case_sensitive && a.to_lowercase() == b.to_lowercase())
+            });
+            (same_path(from, to, case_sensitive), same_leaf)
+        };
         let (share, src, dst) = (Arc::clone(&self.root), to_rel_path(from), to_rel_path(to));
         #[cfg(target_os = "linux")]
         let store = self.store.clone();
@@ -2940,7 +2985,10 @@ impl ShareBackend for LocalFsBackend {
 
         // On Windows the target of a case-only rename is the source itself,
         // and a stat of it would open it under the target's spelling.
-        let target_checked = !(cfg!(windows) && same_name);
+        #[cfg(windows)]
+        let target_checked = !same_name;
+        #[cfg(unix)]
+        let target_checked = true;
         let root_dev = self.root_dev;
         #[cfg(all(test, target_os = "linux"))]
         let after_locate = self.after_locate.clone();
@@ -2965,10 +3013,22 @@ impl ShareBackend for LocalFsBackend {
                 Ok(to_md) => {
                     let same_file = from_key.is_some() && from_key == file_key(&to_md);
                     // Different parent spellings can reach the same directory.
+                    #[cfg(not(target_os = "macos"))]
                     let same_name = same_name
                         || (same_file
                             && same_leaf
                             && same_parent(&root, &from, &to_root, &to_path)?);
+                    #[cfg(target_os = "macos")]
+                    let same_name = if same_file {
+                        let (src_dir, src_name) = parent_and_name(&root, &from)?;
+                        let (dst_dir, dst_name) = parent_and_name(&to_root, &to_path)?;
+                        file_key(&src_dir.dir_metadata()?) == file_key(&dst_dir.dir_metadata()?)
+                            && (src_name == dst_name
+                                || stored_link_name(&src_dir, &from_md, src_name)?
+                                    == stored_link_name(&dst_dir, &to_md, dst_name)?)
+                    } else {
+                        false
+                    };
                     #[cfg(unix)]
                     if same_file && same_name && from.file_name() == to_path.file_name() {
                         return Ok(RenameOutcome::Moved);
@@ -4633,6 +4693,323 @@ pub(super) mod tests {
         let two_chars = listing.list_dir(Some("caf??.txt")).await.unwrap();
         assert!(two_chars.is_empty());
         listing.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_hard_link_survives_normalization_only_rename() {
+        use std::fs;
+
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let nfd = "cafe\u{301}.txt";
+        let nfc = "caf\u{e9}.txt";
+        fs::write(root.join(nfd), b"original").unwrap();
+        fs::hard_link(root.join(nfd), root.join("other.txt")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+
+        backend.rename(&p(nfd), &p(nfc), true).await.unwrap();
+        for name in [nfd, nfc, "other.txt"] {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"original");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_hard_link_delete_on_close_follows_rename_through_alias() {
+        use std::fs;
+
+        use crate::access_mask::{DELETE, FILE_READ_DATA};
+        use crate::files::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        use crate::ntstatus::STATUS_SUCCESS;
+        use crate::tests::streams::{Client, Create, server_on};
+
+        const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
+        let td = tempdir().unwrap();
+        let root = td.path();
+        let nfd = "cafe\u{301}.txt";
+        let nfc = "caf\u{e9}.txt";
+        fs::write(root.join(nfd), b"original").unwrap();
+        fs::hard_link(root.join(nfd), root.join("other.txt")).unwrap();
+        let backend = LocalFsBackend::new(root).unwrap();
+        let state = server_on(crate::Share::new("home", backend).public());
+        let mut owner = Client::new(&state).await;
+        let mut other = Client::new(&state).await;
+        let held = owner
+            .open(
+                Create::new(nfc)
+                    .access(DELETE | FILE_READ_DATA, SHARE_ALL)
+                    .options(FILE_DELETE_ON_CLOSE),
+            )
+            .await;
+        let file = other.open(Create::new(nfd).access(DELETE, SHARE_ALL)).await;
+        assert_eq!(other.rename(file, "moved.txt", false).await, STATUS_SUCCESS);
+        other.close(file).await;
+        let moved = root.join("moved.txt");
+        assert!(!root.join(nfd).try_exists().unwrap());
+        assert_eq!(fs::read(&moved).unwrap(), b"original");
+        owner.close(held).await;
+        assert!(!moved.try_exists().unwrap());
+        assert_eq!(fs::read(root.join("other.txt")).unwrap(), b"original");
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos_rename {
+        use super::*;
+        use crate::access_mask::{DELETE, FILE_READ_DATA};
+        use crate::files::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        use crate::ntstatus::{STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS};
+        use crate::tests::streams::{Client, Create, server_on};
+        use std::fs;
+        use std::process::Command;
+
+        const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
+        const FILE_CREATE: u32 = 2;
+        const RING: &str = "xA\u{30a}";
+        const COMPOSED: &str = "x\u{c5}";
+        const ANGSTROM: &str = "x\u{212b}";
+        const FIRST: &str = "x\u{2260}";
+        const SECOND: &str = "x=\u{338}";
+
+        struct Volume {
+            _temp: tempfile::TempDir,
+            root: PathBuf,
+        }
+
+        impl Volume {
+            fn mount(format: &str) -> Self {
+                let temp = tempdir().unwrap();
+                let image = temp.path().join("test.dmg");
+                let root = temp.path().join("volume");
+                fs::create_dir(&root).unwrap();
+                assert!(
+                    Command::new("hdiutil")
+                        .args(["create", "-quiet", "-size", "4m", "-fs", format])
+                        .arg(&image)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                assert!(
+                    Command::new("hdiutil")
+                        .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                        .arg(&root)
+                        .arg(&image)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                Self { _temp: temp, root }
+            }
+
+            fn hard_links() -> Self {
+                let volume = Self::mount("Case-sensitive HFS+");
+                fs::write(volume.root.join(FIRST), b"original").unwrap();
+                fs::hard_link(volume.root.join(FIRST), volume.root.join(SECOND)).unwrap();
+                volume
+            }
+
+            fn angstrom_links() -> Self {
+                let volume = Self::mount("HFS+");
+                fs::write(volume.root.join(RING), b"original").unwrap();
+                fs::hard_link(volume.root.join(RING), volume.root.join(ANGSTROM)).unwrap();
+                volume
+            }
+
+            async fn client(&self) -> Client {
+                let backend = LocalFsBackend::new(&self.root).unwrap();
+                Client::new(&server_on(crate::Share::new("home", backend).public())).await
+            }
+        }
+
+        impl Drop for Volume {
+            fn drop(&mut self) {
+                let detached = Command::new("hdiutil")
+                    .args(["detach", "-quiet", "-force"])
+                    .arg(&self.root)
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if !detached && !std::thread::panicking() {
+                    panic!("failed to detach {}", self.root.display());
+                }
+            }
+        }
+
+        fn delete_on_close(name: &str) -> Create<'_> {
+            Create::new(name)
+                .access(DELETE | FILE_READ_DATA, SHARE_ALL)
+                .options(FILE_DELETE_ON_CLOSE)
+        }
+
+        #[tokio::test]
+        async fn rename_succeeds_when_the_destination_parent_moves_before_lookup() {
+            use crate::tests::gated::{Gated, Op};
+
+            let temp = tempdir().unwrap();
+            let root = temp.path();
+            fs::create_dir(root.join("dir")).unwrap();
+            fs::write(root.join("old"), b"original").unwrap();
+            let backend = Gated::new(LocalFsBackend::new(root).unwrap());
+            let renamed = backend.arm_after(Op::Rename);
+            let state = server_on(crate::Share::new("home", backend).public());
+            let mut client = Client::new(&state).await;
+            let held = client.open(delete_on_close("old")).await;
+            let (status, ()) = tokio::join!(client.rename(held, "dir\\caf\u{e9}", false), async {
+                renamed.reached().await;
+                fs::rename(root.join("dir"), root.join("aside")).unwrap();
+                renamed.release();
+            });
+            assert_eq!(status, STATUS_SUCCESS);
+            fs::rename(root.join("aside"), root.join("dir")).unwrap();
+            let dest = root.join("dir/caf\u{e9}");
+            assert_eq!(fs::read(&dest).unwrap(), b"original");
+            client.close(held).await;
+            assert!(!dest.try_exists().unwrap());
+        }
+
+        #[tokio::test]
+        async fn hfsx_delete_on_close_keeps_the_renamed_sibling() {
+            let volume = Volume::hard_links();
+            let mut client = volume.client().await;
+            let held = client.open(delete_on_close(SECOND)).await;
+            let file = client
+                .open(Create::new(FIRST).access(DELETE, SHARE_ALL))
+                .await;
+            assert_eq!(client.rename(file, "moved", false).await, STATUS_SUCCESS);
+            client.close(file).await;
+            assert!(!volume.root.join(FIRST).try_exists().unwrap());
+            assert_eq!(fs::read(volume.root.join(SECOND)).unwrap(), b"original");
+            client.close(held).await;
+            assert!(!volume.root.join(SECOND).try_exists().unwrap());
+            assert_eq!(fs::read(volume.root.join("moved")).unwrap(), b"original");
+        }
+
+        #[tokio::test]
+        async fn hfsx_replace_removes_only_the_source_link() {
+            let volume = Volume::hard_links();
+            let mut client = volume.client().await;
+            let file = client
+                .open(Create::new(FIRST).access(DELETE, SHARE_ALL))
+                .await;
+            assert_eq!(
+                client.rename(file, SECOND, false).await,
+                STATUS_OBJECT_NAME_COLLISION
+            );
+            assert!(volume.root.join(FIRST).try_exists().unwrap());
+            assert_eq!(client.rename(file, SECOND, true).await, STATUS_SUCCESS);
+            client.close(file).await;
+            assert!(!volume.root.join(FIRST).try_exists().unwrap());
+            assert_eq!(fs::read(volume.root.join(SECOND)).unwrap(), b"original");
+        }
+
+        #[tokio::test]
+        async fn hfs_plus_alias_rename_keeps_independent_delete_dispositions() {
+            let volume = Volume::angstrom_links();
+            let mut client = volume.client().await;
+            let file = client
+                .open(Create::new(RING).access(DELETE, SHARE_ALL))
+                .await;
+            assert_eq!(client.rename(file, COMPOSED, true).await, STATUS_SUCCESS);
+            client.close(file).await;
+            for name in [RING, ANGSTROM] {
+                assert_eq!(fs::read(volume.root.join(name)).unwrap(), b"original");
+            }
+
+            let backend = LocalFsBackend::new(&volume.root).unwrap();
+            let resolved = backend.resolve_path(&p(COMPOSED)).await.unwrap();
+            assert_eq!(resolved.canonical, Some(p(RING)));
+            let alias = client.open(delete_on_close(COMPOSED)).await;
+            let sibling = client.open(delete_on_close(ANGSTROM)).await;
+            client.close(alias).await;
+            assert!(!volume.root.join(RING).try_exists().unwrap());
+            assert_eq!(fs::read(volume.root.join(ANGSTROM)).unwrap(), b"original");
+            client.close(sibling).await;
+            assert!(!volume.root.join(ANGSTROM).try_exists().unwrap());
+        }
+
+        #[tokio::test]
+        async fn hfs_plus_replace_removes_only_the_source_link() {
+            let volume = Volume::angstrom_links();
+            let mut client = volume.client().await;
+            let file = client
+                .open(Create::new(RING).access(DELETE, SHARE_ALL))
+                .await;
+            assert_eq!(
+                client.rename(file, ANGSTROM, false).await,
+                STATUS_OBJECT_NAME_COLLISION
+            );
+            for name in [RING, ANGSTROM] {
+                assert_eq!(fs::read(volume.root.join(name)).unwrap(), b"original");
+            }
+            assert_eq!(client.rename(file, ANGSTROM, true).await, STATUS_SUCCESS);
+            client.close(file).await;
+            assert!(!volume.root.join(RING).try_exists().unwrap());
+            assert_eq!(fs::read(volume.root.join(ANGSTROM)).unwrap(), b"original");
+        }
+
+        #[tokio::test]
+        async fn hfs_plus_delete_on_close_follows_a_case_change_and_second_rename() {
+            let volume = Volume::mount("HFS+");
+            fs::write(volume.root.join("old"), b"original").unwrap();
+            let mut client = volume.client().await;
+            let held = client.open(delete_on_close("old")).await;
+            assert_eq!(client.rename(held, "OLD", false).await, STATUS_SUCCESS);
+            let file = client
+                .open(Create::new("OLD").access(DELETE, SHARE_ALL))
+                .await;
+            assert_eq!(client.rename(file, "moved", false).await, STATUS_SUCCESS);
+            client.close(file).await;
+            client.close(held).await;
+            assert!(!volume.root.join("moved").try_exists().unwrap());
+        }
+
+        #[tokio::test]
+        async fn hfs_plus_create_delete_on_close_follows_rename_by_stored_name() {
+            let volume = Volume::mount("HFS+");
+            let mut client = volume.client().await;
+            let creator = client
+                .open(delete_on_close("caf\u{e9}").disposition(FILE_CREATE))
+                .await;
+            let file = client
+                .open(Create::new("cafe\u{301}").access(DELETE, SHARE_ALL))
+                .await;
+            assert_eq!(client.rename(file, "moved", false).await, STATUS_SUCCESS);
+            client.close(file).await;
+            let moved = volume.root.join("moved");
+            assert!(moved.try_exists().unwrap());
+            client.close(creator).await;
+            assert!(!moved.try_exists().unwrap());
+        }
+
+        #[tokio::test]
+        async fn hfs_plus_delete_on_close_follows_the_stored_name() {
+            let volume = Volume::mount("HFS+");
+            fs::write(volume.root.join("old"), b"original").unwrap();
+            fs::hard_link(volume.root.join("old"), volume.root.join("sibling")).unwrap();
+            let mut client = volume.client().await;
+            let held = client.open(delete_on_close("old")).await;
+            assert_eq!(
+                client.rename(held, "caf\u{e9}", false).await,
+                STATUS_SUCCESS
+            );
+            let stored = "cafe\u{301}";
+            assert!(
+                fs::read_dir(&volume.root)
+                    .unwrap()
+                    .any(|entry| entry.unwrap().file_name() == stored)
+            );
+            let file = client
+                .open(Create::new(stored).access(DELETE, SHARE_ALL))
+                .await;
+            assert_eq!(client.rename(file, "moved", false).await, STATUS_SUCCESS);
+            client.close(file).await;
+            assert_eq!(fs::read(volume.root.join("moved")).unwrap(), b"original");
+            client.close(held).await;
+            assert!(!volume.root.join("moved").try_exists().unwrap());
+            assert_eq!(fs::read(volume.root.join("sibling")).unwrap(), b"original");
+        }
     }
 
     #[tokio::test]

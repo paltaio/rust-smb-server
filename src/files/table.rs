@@ -210,6 +210,7 @@ pub(crate) struct LinkPath {
     pub ancestors: Vec<u64>,
     traversed_symlinks: Vec<(u64, usize)>,
     resolved: Option<SmbPath>,
+    stored_leaf: bool,
     missing_referent: Option<SmbPath>,
     // The open's file ID names the referent. Unlink checks the link itself.
     pub symlink_index: Option<u64>,
@@ -231,6 +232,7 @@ impl LinkPath {
             ancestors: result.ancestors,
             traversed_symlinks: result.traversed_symlinks,
             resolved: result.canonical,
+            stored_leaf: result.stored_leaf,
             missing_referent: result.missing_referent,
             symlink_index: result.is_symlink.then_some(result.entry_index),
         }
@@ -244,7 +246,7 @@ impl LinkPath {
         self.missing_referent.as_ref().filter(|_| index != 0)
     }
 
-    fn spelling(&self) -> &SmbPath {
+    pub(crate) fn spelling(&self) -> &SmbPath {
         self.resolved.as_ref().unwrap_or(&self.path)
     }
 
@@ -258,6 +260,14 @@ impl LinkPath {
 
     // Hard links share a file ID but have separate dispositions.
     pub(crate) fn matches(&self, other: &Self, case_sensitive: bool) -> bool {
+        // Two HFS+ links can have client spellings that lowercase identically.
+        if self.stored_leaf
+            && other.stored_leaf
+            && let Some(parent) = self.parent_index()
+        {
+            return other.parent_index() == Some(parent)
+                && self.spelling().file_name() == other.spelling().file_name();
+        }
         if same_path(&self.path, &other.path, case_sensitive) {
             return true;
         }

@@ -2219,6 +2219,44 @@ async fn exact_encrypted_open_needs_no_listing_without_entry_ids() {
 
 #[cfg(all(unix, feature = "localfs"))]
 #[tokio::test]
+async fn disconnected_create_rolls_back_only_its_own_link() {
+    use crate::tests::gated::{Gated, Op};
+    use std::fs;
+
+    for replace in [false, true] {
+        let td = tempfile::tempdir().unwrap();
+        let gated = Gated::new(crate::LocalFsBackend::new(td.path()).unwrap());
+        let opened = gated.arm_after(Op::Open);
+        let state = server_on(Share::new("home", gated).public());
+        let mut client = Client::new(&state).await;
+        let conn = Arc::clone(&client.peer.conn);
+        let name = "caf\u{e9}";
+        let path = td.path().join(name);
+        let sibling = td.path().join("sibling");
+        let create = Create::new(name).disposition(FILE_CREATE);
+        let (result, ()) = tokio::join!(client.create(create), async {
+            opened.reached().await;
+            fs::hard_link(&path, &sibling).unwrap();
+            if replace {
+                let replacement = td.path().join("replacement");
+                fs::write(&replacement, b"host data").unwrap();
+                fs::rename(replacement, &path).unwrap();
+            }
+            assert!(conn.close_tree(1, 1).await);
+            opened.release();
+        });
+        assert_eq!(result.err(), Some(ntstatus::STATUS_NETWORK_NAME_DELETED));
+        assert!(fs::read(sibling).unwrap().is_empty());
+        if replace {
+            assert_eq!(fs::read(path).unwrap(), b"host data");
+        } else {
+            assert!(!path.try_exists().unwrap());
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "localfs"))]
+#[tokio::test]
 async fn failed_creator_stat_preserves_a_host_replacement() {
     use crate::tests::gated::{Gated, Op};
 
