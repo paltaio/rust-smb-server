@@ -521,10 +521,129 @@ fn fail_all(shared: &Shared, keys: &[String], error: &S3Error, what: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::Duration;
+
     use super::*;
+    use crate::s3::cachedir::CacheDir;
+    use crate::s3::overlay::Overlay;
+    use crate::s3::record::{RecordId, TombstoneRecord};
+    use crate::tests::util::scratch_dir;
 
     fn keys(keys: &[&str]) -> Vec<String> {
         keys.iter().map(|key| (*key).to_owned()).collect()
+    }
+
+    fn store_tomb(cache: &CacheDir, n: u8, keys: Vec<String>) -> TombstoneRecord {
+        let record = TombstoneRecord {
+            id: RecordId::from_bytes(&[n; 16]),
+            keys,
+            apart: Vec::new(),
+        };
+        cache.write_record(&record.id, &record.encode()).unwrap();
+        record
+    }
+
+    #[test]
+    fn delete_batch_syncs_dir_once() {
+        let counts = [false, true].map(|mixed| {
+            let dir = scratch_dir();
+            let cache = CacheDir::open(dir.path(), "identity").unwrap();
+            let overlay = Overlay::new(false, Duration::ZERO);
+            let mut deleted = Vec::new();
+            let mut records = Vec::new();
+            for n in 0..32 {
+                let key = format!("file-{n}");
+                let mut names = vec![key.clone()];
+                if mixed && n == 16 {
+                    names.push("keep".into());
+                }
+                deleted.push(key);
+                records.push(store_tomb(&cache, n, names));
+            }
+            overlay.install(Vec::new(), records);
+            cache.hooks.record_dir_syncs.store(0, SeqCst);
+            overlay.drop_tombs(&cache, &deleted).unwrap();
+            let syncs = cache.hooks.record_dir_syncs.load(SeqCst);
+            assert!(deleted.iter().all(|key| !overlay.tomb_named(key)));
+            assert_eq!(overlay.tomb_named("keep"), mixed);
+            drop(cache);
+
+            let reopened = CacheDir::open(dir.path(), "identity").unwrap();
+            let remaining = reopened.recover("", false).unwrap().tombstones;
+            assert_eq!(remaining.len(), usize::from(mixed));
+            if mixed {
+                assert_eq!(remaining[0].keys, ["keep"]);
+            }
+            syncs
+        });
+        assert_eq!(counts, [1, 1]);
+    }
+
+    #[test]
+    fn a_failed_unlink_syncs_the_earlier_changes_and_allows_a_retry() {
+        let dir = scratch_dir();
+        let cache = CacheDir::open(dir.path(), "identity").unwrap();
+        let overlay = Overlay::new(false, Duration::ZERO);
+        let first = store_tomb(&cache, 1, keys(&["a"]));
+        let second = store_tomb(&cache, 2, keys(&["b", "keep"]));
+        let third = store_tomb(&cache, 3, keys(&["c"]));
+        let records = dir.path().join("records");
+        let removed = records.join(first.id.as_str());
+        let rewritten = records.join(second.id.as_str());
+        let blocked = records.join(third.id.as_str());
+        let saved = dir.path().join("saved");
+        overlay.install(Vec::new(), vec![first, second, third]);
+        std::fs::rename(&blocked, &saved).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        let deleted = keys(&["a", "b", "c"]);
+        cache.hooks.record_dir_syncs.store(0, SeqCst);
+        overlay.drop_tombs(&cache, &deleted).unwrap_err();
+        assert_eq!(cache.hooks.record_dir_syncs.load(SeqCst), 1);
+        assert!(!removed.try_exists().unwrap());
+        assert!(deleted.iter().all(|key| overlay.tomb_named(key)));
+        assert!(overlay.tomb_named("keep"));
+        let text = std::fs::read_to_string(rewritten).unwrap();
+        assert!(text.contains("key keep") && !text.contains("key b"));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        std::fs::rename(saved, blocked).unwrap();
+        overlay.drop_tombs(&cache, &deleted).unwrap();
+        assert!(deleted.iter().all(|key| !overlay.tomb_named(key)));
+        assert!(overlay.tomb_named("keep"));
+        let remaining = cache.recover("", false).unwrap().tombstones;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].keys, ["keep"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_directory_sync_keeps_the_keys_until_recovery() {
+        let dir = scratch_dir();
+        let cache = CacheDir::open(dir.path(), "identity").unwrap();
+        let overlay = Overlay::new(false, Duration::ZERO);
+        let first = store_tomb(&cache, 1, keys(&["a"]));
+        let second = store_tomb(&cache, 2, keys(&["b", "keep"]));
+        let old = dir.path().join("records").join(first.id.as_str());
+        let saved = dir.path().join("saved");
+        std::fs::copy(&old, &saved).unwrap();
+        overlay.install(Vec::new(), vec![first, second]);
+        cache.hooks.fail_rename_sync.store(true, SeqCst);
+        let err = overlay.drop_tombs(&cache, &keys(&["a", "b"])).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(overlay.tomb_named("a") && overlay.tomb_named("b"));
+        drop(cache);
+
+        // The rename survived the crash but the unlink did not.
+        std::fs::rename(saved, old).unwrap();
+        let cache = CacheDir::open(dir.path(), "identity").unwrap();
+        let recovered = cache.recover("", false).unwrap();
+        let restarted = Overlay::new(false, Duration::ZERO);
+        restarted.install(Vec::new(), recovered.tombstones);
+        assert!(restarted.tomb_named("a") && restarted.tomb_named("keep"));
+        assert!(!restarted.tomb_named("b"));
+        restarted.drop_tombs(&cache, &keys(&["a", "keep"])).unwrap();
+        assert!(cache.recover("", false).unwrap().tombstones.is_empty());
     }
 
     fn head(size: u64, etag: &str, seconds: u64) -> ObjectHead {

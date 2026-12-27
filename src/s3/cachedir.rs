@@ -77,6 +77,7 @@ pub(crate) struct Hooks {
     pub(crate) data_writes: AtomicUsize,
     /// Calls of `sync_data_dir`.
     pub(crate) data_dir_syncs: AtomicUsize,
+    pub(crate) record_dir_syncs: AtomicUsize,
     /// A failed move of a data file to `conflicts/` leaves the file where it
     /// was.
     pub(crate) data_moves: AtomicUsize,
@@ -268,12 +269,17 @@ impl CacheDir {
     /// Writes `text` to `tmp/<name>`, syncs it, and moves it to `target`. On
     /// Unix hosts it then syncs the directory of `target`.
     fn write_file(&self, name: &str, target: PathBuf, text: &str) -> io::Result<()> {
+        self.install_file(name, &target, text)?;
+        self.sync_parent(&target)
+    }
+
+    fn install_file(&self, name: &str, target: &Path, text: &str) -> io::Result<()> {
         let tmp = self.stage(name, text)?;
-        if let Err(error) = fs::rename(&tmp, &target) {
+        if let Err(error) = fs::rename(&tmp, target) {
             let _ = fs::remove_file(tmp);
             return Err(error);
         }
-        self.sync_parent(&target)
+        Ok(())
     }
 
     fn stage(&self, name: &str, text: &str) -> io::Result<PathBuf> {
@@ -298,9 +304,17 @@ impl CacheDir {
         #[cfg(all(test, unix))]
         crate::tests::faulty::check_fsync(&self.hooks.fail_rename_sync)?;
         match target.parent() {
+            #[cfg(test)]
+            Some(dir) if dir == self.root.join("records") => self.sync_records(),
             Some(dir) => sync_dir(dir),
             None => Ok(()),
         }
+    }
+
+    fn sync_records(&self) -> io::Result<()> {
+        #[cfg(test)]
+        self.hooks.record_dir_syncs.fetch_add(1, Ordering::SeqCst);
+        sync_dir(&self.root.join("records"))
     }
 
     /// The ids of the entries the batch record `id` lists, in order, or `None`
@@ -481,15 +495,57 @@ impl CacheDir {
     }
 
     fn unlink_record(&self, id: &RecordId) -> io::Result<()> {
+        self.unlink_record_file(id)?;
+        self.sync_records()?;
+        self.restore_reserve();
+        Ok(())
+    }
+
+    fn unlink_record_file(&self, id: &RecordId) -> io::Result<()> {
         #[cfg(test)]
         {
             self.hooks.take(&self.hooks.record_removals)?;
             self.hooks.log(RecordOp::Remove, id);
         }
-        ignore_missing(fs::remove_file(self.record_path(id)))?;
-        sync_dir(&self.root.join("records"))?;
-        self.restore_reserve();
-        Ok(())
+        ignore_missing(fs::remove_file(self.record_path(id)))
+    }
+
+    /// Sync the completed changes even if a later record fails. Until then
+    /// the delete markers must stay in place for recovery.
+    pub(super) fn rewrite_tombs(&self, records: &[TombstoneRecord]) -> io::Result<()> {
+        let mut done = 0;
+        let result = records.iter().try_for_each(|record| {
+            let id = &record.id;
+            self.retry_replace(Some(id))?;
+            if record.keys.is_empty() {
+                self.unlink_record_file(id)?;
+            } else {
+                #[cfg(test)]
+                self.before_record(id)?;
+                let text = record.encode();
+                self.journal(text.len(), || {
+                    self.install_file(id.as_str(), &self.record_path(id), &text)
+                })?;
+            }
+            done += 1;
+            Ok(())
+        });
+        if done == 0 {
+            return result;
+        }
+        let changed = &records[..done];
+        #[cfg(all(test, unix))]
+        if changed.iter().any(|record| !record.keys.is_empty()) {
+            crate::tests::faulty::check_fsync(&self.hooks.fail_rename_sync)?;
+        }
+        self.sync_records()?;
+        if changed.iter().any(|record| record.keys.is_empty()) {
+            self.restore_reserve();
+        }
+        for record in changed {
+            self.clear_deleted(&record.id)?;
+        }
+        result
     }
 
     /// Commit the new name before touching the old target. Once committed,

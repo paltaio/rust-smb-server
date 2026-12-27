@@ -2878,7 +2878,7 @@ impl Overlay {
     /// [`lock_tombs`](Self::lock_tombs), which it passes as `tombs`.
     pub(super) fn drop_tombs_held(
         &self,
-        tombs: &MutexGuard<'_, ()>,
+        _tombs: &MutexGuard<'_, ()>,
         cache: &CacheDir,
         keys: &[String],
     ) -> io::Result<()> {
@@ -2894,16 +2894,19 @@ impl Overlay {
                 .map(|id| index.remaining_tombs(id, keys))
                 .collect()
         };
-        if !rewrites.is_empty() && self.has_pending_deletes() {
+        if rewrites.is_empty() {
+            return Ok(());
+        }
+        if self.has_pending_deletes() {
             return Err(io::ErrorKind::StorageFull.into());
         }
-        for record in rewrites {
-            if record.keys.is_empty() {
-                self.remove_record(tombs, cache, &record.id)?;
-            } else {
-                cache.write_record(&record.id, &record.encode())?;
-            }
-        }
+        let removed_ids: Vec<_> = rewrites
+            .iter()
+            .filter(|record| record.keys.is_empty())
+            .map(|record| &record.id)
+            .collect();
+        self.flush_batches(cache, &removed_ids)?;
+        cache.rewrite_tombs(&rewrites)?;
         let mut index = self.lock();
         let removed = keys
             .iter()
