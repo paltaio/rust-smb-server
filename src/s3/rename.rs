@@ -63,30 +63,37 @@ impl Shared {
         }
         let mut attempts = 0;
         loop {
-            let (target, missing) = match self.locate_name(to, &retry).await? {
-                Located::Missing(read) => (None, Some(read)),
-                Located::Present(target) if Arc::ptr_eq(&target.entry, &source.entry) => {
+            let (target, missing) = match self.locate_name(to, Some(&parent), &retry).await? {
+                Located::Missing(read, _) => (None, Some(Arc::new(read))),
+                Located::Present(target, _) if Arc::ptr_eq(&target.entry, &source.entry) => {
                     (None, None)
                 }
-                Located::Present(_) if !replace => return Err(SmbError::Exists),
-                Located::Present(target) if target.entry.is_dir() || source.entry.is_dir() => {
+                Located::Present(_, _) if !replace => return Err(SmbError::Exists),
+                Located::Present(target, _) if target.entry.is_dir() || source.entry.is_dir() => {
                     return Err(SmbError::AccessDenied);
                 }
-                Located::Present(target) => (Some(target), None),
+                Located::Present(target, resolved) => (Some((target, resolved)), None),
             };
-            if source.entry.is_dir() {
-                return self.rename_dir(source, key, &retry, missing).await;
-            }
-            let (shared, moving, key) = (Arc::clone(self), source.another(), key.clone());
-            let done = spawn_blocking(move || {
-                rename_file(&shared, &moving, &key, target, missing.as_ref())
-            })
-            .await
-            .map_err(|e| SmbError::Io(io::Error::other(e)))?;
-            // A name that another change took since the lookup is looked up
-            // again, to be replaced.
+            #[cfg(test)]
+            super::jobs::pause(&self.jobs.pause_target).await;
+            let check = missing.clone();
+            let done = if source.entry.is_dir() {
+                self.rename_dir(source.another(), key.clone(), &retry, missing)
+                    .await
+            } else {
+                let (shared, moving, key) = (Arc::clone(self), source.another(), key.clone());
+                spawn_blocking(move || {
+                    rename_file(&shared, &moving, &key, target, missing.as_deref())
+                })
+                .await
+                .map_err(|e| SmbError::Io(io::Error::other(e)))?
+            };
             attempts += 1;
-            if !(replace && matches!(done, Err(SmbError::Exists)) && attempts < RENAME_ATTEMPTS) {
+            let stale = check.is_some_and(|read| read.changed());
+            if !matches!(done, Err(SmbError::Exists))
+                || !(replace || stale)
+                || attempts == RENAME_ATTEMPTS
+            {
                 return done;
             }
         }
@@ -100,7 +107,7 @@ impl Shared {
     /// new one with a marker that is not to be deleted: the store keeps both,
     /// and the rename would mix them.
     async fn refuse_case_duplicate(
-        &self,
+        self: &Arc<Self>,
         parent: &str,
         held: &str,
         key: &str,
@@ -125,8 +132,7 @@ impl Shared {
     }
 }
 
-/// How often a rename that replaces looks up its name again after another
-/// change took it.
+/// Maximum attempts when the destination changes during a rename.
 const RENAME_ATTEMPTS: u32 = 3;
 
 /// The keys an entry owns to delete after it moves from `old` to `to`:
@@ -175,12 +181,16 @@ fn rename_file(
     shared: &Shared,
     source: &Held,
     to: &str,
-    replaced: Option<Held>,
+    replaced: Option<(Held, String)>,
     missing: Option<&KeyRead>,
 ) -> SmbResult<()> {
     let cache = shared.local()?;
     let entry = &source.entry;
-    let other = replaced.as_ref().map(|held| &held.entry);
+    let destination = shared.read_key(to);
+    let target = replaced
+        .as_ref()
+        .map(|(held, key)| (&held.entry, key.as_str()));
+    let other = target.map(|(entry, _)| entry);
     let order: Vec<&Arc<Entry>> = std::iter::once(entry).chain(other).collect();
     let _locks = Entry::lock_all(&order);
 
@@ -193,7 +203,7 @@ fn rename_file(
         gone_after(&state.gone, &state.key, state.in_bucket(), to)
     };
     let tombs = shared.overlay.lock_tombs();
-    let _reserved = shared.overlay.reserve(to, entry, other, missing)?;
+    let _reserved = shared.overlay.reserve(to, entry, target, missing)?;
     #[cfg(test)]
     super::jobs::pause_blocking(&shared.jobs.pause_reserved);
 
@@ -254,6 +264,7 @@ fn rename_file(
         entry,
         to,
         |state| {
+            destination.invalidate();
             state.gone = gone;
             state.may_exist = may_exist;
             state.prior = prior;

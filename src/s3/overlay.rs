@@ -24,7 +24,7 @@ use super::client::MAX_DELETE_KEYS;
 use super::dirmove::{Batch, Left};
 use super::entry::{Counted, Entry, Progress, Sealed, State};
 use super::error::S3Error;
-use super::keys::{Row, RowKind, Slot, dir_prefix, join_key, slot};
+use super::keys::{Row, RowKind, Slot, dir_prefix, join_key, parent_key, slot};
 use super::lookup::Found;
 use super::object::ObjectHead;
 use super::queue::Queue;
@@ -196,10 +196,6 @@ impl Index {
         self.entries.get(&(self.slot(key), key.to_owned()))
     }
 
-    fn matching(&self, key: &str) -> Option<&Arc<Entry>> {
-        self.exact(key).or_else(|| self.at(&self.slot(key)).next())
-    }
-
     /// Whether `key` is to be deleted from the bucket, or a key of its slot
     /// that the store does not keep apart from `key`.
     fn hides(&self, key: &str) -> bool {
@@ -245,8 +241,8 @@ impl Index {
     /// Whether an entry is at the directory `key` or below it. A file at the
     /// name is not at the directory.
     fn has_entry_at_or_below(&self, key: &str, marker: &str) -> bool {
-        // A child of a replacement directory cannot revive the old spelling.
-        let exact = self.apart.contains(marker);
+        // A child under the new spelling cannot revive a renamed directory.
+        let exact = self.apart.contains(marker) || self.gone.contains_key(marker);
         let at = if exact {
             self.exact(key).is_some_and(|entry| entry.is_dir())
         } else {
@@ -1405,26 +1401,36 @@ pub(super) struct Wait {
 }
 
 pub(super) enum Lookup {
-    Pending(Held),
-    Store(Option<Observed>),
+    Pending(Held, String),
+    Store(Vec<Observed>),
 }
 
 /// The entry and base a lookup may refresh if neither changed meanwhile.
 pub(super) struct Observed {
+    pub(super) key: String,
     entry: Arc<Entry>,
     generation: u64,
     head: Option<Arc<ObjectHead>>,
 }
 
 impl Observed {
-    pub(super) fn other_file(&self, key: &str) -> Option<String> {
+    pub(super) fn other_file(&self, key: &str) -> Option<&str> {
+        self.other_key(key, false)
+    }
+
+    pub(super) fn other_dir(&self, key: &str) -> Option<&str> {
+        self.other_key(key, true)
+    }
+
+    fn other_key(&self, key: &str, is_dir: bool) -> Option<&str> {
         let state = self.entry.state();
-        (!state.is_dir() && state.key != key && self.matches(&self.entry, &state))
-            .then(|| state.key.clone())
+        (!state.detached && state.is_dir() == is_dir && state.key == self.key && self.key != key)
+            .then_some(&self.key)
     }
 
     fn matches(&self, entry: &Arc<Entry>, state: &State) -> bool {
         Arc::ptr_eq(&self.entry, entry)
+            && self.key == state.key
             && self.generation == state.generation
             && match (&self.head, &state.base) {
                 (Some(head), Some(base)) => Arc::ptr_eq(head, &base.head),
@@ -1630,39 +1636,56 @@ impl Overlay {
         }
     }
 
-    /// Take pending changes immediately, or remember which base the
-    /// lookup starts from.
-    pub(super) fn begin_lookup(self: &Arc<Self>, key: &str) -> Lookup {
+    pub(super) fn has_pending_dir(&self, key: &str) -> bool {
         let index = self.lock();
-        let Some(entry) = index.matching(key) else {
-            return Lookup::Store(None);
-        };
-        let mut state = entry.state();
-        // An edit to an existing object must not mask an exact lookup of
-        // another spelling. Local creates and renames still own the name.
-        let check_spelling = state.key != key
-            && state
-                .base
-                .as_ref()
-                .is_some_and(|base| state.is_write_key(&base.key))
-            && !state.gone.iter().any(|old| old == key);
-        if !state.pending() || check_spelling {
-            return Lookup::Store(Some(Observed {
-                entry: Arc::clone(entry),
-                generation: state.generation,
-                head: state.base.as_ref().map(|base| Arc::clone(&base.head)),
-            }));
-        }
-        state.handles += 1;
-        Lookup::Pending(self.held(Arc::clone(entry)))
+        index
+            .at(&index.slot(key))
+            .any(|entry| entry.is_dir() && entry.state().pending())
     }
 
-    /// The entry for `key`, if there is one that holds something that is not
-    /// in the bucket.
+    /// Once the store has no match, a pending sibling can supply the
+    /// spelling of the leaf, but only inside the resolved directory.
+    pub(super) fn pending_in(self: &Arc<Self>, dir: &str, key: &str) -> Option<(Held, String)> {
+        let index = self.lock();
+        index.at(&index.slot(key)).find_map(|entry| {
+            let mut state = entry.state();
+            if !state.pending() || parent_key(&state.key) != dir {
+                return None;
+            }
+            state.handles += 1;
+            Some((self.held(Arc::clone(entry)), state.key.clone()))
+        })
+    }
+
+    pub(super) fn begin_lookup(self: &Arc<Self>, key: &str) -> Lookup {
+        let index = self.lock();
+        if let Some(entry) = index.exact(key) {
+            let mut state = entry.state();
+            if state.pending() && state.key == key {
+                state.handles += 1;
+                return Lookup::Pending(self.held(Arc::clone(entry)), state.key.clone());
+            }
+        }
+        let observed = index
+            .at(&index.slot(key))
+            .map(|entry| {
+                let state = entry.state();
+                Observed {
+                    entry: Arc::clone(entry),
+                    key: state.key.clone(),
+                    generation: state.generation,
+                    head: state.base.as_ref().map(|base| Arc::clone(&base.head)),
+                }
+            })
+            .collect();
+        Lookup::Store(observed)
+    }
+
     pub(super) fn peek(&self, key: &str) -> Option<Arc<Entry>> {
-        let entry = self.lock().matching(key).cloned()?;
-        let pending = entry.state().pending();
-        pending.then_some(entry)
+        let index = self.lock();
+        let entry = index.exact(key)?;
+        let state = entry.state();
+        (state.pending() && state.key == key).then(|| Arc::clone(entry))
     }
 
     /// Take a hold on the entry, refreshing it only if it stayed idle
@@ -1679,7 +1702,7 @@ impl Overlay {
         self: &Arc<Self>,
         found: Found,
         ahead: &Arc<ReadAhead>,
-        observed: Option<Observed>,
+        observed: &[Observed],
         changed: impl FnOnce() -> bool,
     ) -> SmbResult<Option<Held>> {
         let (key, is_dir) = match &found {
@@ -1687,7 +1710,8 @@ impl Overlay {
             Found::Dir(dir) => (dir.key.clone(), true),
         };
         let slot = self.slot(&key);
-        let io = observed.as_ref().and_then(|old| old.entry.try_lock_io());
+        let original = observed.iter().find(|old| old.key == key);
+        let io = original.and_then(|old| old.entry.try_lock_io());
         let mut index = self.lock();
         if changed() {
             return Ok(None);
@@ -1696,9 +1720,7 @@ impl Overlay {
         if let Some(entry) = &held {
             let mut state = entry.state();
             let refresh = io.is_some()
-                && observed
-                    .as_ref()
-                    .is_some_and(|old| old.matches(entry, &state))
+                && original.is_some_and(|old| old.matches(entry, &state))
                 && !state.pending();
             if !refresh || entry.is_dir() == is_dir {
                 if refresh {
@@ -1711,7 +1733,15 @@ impl Overlay {
         }
         // Another lookup may have installed a different spelling while the
         // request ran. Check whether the store treats them as one object.
-        if observed.is_none() && index.at(&slot).next().is_some() {
+        if held.is_none()
+            && index.at(&slot).any(|entry| {
+                let state = entry.state();
+                state.detached
+                    || !observed
+                        .iter()
+                        .any(|old| Arc::ptr_eq(entry, &old.entry) && state.key == old.key)
+            })
+        {
             return Ok(None);
         }
         if index.reserved.contains(&slot) || (!is_dir && index.hides(&key)) {
@@ -1823,6 +1853,7 @@ impl Overlay {
     /// in the bucket.
     pub(super) fn below(&self, key: &str) -> Below {
         let (prefix, depth) = self.below_bounds(key);
+        let exact = dir_prefix(key);
         let entries: Vec<Arc<Entry>> = {
             let index = self.lock();
             index.entries_under(&prefix).cloned().collect()
@@ -1833,7 +1864,7 @@ impl Overlay {
                 let state = entry.state();
                 (state.key.clone(), state.pending())
             };
-            if !pending {
+            if !pending || !key.starts_with(&exact) {
                 continue;
             }
             let mut names = key.split('/').skip(depth);
@@ -1842,7 +1873,7 @@ impl Overlay {
             };
             if names.next().is_none() {
                 below.direct.push(entry);
-            } else if !below.implied.iter().any(|seen| self.same(seen, name)) {
+            } else if !below.implied.iter().any(|seen| seen == name) {
                 below.implied.push(name.to_owned());
             }
         }
@@ -1885,11 +1916,6 @@ impl Overlay {
             changed: false,
         });
         Watching { overlay: self, id }
-    }
-
-    /// Whether two names are one name.
-    fn same(&self, a: &str, b: &str) -> bool {
-        self.slot(a) == self.slot(b)
     }
 
     pub(super) fn has_hidden_below(&self, dir: &str) -> bool {
@@ -2066,15 +2092,14 @@ impl Overlay {
     ///
     /// # Errors
     ///
-    /// Fails with `Exists` if a missing target changed since lookup, another
-    /// entry holds the name or another rename has reserved it, with `Sharing`
-    /// below a directory being renamed, and with `PathNotFound` below one
-    /// that is gone.
+    /// A changed target or a competing reservation returns `Exists`. A
+    /// replacement blocked by an open sibling, or a move below a directory
+    /// being renamed, returns `Sharing`. A missing parent returns `PathNotFound`.
     pub(super) fn reserve(
         &self,
         to: &str,
         entry: &Arc<Entry>,
-        replaced: Option<&Arc<Entry>>,
+        replaced: Option<(&Arc<Entry>, &str)>,
         missing: Option<&KeyRead>,
     ) -> SmbResult<Reservation<'_>> {
         let mut index = self.lock();
@@ -2085,10 +2110,23 @@ impl Overlay {
         if index.dead_above(to) {
             return Err(SmbError::PathNotFound);
         }
-        if missing.is_some_and(KeyRead::changed)
-            || index.taken(to, entry, replaced)
-            || !index.reserved.insert(name.clone())
+        if let Some((target, key)) = replaced
+            && !index
+                .exact(key)
+                .is_some_and(|current| Arc::ptr_eq(current, target))
         {
+            return Err(SmbError::Exists);
+        }
+        if index.taken(to, entry, replaced.map(|(target, _)| target))
+            || index.changing.contains(&name)
+        {
+            return Err(if replaced.is_some() {
+                SmbError::Sharing
+            } else {
+                SmbError::Exists
+            });
+        }
+        if missing.is_some_and(KeyRead::changed) || !index.reserved.insert(name.clone()) {
             return Err(SmbError::Exists);
         }
         Ok(Reservation {
@@ -2422,28 +2460,27 @@ impl Overlay {
         self.touch();
     }
 
-    /// The keys to delete that differ from `key` in case only, when names
-    /// ignore case: those no entry owns, and those an entry other than `entry`
-    /// owns, with that entry.
+    /// A store job checks every other spelling except its own keys. A
+    /// listing checks only keys that could still hide the listed spelling.
     pub(super) fn variants(
         &self,
         key: &str,
-        entry: &Arc<Entry>,
+        entry: Option<&Arc<Entry>>,
     ) -> Vec<(String, Option<Arc<Entry>>)> {
         let index = self.lock();
-        if !index.fold {
+        if !index.fold || (entry.is_none() && index.hides_exact(key)) {
             return Vec::new();
         }
         let mut found: Vec<(String, Option<Arc<Entry>>)> = Vec::new();
         for variant in index.hidden.get(&index.slot(key)).into_iter().flatten() {
-            if variant == key {
+            if variant == key || (entry.is_none() && index.apart.contains(variant)) {
                 continue;
             }
             if index.tombs.contains_key(variant) {
                 found.push((variant.clone(), None));
             }
             for owner in index.gone.get(variant).into_iter().flatten() {
-                if !Arc::ptr_eq(owner, entry) {
+                if !entry.is_some_and(|entry| Arc::ptr_eq(owner, entry)) {
                     found.push((variant.clone(), Some(Arc::clone(owner))));
                 }
             }
@@ -2860,14 +2897,21 @@ mod tests {
         let overlay = test_overlay(true);
         let held = overlay.insert_new(kept("Dir/File.TXT")).unwrap();
         assert!(overlay.insert_new(plain("dir/file.txt")).is_err());
-        let Lookup::Pending(found) = overlay.begin_lookup("DIR/FILE.txt") else {
-            panic!("missing pending file");
-        };
+        assert!(matches!(
+            overlay.begin_lookup("DIR/FILE.txt"),
+            Lookup::Store(_)
+        ));
+        assert!(matches!(
+            overlay.begin_lookup("Dir/FILE.txt"),
+            Lookup::Store(entries) if entries.len() == 1
+        ));
+        assert!(overlay.peek("Dir/FILE.txt").is_none());
+        let (found, _) = overlay.pending_in("Dir", "Dir/FILE.txt").unwrap();
         assert!(Arc::ptr_eq(&found.entry, &held.entry));
         assert_eq!(found.entry.state().key, "Dir/File.TXT");
         assert!(matches!(
             overlay.begin_lookup("dir/other"),
-            Lookup::Store(None)
+            Lookup::Store(entries) if entries.is_empty()
         ));
     }
 
@@ -2889,7 +2933,7 @@ mod tests {
         let overlay = test_overlay(false);
         drop(overlay.insert_new(kept("f")).unwrap());
         assert_eq!(overlay.len(), 1);
-        let Lookup::Pending(held) = overlay.begin_lookup("f") else {
+        let Lookup::Pending(held, _) = overlay.begin_lookup("f") else {
             panic!("missing pending file");
         };
         assert_eq!(held.entry.state().handles, 1);
@@ -2911,7 +2955,7 @@ mod tests {
     fn an_entry_with_nothing_to_keep_is_not_taken_as_pending() {
         let overlay = test_overlay(false);
         let held = overlay.insert_new(plain("f")).unwrap();
-        assert!(matches!(overlay.begin_lookup("f"), Lookup::Store(Some(_))));
+        assert!(matches!(overlay.begin_lookup("f"), Lookup::Store(entries) if !entries.is_empty()));
         drop(held);
     }
 
@@ -2981,16 +3025,21 @@ mod tests {
         assert_eq!(overlay.spelling("up/down/c.txt"), None);
         assert_eq!(overlay.spelling("upp"), None);
         assert_eq!(overlay.spelling("").as_deref(), Some(""));
-        let below = overlay.below("up");
+        assert!(overlay.below("up").implied.is_empty());
+        let below = overlay.below("Up");
         assert_eq!(below.implied, ["Down"]);
     }
 
     #[test]
-    fn implicit_directories_that_differ_in_case_count_once() {
+    fn implicit_directories_count_once_per_spelling() {
         let overlay = test_overlay(true);
-        overlay.install(vec![kept("p/Sub/a"), kept("p/sub/b")], Vec::new());
-        let below = overlay.below("p");
-        assert_eq!(below.implied.len(), 1);
+        overlay.install(
+            vec![kept("p/Sub/a"), kept("p/sub/b"), kept("p/Sub/c")],
+            Vec::new(),
+        );
+        let mut implied = overlay.below("p").implied;
+        implied.sort();
+        assert_eq!(implied, ["Sub", "sub"]);
     }
 
     fn row(name: &str, is_dir: bool) -> Row {
@@ -3251,7 +3300,7 @@ mod tests {
         let Lookup::Store(observed) = overlay.begin_lookup("x") else {
             panic!("unexpected pending change");
         };
-        let new = overlay.take_found(dir, &ahead, observed).unwrap();
+        let new = overlay.take_found(dir, &ahead, &observed).unwrap();
         assert!(!Arc::ptr_eq(&held.entry, &new.entry));
         assert!(held.entry.state().detached);
         assert!(held.entry.state().attached().is_err());
@@ -3265,7 +3314,7 @@ mod tests {
             self: &Arc<Self>,
             found: Found,
             ahead: &Arc<ReadAhead>,
-            observed: Option<Observed>,
+            observed: &[Observed],
         ) -> SmbResult<Held> {
             self.try_take_found(found, ahead, observed, || false)
                 .map(Option::unwrap)
@@ -3292,16 +3341,16 @@ mod tests {
         let renamed = plain("f");
         let _renamed = overlay.insert_new(Arc::clone(&renamed)).unwrap();
         let reservation = overlay.reserve("T", &renamed, None, None).unwrap();
-        assert!(overlay.take_found(found_file("t"), &ahead, None).is_err());
+        assert!(overlay.take_found(found_file("t"), &ahead, &[]).is_err());
         assert_eq!(overlay.len(), 1);
         drop(reservation);
-        let held = overlay.take_found(found_file("t"), &ahead, None).unwrap();
+        let held = overlay.take_found(found_file("t"), &ahead, &[]).unwrap();
         assert_eq!(overlay.len(), 2);
         drop(held);
 
         let id = RecordId::parse(&"c".repeat(32)).unwrap();
         overlay.unlinked(&kept("u"), &["u".to_owned()], &id);
-        assert!(overlay.take_found(found_file("U"), &ahead, None).is_err());
+        assert!(overlay.take_found(found_file("U"), &ahead, &[]).is_err());
     }
 
     #[test]
@@ -4417,6 +4466,26 @@ mod tests {
     }
 
     #[test]
+    fn replacing_an_open_name_with_an_open_case_twin_fails_with_sharing() {
+        let overlay = test_overlay(true);
+        let source = plain("other");
+        let target = plain("readme");
+        let _source = overlay.insert_new(Arc::clone(&source)).unwrap();
+        let _target = overlay.insert_new(Arc::clone(&target)).unwrap();
+        let ahead = Arc::new(ReadAhead::new());
+        let Lookup::Store(observed) = overlay.begin_lookup("README") else {
+            panic!("unexpected pending change");
+        };
+        let _twin = overlay
+            .take_found(found_file("README"), &ahead, &observed)
+            .unwrap();
+        assert!(matches!(
+            overlay.reserve("readme", &source, Some((&target, "readme")), None),
+            Err(SmbError::Sharing)
+        ));
+    }
+
+    #[test]
     fn a_name_a_rename_reserves_takes_no_entry_and_no_second_rename() {
         let overlay = test_overlay(true);
         let renamed = plain("a");
@@ -4428,11 +4497,11 @@ mod tests {
             "t is held"
         );
         let reservation = overlay
-            .reserve("t", &renamed, Some(&replaced), None)
+            .reserve("t", &renamed, Some((&replaced, "T")), None)
             .unwrap();
         assert!(
             overlay
-                .reserve("T", &renamed, Some(&replaced), None)
+                .reserve("T", &renamed, Some((&replaced, "T")), None)
                 .is_err()
         );
         assert!(overlay.insert_new(plain("free")).is_ok());
@@ -4501,7 +4570,7 @@ mod tests {
         let _owner = overlay.insert_new(Arc::clone(&owner)).unwrap();
         overlay.track(&owner);
         overlay.install(Vec::new(), vec![tombstone(&["Doc", "doc", "docs"])]);
-        let found = overlay.variants("doc", &stored);
+        let found = overlay.variants("doc", Some(&stored));
         let keys: Vec<&str> = found.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, ["DOC", "Doc"]);
         assert!(
@@ -4513,11 +4582,15 @@ mod tests {
         assert!(found[1].1.is_none());
         assert!(
             overlay
-                .variants("doc", &owner)
+                .variants("doc", Some(&owner))
                 .iter()
                 .all(|(key, _)| key != "DOC")
         );
-        assert!(test_overlay(false).variants("doc", &stored).is_empty());
+        assert!(
+            test_overlay(false)
+                .variants("doc", Some(&stored))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4650,7 +4723,7 @@ mod tests {
         overlay.track(&owner);
         overlay.install(Vec::new(), vec![tombstone(&["a", "other"])]);
         let asking = plain("x");
-        let found = overlay.variants("a", &asking);
+        let found = overlay.variants("a", Some(&asking));
         assert_eq!(found.len(), 1, "the exact key is not a variant");
         assert_eq!(found[0].0, "A");
         assert!(
@@ -4659,7 +4732,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|who| Arc::ptr_eq(who, &owner))
         );
-        let found = overlay.variants("A", &asking);
+        let found = overlay.variants("A", Some(&asking));
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].0.as_str(), found[0].1.is_none()), ("a", true));
 
@@ -4736,7 +4809,7 @@ mod tests {
         ));
         let ahead = Arc::new(ReadAhead::new());
         assert!(matches!(
-            overlay.take_found(found_file("d/f"), &ahead, None),
+            overlay.take_found(found_file("d/f"), &ahead, &[]),
             Err(SmbError::NotFound)
         ));
         let _made = overlay.insert_new(dir("d")).unwrap();
@@ -4795,19 +4868,19 @@ mod tests {
         let overlay = test_overlay(false);
         let ahead = Arc::new(ReadAhead::new());
         let mut subtree = overlay.hold_below("d").unwrap();
-        let before = overlay.take_found(found_file("d/a"), &ahead, None).unwrap();
+        let before = overlay.take_found(found_file("d/a"), &ahead, &[]).unwrap();
         subtree.freeze("e", NO_LIMIT).unwrap();
         assert!(matches!(
-            overlay.take_found(found_file("d/b"), &ahead, None),
+            overlay.take_found(found_file("d/b"), &ahead, &[]),
             Err(SmbError::Sharing)
         ));
-        let again = overlay.take_found(found_file("d/a"), &ahead, None).unwrap();
+        let again = overlay.take_found(found_file("d/a"), &ahead, &[]).unwrap();
         assert!(Arc::ptr_eq(&again.entry, &before.entry));
         drop((before, again));
         assert_eq!(overlay.len(), 1, "the freeze took a hold on the entry");
         drop(subtree);
         assert_eq!(overlay.len(), 0);
-        assert!(overlay.take_found(found_file("d/b"), &ahead, None).is_ok());
+        assert!(overlay.take_found(found_file("d/b"), &ahead, &[]).is_ok());
     }
 
     #[test]
@@ -4828,7 +4901,7 @@ mod tests {
             Err(SmbError::Sharing)
         ));
         assert!(matches!(
-            overlay.take_found(found_file("e/z"), &ahead, None),
+            overlay.take_found(found_file("e/z"), &ahead, &[]),
             Err(SmbError::Sharing)
         ));
         assert!(
@@ -4841,7 +4914,7 @@ mod tests {
             overlay.insert_new(plain("e/x")).is_ok(),
             "the fence is lifted"
         );
-        assert!(overlay.take_found(found_file("d/b"), &ahead, None).is_ok());
+        assert!(overlay.take_found(found_file("d/b"), &ahead, &[]).is_ok());
         assert!(matches!(
             overlay.insert_new(plain("d/c")),
             Err(SmbError::Sharing)
@@ -4864,7 +4937,7 @@ mod tests {
         let mut subtree = overlay.hold_below("d").unwrap();
         let later: Vec<Held> = ["d/c", "d/d"]
             .into_iter()
-            .map(|key| overlay.take_found(found_file(key), &ahead, None).unwrap())
+            .map(|key| overlay.take_found(found_file(key), &ahead, &[]).unwrap())
             .collect();
 
         assert!(matches!(

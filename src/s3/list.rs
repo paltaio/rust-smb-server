@@ -191,18 +191,30 @@ async fn single(
     name: &str,
     retry: &Retry,
 ) -> SmbResult<Vec<DirEntry>> {
-    if is_valid_component(name)
-        && let Some(entry) = shared.overlay.peek(&join_key(&dir.key, name))
-    {
+    if !is_valid_component(name) {
+        return Ok(Vec::new());
+    }
+    let key = join_key(&dir.key, name);
+    if let Some(entry) = shared.overlay.peek(&key) {
         return Ok(vec![DirEntry {
             info: entry.info(shared.built),
         }]);
     }
     match shared.lookup_in(dir, name, retry).await {
         Ok(found) => Ok(vec![DirEntry {
-            info: found.info(shared),
+            info: shared
+                .overlay
+                .peek(found.key())
+                .map_or_else(|| found.info(shared), |entry| entry.info(shared.built)),
         }]),
-        Err(SmbError::NotFound | SmbError::PathNotFound) => Ok(Vec::new()),
+        Err(SmbError::NotFound | SmbError::PathNotFound) => {
+            let Some((held, _)) = shared.overlay.pending_in(&dir.key, &key) else {
+                return Ok(Vec::new());
+            };
+            Ok(vec![DirEntry {
+                info: held.entry.info(shared.built),
+            }])
+        }
         Err(e) => Err(e),
     }
 }

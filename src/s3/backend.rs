@@ -489,6 +489,12 @@ impl S3Backend {
         gates(&self.shared.jobs.pause_reserved)
     }
 
+    pub(crate) fn pause_after_target(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        gates(&self.shared.jobs.pause_target)
+    }
+
     /// Makes the next directory rename wait once its batch record is written
     /// and its entries are at their new keys, before the entries get records
     /// of their own, as [`pause_after_hash`](Self::pause_after_hash) does. If

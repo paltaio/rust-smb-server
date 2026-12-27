@@ -1,5 +1,6 @@
 //! What a path names in the store, and the entries of a directory.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::time::Instant;
@@ -20,6 +21,7 @@ use super::meta;
 use super::object::ObjectHead;
 use super::overlay::{Held, Lookup};
 use super::retry::Retry;
+use super::tombs::{Comparison, Variant};
 
 /// A directory found in the store.
 #[derive(Debug, Clone)]
@@ -44,8 +46,8 @@ pub(super) struct FileRef {
 
 /// A miss stays registered until the caller claims the name or gives it up.
 pub(super) enum Located {
-    Present(Held),
-    Missing(KeyRead),
+    Present(Held, String),
+    Missing(KeyRead, String),
 }
 
 /// What a name resolves to.
@@ -56,6 +58,13 @@ pub(super) enum Found {
 }
 
 impl Found {
+    pub(super) fn key(&self) -> &str {
+        match self {
+            Self::File(file) => &file.key,
+            Self::Dir(dir) => &dir.key,
+        }
+    }
+
     /// The description of the entry. A directory with no marker object has
     /// the time the backend was built.
     pub(super) fn info(&self, shared: &Shared) -> FileInfo {
@@ -132,25 +141,28 @@ impl Shared {
     /// and with `PathNotFound` when that directory does not exist or is an
     /// object. An object whose key is to be deleted does not resolve, and a
     /// directory that only entries of the overlay below it imply does.
-    pub(super) async fn lookup(&self, path: &SmbPath, retry: &Retry) -> SmbResult<Found> {
+    pub(super) async fn lookup(
+        self: &Arc<Self>,
+        path: &SmbPath,
+        retry: &Retry,
+    ) -> SmbResult<Found> {
         match self.resolve(path, retry).await {
             Err(e @ (SmbError::NotFound | SmbError::PathNotFound)) => {
                 let key = path_key(&self.prefix, path.components())?;
                 if let Some(found) = self.implied(&key) {
                     return Ok(found);
                 }
-                // A directory that only the overlay has holds names the
-                // bucket does not know.
-                let parent = path.parent().filter(|parent| !parent.is_root());
-                let in_overlay = parent
-                    .and_then(|parent| path_key(&self.prefix, parent.components()).ok())
-                    .is_some_and(|parent| {
-                        self.overlay
-                            .peek(&parent)
-                            .is_some_and(|entry| entry.is_dir())
-                            || self.overlay.spelling(&parent).is_some()
-                    });
-                Err(if in_overlay { SmbError::NotFound } else { e })
+                if matches!(e, SmbError::PathNotFound)
+                    && let Some(parent) = path.parent().filter(|parent| !parent.is_root())
+                {
+                    let dir = parent_key(&key);
+                    if self.overlay.spelling(dir).is_some()
+                        || self.pending_dir(&parent, dir, retry).await?.is_some()
+                    {
+                        return Err(SmbError::NotFound);
+                    }
+                }
+                Err(e)
             }
             result => result,
         }
@@ -159,61 +171,161 @@ impl Shared {
     /// A hold on the entry of the overlay that `path` names: one that holds
     /// changes, else one for what the bucket has there.
     pub(super) async fn locate(self: &Arc<Self>, path: &SmbPath, retry: &Retry) -> SmbResult<Held> {
-        match self.locate_name(path, retry).await? {
-            Located::Present(held) => Ok(held),
-            Located::Missing(_) => Err(SmbError::NotFound),
+        match self.locate_name(path, None, retry).await? {
+            Located::Present(held, _) => Ok(held),
+            Located::Missing(_, _) => Err(SmbError::NotFound),
         }
     }
 
     pub(super) async fn locate_name(
         self: &Arc<Self>,
         path: &SmbPath,
+        parent: Option<&DirRef>,
         retry: &Retry,
     ) -> SmbResult<Located> {
-        let key = path_key(&self.prefix, path.components())?;
+        let key = match parent {
+            Some(dir) => child_key(&dir.key, path.file_name().ok_or(SmbError::NameInvalid)?)?,
+            None => path_key(&self.prefix, path.components())?,
+        };
         for _ in 0..super::retry::FOREGROUND_ATTEMPTS {
             let read = self.read_key(&key);
             let observed = match self.overlay.begin_lookup(&key) {
-                Lookup::Pending(held) => return Ok(Located::Present(held)),
+                Lookup::Pending(held, resolved) => return Ok(Located::Present(held, resolved)),
                 Lookup::Store(observed) => observed,
             };
-            let mut found = match self.lookup(path, retry).await {
+            let result = match parent {
+                Some(dir) => self.lookup_in(dir, last_name(&key), retry).await,
+                None => self.lookup(path, retry).await,
+            };
+            let mut found = match result {
                 Ok(found) => found,
                 Err(SmbError::NotFound | SmbError::PathNotFound) if read.changed() => continue,
-                Err(SmbError::NotFound) => return Ok(Located::Missing(read)),
+                Err(e @ (SmbError::NotFound | SmbError::PathNotFound)) => {
+                    if !observed.is_empty() {
+                        let resolved;
+                        let dir = match parent {
+                            Some(parent) => &parent.key,
+                            None => {
+                                resolved = self.parent_dir(path, retry).await?;
+                                &resolved.key
+                            }
+                        };
+                        if let Some((held, name)) = self.overlay.pending_in(dir, &key) {
+                            return Ok(Located::Present(held, name));
+                        }
+                    }
+                    return match e {
+                        SmbError::NotFound => Ok(Located::Missing(read, key)),
+                        _ => Err(e),
+                    };
+                }
                 Err(e) => return Err(e),
             };
-            // Some stores answer HEAD for any spelling of one object.
-            // Keep its open handles together only when the store agrees.
-            if let (Some(old), Found::File(file)) = (&observed, &mut found)
-                && let Some(other) = old.other_file(&file.key)
-                && self
-                    .one_object(&other, &file.key, retry)
-                    .await
-                    .map_err(S3Error::into_smb_error)?
-                    .is_some()
-            {
-                file.name = last_name(&other).to_owned();
-                file.key = other;
+            // Keep handles together only when the store confirms an alias.
+            if !observed.iter().any(|old| old.key == found.key()) {
+                for old in &observed {
+                    let (key, name, other) = match &mut found {
+                        Found::File(file) => {
+                            let Some(other) = old.other_file(&file.key) else {
+                                continue;
+                            };
+                            let comparison = self
+                                .compare_objects(other, &file.key, retry)
+                                .await
+                                .map_err(S3Error::into_smb_error)?;
+                            if !matches!(comparison, Comparison::Same(_)) {
+                                continue;
+                            }
+                            (&mut file.key, &mut file.name, other)
+                        }
+                        Found::Dir(dir) => {
+                            let Some(other) = old.other_dir(&dir.key) else {
+                                continue;
+                            };
+                            if !self.same_directory(other, &dir.key, retry).await? {
+                                continue;
+                            }
+                            (&mut dir.key, &mut dir.name, other)
+                        }
+                    };
+                    last_name(other).clone_into(name);
+                    other.clone_into(key);
+                    break;
+                }
             }
+            let resolved = found.key().to_owned();
             #[cfg(test)]
             super::jobs::pause(&self.jobs.pause_found).await;
             match self
                 .overlay
-                .try_take_found(found, &self.ahead, observed, || read.changed())
+                .try_take_found(found, &self.ahead, &observed, || read.changed())
             {
-                Ok(Some(held)) => return Ok(Located::Present(held)),
+                Ok(Some(held)) => return Ok(Located::Present(held, resolved)),
                 Ok(None) => continue,
-                Err(SmbError::NotFound) => return Ok(Located::Missing(read)),
+                Err(SmbError::NotFound) => return Ok(Located::Missing(read, key)),
                 Err(e) => return Err(e),
             }
         }
         Err(SmbError::Sharing)
     }
 
+    async fn same_directory(&self, a: &str, b: &str, retry: &Retry) -> SmbResult<bool> {
+        let (a, b) = (dir_prefix(a), dir_prefix(b));
+        for prefix in [&a, &b] {
+            if self
+                .first_key_below(prefix, retry)
+                .await
+                .map_err(S3Error::into_smb_error)?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(matches!(
+            self.listed_apart(&a, &b, retry)
+                .await
+                .map_err(S3Error::into_smb_error)?,
+            Comparison::Same(())
+        ))
+    }
+
+    /// A pending directory can supply a missing name only inside its own parent.
+    async fn pending_dir(
+        self: &Arc<Self>,
+        path: &SmbPath,
+        key: &str,
+        retry: &Retry,
+    ) -> SmbResult<Option<DirRef>> {
+        if !self.overlay.has_pending_dir(key) {
+            return Ok(None);
+        }
+        let above = match path.parent().filter(|parent| !parent.is_root()) {
+            None => self.prefix.clone(),
+            Some(parent) => match self.resolve(&parent, retry).await {
+                Ok(Found::Dir(dir)) => dir.key,
+                Ok(Found::File(_)) => return Ok(None),
+                Err(SmbError::NotFound | SmbError::PathNotFound) => {
+                    let Some(above) = self.overlay.spelling(parent_key(key)) else {
+                        return Ok(None);
+                    };
+                    above
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        Ok(self
+            .overlay
+            .pending_in(&above, key)
+            .and_then(|(held, _)| held.entry.is_dir().then(|| held.entry.state().dir_ref())))
+    }
+
     /// The directory `path` is in, as the bucket spells it. Fails with
     /// `PathNotFound` if it is not a directory.
-    pub(super) async fn parent_dir(&self, path: &SmbPath, retry: &Retry) -> SmbResult<DirRef> {
+    pub(super) async fn parent_dir(
+        self: &Arc<Self>,
+        path: &SmbPath,
+        retry: &Retry,
+    ) -> SmbResult<DirRef> {
         let parent = path.parent().filter(|parent| !parent.is_root());
         let Some(parent) = parent else {
             return Ok(self.root());
@@ -226,8 +338,19 @@ impl Shared {
             return Ok(entry.state().dir_ref());
         }
         match self.lookup(&parent, retry).await {
-            Ok(Found::Dir(dir)) => Ok(dir),
-            Ok(Found::File(_)) | Err(SmbError::NotFound) => Err(SmbError::PathNotFound),
+            Ok(Found::Dir(dir)) => {
+                if let Some(entry) = self.overlay.peek(&dir.key)
+                    && entry.is_dir()
+                {
+                    return Ok(entry.state().dir_ref());
+                }
+                Ok(dir)
+            }
+            Ok(Found::File(_)) => Err(SmbError::PathNotFound),
+            Err(SmbError::NotFound | SmbError::PathNotFound) => self
+                .pending_dir(&parent, &key, retry)
+                .await?
+                .ok_or(SmbError::PathNotFound),
             Err(e) => Err(e),
         }
     }
@@ -250,11 +373,14 @@ impl Shared {
         match &found {
             Found::Dir(dir) => (!self.overlay.dir_dead(&dir.key)).then_some(found),
             Found::File(file) if self.overlay.tombstoned(&file.key) => None,
-            Found::File(file) => self.implied(&file.key).or(Some(found)),
+            Found::File(file) => self
+                .implied(&file.key)
+                .filter(|dir| dir.key() == file.key)
+                .or(Some(found)),
         }
     }
 
-    async fn resolve(&self, path: &SmbPath, retry: &Retry) -> SmbResult<Found> {
+    async fn resolve(self: &Arc<Self>, path: &SmbPath, retry: &Retry) -> SmbResult<Found> {
         let components = path.components();
         let Some((name, parents)) = components.split_last() else {
             return Ok(Found::Dir(self.root()));
@@ -293,7 +419,7 @@ impl Shared {
     /// Resolves `name` in `dir`, as [`lookup`](Self::lookup) resolves the last
     /// component of a path. Fails with `NotFound` if there is none.
     pub(super) async fn lookup_in(
-        &self,
+        self: &Arc<Self>,
         dir: &DirRef,
         name: &str,
         retry: &Retry,
@@ -311,6 +437,7 @@ impl Shared {
         match found {
             Err(SmbError::NotFound) => self
                 .implied(&child_key(&dir.key, name)?)
+                .filter(|found| parent_key(found.key()) == dir.key)
                 .ok_or(SmbError::NotFound),
             result => result,
         }
@@ -333,7 +460,7 @@ impl Shared {
     /// Resolves each component through the listing of the directory above it,
     /// with names that differ only in case matching.
     async fn lookup_folded(
-        &self,
+        self: &Arc<Self>,
         parents: &[String],
         name: &str,
         retry: &Retry,
@@ -353,7 +480,7 @@ impl Shared {
 
     /// The entry of `dir` named `name` or, failing that, spelled with other
     /// case.
-    async fn fold_in(&self, dir: &str, name: &str, retry: &Retry) -> SmbResult<Found> {
+    async fn fold_in(self: &Arc<Self>, dir: &str, name: &str, retry: &Retry) -> SmbResult<Found> {
         let listing = self.listing(dir, retry).await?;
         let Some(row) =
             listing.find_folded(name, |row| self.row_visible(&join_key(dir, &row.name), row))
@@ -514,7 +641,11 @@ impl Shared {
     /// All the entries of the directory with key `dir`, from the cache if it
     /// has them or else from the store, page by page. A directory with no
     /// keys below it has no entries.
-    pub(super) async fn listing(&self, dir: &str, retry: &Retry) -> SmbResult<Arc<DirListing>> {
+    pub(super) async fn listing(
+        self: &Arc<Self>,
+        dir: &str,
+        retry: &Retry,
+    ) -> SmbResult<Arc<DirListing>> {
         Ok(self.listed(dir, retry).await?.rows)
     }
 
@@ -522,7 +653,69 @@ impl Shared {
     /// the rows of the directory since the read began. A listing read from the
     /// store is cached with the changes made to the rows meanwhile, unless
     /// they cannot be taken in.
-    pub(super) async fn listed(&self, dir: &str, retry: &Retry) -> SmbResult<Listed<'_>> {
+    pub(super) async fn listed(
+        self: &Arc<Self>,
+        dir: &str,
+        retry: &Retry,
+    ) -> SmbResult<Listed<'_>> {
+        let listed = self.read_listing(dir, retry).await?;
+        if self.case_insensitive && self.overlay.has_hidden_below(dir) {
+            self.distinguish_rows(dir, &listed.rows, retry).await?;
+        }
+        Ok(listed)
+    }
+
+    async fn distinguish_rows(
+        self: &Arc<Self>,
+        dir: &str,
+        listing: &DirListing,
+        retry: &Retry,
+    ) -> SmbResult<()> {
+        let mut distinct = Vec::new();
+        let mut names = None;
+        for row in &listing.rows {
+            let mut key = join_key(dir, &row.name);
+            if row.is_dir() {
+                key.push('/');
+            }
+            for (variant, owner) in self.overlay.variants(&key, None) {
+                // The same listing can prove distinctness without a HEAD
+                // for each twin. Ancestor differences need a separate probe.
+                let names = names.get_or_insert_with(|| {
+                    listing
+                        .rows
+                        .iter()
+                        .map(|row| (row.name.as_str(), row.is_dir()))
+                        .collect::<HashSet<_>>()
+                });
+                let other = variant.trim_end_matches('/');
+                let both =
+                    parent_key(other) == dir && names.contains(&(last_name(other), row.is_dir()));
+                if both
+                    || self
+                        .one_object(&variant, &key, retry)
+                        .await
+                        .map_err(S3Error::into_smb_error)?
+                        .is_none()
+                {
+                    distinct.push(Variant {
+                        key: variant,
+                        owner,
+                        same: false,
+                    });
+                }
+            }
+        }
+        if !distinct.is_empty() {
+            let shared = Arc::clone(self);
+            tokio::task::spawn_blocking(move || super::outcome::settle(&shared, distinct))
+                .await
+                .map_err(|e| SmbError::Io(std::io::Error::other(e)))??;
+        }
+        Ok(())
+    }
+
+    async fn read_listing(&self, dir: &str, retry: &Retry) -> SmbResult<Listed<'_>> {
         let (read, cached) = {
             let (id, cached) = self.cache().begin_read(dir, Instant::now());
             (Reading { shared: self, id }, cached)

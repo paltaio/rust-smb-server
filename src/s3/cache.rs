@@ -298,6 +298,12 @@ impl super::backend::S3Backend {
 }
 
 impl KeyRead {
+    /// A rename can restore a base without a store request. The caller
+    /// already holds the overlay index, so only touch the shared counter.
+    pub(super) fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
     pub(super) fn changed(&self) -> bool {
         self.epoch.load(Ordering::Acquire) != self.start
     }

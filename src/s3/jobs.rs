@@ -136,6 +136,8 @@ pub(super) struct Jobs {
     /// it made.
     #[cfg(test)]
     pub(super) pause_batch: std::sync::Mutex<Option<Gates>>,
+    #[cfg(test)]
+    pub(super) pause_target: std::sync::Mutex<Option<Gates>>,
     /// Makes the next create wait once it has checked the directory it is in,
     /// before it enters the overlay.
     #[cfg(test)]
@@ -210,6 +212,8 @@ impl Jobs {
             pause_reserved: std::sync::Mutex::new(None),
             #[cfg(test)]
             pause_batch: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            pause_target: std::sync::Mutex::new(None),
             #[cfg(test)]
             pause_create: std::sync::Mutex::new(None),
             #[cfg(test)]

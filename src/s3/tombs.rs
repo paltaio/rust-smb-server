@@ -24,6 +24,12 @@ use super::retry::{BASE_DELAY, Retry};
 /// The most pages of a directory listing that the comparison of two keys reads.
 const MAX_LIST_PAGES: usize = 100;
 
+pub(super) enum Comparison<T> {
+    Same(T),
+    Apart,
+    Unknown,
+}
+
 /// What a run of DeleteObjects requests did.
 #[derive(Default)]
 pub(super) struct Deleted {
@@ -142,16 +148,26 @@ impl Shared {
     /// difference is listed instead: a store that tells the two apart lists
     /// both spellings there. A pair of markers, whose keys end in `/`, is
     /// decided here alone, by whether the listing shows both spellings. A
-    /// directory too large to list in full counts as one object, which keeps
-    /// both keys.
-    async fn listed_apart(&self, a: &str, b: &str, retry: &Retry) -> Result<bool, S3Error> {
+    /// directory too large to list in full leaves the comparison open.
+    pub(super) async fn listed_apart(
+        &self,
+        a: &str,
+        b: &str,
+        retry: &Retry,
+    ) -> Result<Comparison<()>, S3Error> {
         let (names_a, names_b): (Vec<&str>, Vec<&str>) =
             (a.split('/').collect(), b.split('/').collect());
         let Some(at) = names_a.iter().zip(&names_b).position(|(x, y)| x != y) else {
-            return Ok(false);
+            return Ok(Comparison::Same(()));
         };
         if at + 1 == names_a.len().min(names_b.len()) {
-            return Ok(self.lists(a, retry).await? && self.lists(b, retry).await?);
+            return Ok(
+                if self.lists(a, retry).await? && self.lists(b, retry).await? {
+                    Comparison::Apart
+                } else {
+                    Comparison::Same(())
+                },
+            );
         }
         let above = dir_prefix(&names_a[..at].join("/"));
         let wanted = [
@@ -172,14 +188,14 @@ impl Shared {
                 *found |= page.prefixes.contains(name);
             }
             if seen == [true, true] {
-                return Ok(true);
+                return Ok(Comparison::Apart);
             }
             token = page.next_token;
             if token.is_none() {
-                break;
+                return Ok(Comparison::Same(()));
             }
         }
-        Ok(false)
+        Ok(Comparison::Unknown)
     }
 
     /// The object that `a` and `b`, which differ in case only, both name, as
@@ -199,16 +215,35 @@ impl Shared {
         b: &str,
         retry: &Retry,
     ) -> Result<Option<ObjectHead>, S3Error> {
+        match self.compare_objects(a, b, retry).await? {
+            Comparison::Same(head) => Ok(Some(head)),
+            Comparison::Apart => Ok(None),
+            Comparison::Unknown => Err(S3Error::InvalidResponse(
+                "object comparison exceeded the listing limit",
+            )),
+        }
+    }
+
+    pub(super) async fn compare_objects(
+        &self,
+        a: &str,
+        b: &str,
+        retry: &Retry,
+    ) -> Result<Comparison<ObjectHead>, S3Error> {
         let (Some(first), Some(second)) = (
             self.head_if_there(a, retry).await?,
             self.head_if_there(b, retry).await?,
         ) else {
-            return Ok(None);
+            return Ok(Comparison::Apart);
         };
-        if alike(a, &first, &second) && !self.listed_apart(a, b, retry).await? {
-            return Ok(Some(second));
+        if !alike(a, &first, &second) {
+            return Ok(Comparison::Apart);
         }
-        Ok(None)
+        Ok(match self.listed_apart(a, b, retry).await? {
+            Comparison::Same(()) => Comparison::Same(second),
+            Comparison::Apart => Comparison::Apart,
+            Comparison::Unknown => Comparison::Unknown,
+        })
     }
 
     /// The keys to delete that differ in case only from `key`, which `entry`
@@ -226,7 +261,7 @@ impl Shared {
         retry: &Retry,
     ) -> Result<Vec<Variant>, S3Error> {
         let mut found: Vec<Variant> = Vec::new();
-        for (variant, owner) in self.overlay.variants(key, entry) {
+        for (variant, owner) in self.overlay.variants(key, Some(entry)) {
             let same = match found.iter().find(|seen| seen.key == variant) {
                 Some(seen) => seen.same,
                 None => self.one_object(&variant, key, retry).await?.is_some(),

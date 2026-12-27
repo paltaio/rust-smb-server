@@ -19,7 +19,7 @@ use super::data::disk_error;
 use super::entry::Entry;
 use super::error::S3Error;
 use super::handle::S3Handle;
-use super::keys::{child_key, dir_prefix};
+use super::keys::dir_prefix;
 use super::lookup::Located;
 use super::meta;
 use super::overlay::{Fence, Held, Writes};
@@ -44,15 +44,20 @@ impl Shared {
             return self.open_root(opts);
         }
         let retry = self.retry();
+        let parent = if creates(opts.intent) && !self.read_only {
+            Some(self.parent_dir(path, &retry).await?)
+        } else {
+            None
+        };
         for _ in 0..ATTEMPTS {
-            match self.locate_name(path, &retry).await? {
-                Located::Present(held) => return self.open_existing(held, opts).await,
-                Located::Missing(read) if creates(opts.intent) && !self.read_only => {
-                    if let Some(opened) = self.create(path, opts, &retry, read).await? {
+            match self.locate_name(path, parent.as_ref(), &retry).await? {
+                Located::Present(held, _) => return self.open_existing(held, opts).await,
+                Located::Missing(read, key) if parent.is_some() => {
+                    if let Some(opened) = self.create(key, opts, &retry, read).await? {
                         return Ok(opened);
                     }
                 }
-                Located::Missing(_) => return Err(SmbError::NotFound),
+                Located::Missing(_, _) => return Err(SmbError::NotFound),
             }
         }
         Err(SmbError::Sharing)
@@ -93,18 +98,15 @@ impl Shared {
         Ok((Box::new(handle), action))
     }
 
-    /// Makes the file or directory at `path`, which is not there. `None` if
+    /// Makes the file or directory at `key`, which is not there. `None` if
     /// somebody made it first.
     async fn create(
         self: &Arc<Self>,
-        path: &SmbPath,
+        key: String,
         opts: OpenOptions,
         retry: &Retry,
         read: KeyRead,
     ) -> SmbResult<Option<Opened>> {
-        let parent = self.parent_dir(path, retry).await?;
-        let name = path.file_name().ok_or(SmbError::NameInvalid)?;
-        let key = child_key(&parent.key, name)?;
         #[cfg(test)]
         super::jobs::pause(&self.jobs.pause_create).await;
         let now = now_filetime();

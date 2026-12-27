@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use super::keys::{Row, RowKind, Slot, slot};
+use super::keys::{Row, Slot, slot};
 
 /// An entry of the overlay directly in the directory.
 pub(super) struct Direct {
@@ -30,24 +30,19 @@ pub(super) struct Picked {
     pub(super) source: Source,
 }
 
-/// What the overlay has for one name.
+/// Pending names and stored rows that compare equal.
 #[derive(Default)]
-struct Touch {
-    row: Option<usize>,
-    entry: Option<usize>,
-    implied: Option<usize>,
-}
-
-fn is_dir(row: &Row) -> bool {
-    matches!(row.kind, RowKind::Dir)
+struct Touch<'a> {
+    names: HashMap<&'a str, Picked>,
+    rows: Vec<usize>,
 }
 
 /// The entries of a directory in the order of their keys: the `rows` of its
 /// listing, with the `direct` entries of the overlay in place of the rows of
 /// their names, and a directory for each of the `implied` names that has no
 /// row. A name that is both a file and a directory is the directory. When
-/// `fold` is set, an overlay name stands for the rows whose names differ from
-/// it only in case; rows the overlay does not touch are kept as listed.
+/// `fold` is set, a single row can stand for another spelling. When the
+/// store lists both, each retains its own metadata.
 pub(super) fn merge(
     rows: &[&Row],
     direct: &[Direct],
@@ -57,63 +52,62 @@ pub(super) fn merge(
     let key = |name: &str| slot(name, fold);
     let mut touched: HashMap<Slot, Touch> = HashMap::new();
     for (at, entry) in direct.iter().enumerate() {
-        touched.entry(key(&entry.name)).or_default().entry = Some(at);
+        let names = &mut touched.entry(key(&entry.name)).or_default().names;
+        names.insert(
+            &entry.name,
+            Picked {
+                name: entry.name.clone(),
+                is_dir: entry.is_dir,
+                source: Source::Entry(at),
+            },
+        );
     }
     for (at, name) in implied.iter().enumerate() {
-        touched.entry(key(name)).or_default().implied = Some(at);
+        let names = &mut touched.entry(key(name)).or_default().names;
+        if !names.get(name.as_str()).is_some_and(|entry| entry.is_dir) {
+            names.insert(
+                name,
+                Picked {
+                    name: name.clone(),
+                    is_dir: true,
+                    source: Source::Implied(at),
+                },
+            );
+        }
     }
 
     let mut picked = Vec::with_capacity(rows.len() + direct.len());
+    let stored = |at: usize| Picked {
+        name: rows[at].name.clone(),
+        is_dir: rows[at].is_dir(),
+        source: Source::Row(at),
+    };
     for (at, row) in rows.iter().enumerate() {
         match touched.get_mut(&key(&row.name)) {
-            Some(touch) => {
-                touch.row.get_or_insert(at);
-            }
-            None => picked.push(Picked {
-                name: row.name.clone(),
-                is_dir: is_dir(row),
-                source: Source::Row(at),
-            }),
+            Some(touch) => touch.rows.push(at),
+            None => picked.push(stored(at)),
         }
     }
-    for touch in touched.into_values() {
-        let row = touch.row.map(|at| (at, rows[at]));
-        let entry = touch.entry.map(|at| (at, &direct[at]));
-        // A directory wins over a file of the same name.
-        let pick = if let Some((at, entry)) = entry.filter(|(_, entry)| entry.is_dir) {
-            Picked {
-                name: entry.name.clone(),
-                is_dir: true,
-                source: Source::Entry(at),
+    for mut touch in touched.into_values() {
+        let single = touch.rows.len() == 1 && touch.names.len() == 1;
+        for at in touch.rows {
+            let pending = if single {
+                touch.names.values_mut().next()
+            } else {
+                touch.names.get_mut(rows[at].name.as_str())
+            };
+            let Some(pending) = pending else {
+                picked.push(stored(at));
+                continue;
+            };
+            // A stored directory has priority over a file or an implied directory.
+            if rows[at].is_dir()
+                && (!pending.is_dir || matches!(pending.source, Source::Implied(_)))
+            {
+                *pending = stored(at);
             }
-        } else if let Some((at, row)) = row.filter(|(_, row)| is_dir(row)) {
-            Picked {
-                name: row.name.clone(),
-                is_dir: true,
-                source: Source::Row(at),
-            }
-        } else if let Some(at) = touch.implied {
-            Picked {
-                name: implied[at].clone(),
-                is_dir: true,
-                source: Source::Implied(at),
-            }
-        } else if let Some((at, entry)) = entry {
-            Picked {
-                name: entry.name.clone(),
-                is_dir: false,
-                source: Source::Entry(at),
-            }
-        } else if let Some((at, row)) = row {
-            Picked {
-                name: row.name.clone(),
-                is_dir: false,
-                source: Source::Row(at),
-            }
-        } else {
-            continue;
-        };
-        picked.push(pick);
+        }
+        picked.extend(touch.names.into_values());
     }
     picked.sort_by(by_key);
     picked
@@ -133,7 +127,7 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use super::*;
-    use crate::s3::keys::FileStamp;
+    use crate::s3::keys::{FileStamp, RowKind};
 
     fn file(name: &str) -> Row {
         Row {
@@ -261,13 +255,48 @@ mod tests {
         assert_eq!(names(&picked), ["Readme", "readme"], "rows alone are kept");
 
         let picked = run(&rows, &[entry("README", false)], &[], true);
-        assert_eq!(picked, [("README".to_owned(), Source::Entry(0))]);
+        assert_eq!(names(&picked), ["README", "Readme", "readme"]);
 
         let picked = run(&rows, &[entry("README", false)], &[], false);
         assert_eq!(names(&picked), ["README", "Readme", "readme"]);
+    }
 
+    #[test]
+    fn distinct_implied_directories_keep_their_spellings() {
         let picked = run(&[], &[], &["Sub", "sub"], true);
-        assert_eq!(picked.len(), 1);
+        assert_eq!(
+            picked,
+            [
+                ("Sub".to_owned(), Source::Implied(0)),
+                ("sub".to_owned(), Source::Implied(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_edited_file_and_an_implied_directory_keep_their_spellings() {
+        let rows = [dir("D"), file("d")];
+        let picked = run(&rows, &[entry("d", false)], &["D"], true);
+        assert_eq!(
+            picked,
+            [
+                ("D".to_owned(), Source::Row(0)),
+                ("d".to_owned(), Source::Entry(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_edited_directory_and_an_implied_directory_keep_their_spellings() {
+        let rows = [dir("D"), dir("d")];
+        let picked = run(&rows, &[entry("D", true)], &["d"], true);
+        assert_eq!(
+            picked,
+            [
+                ("D".to_owned(), Source::Entry(0)),
+                ("d".to_owned(), Source::Row(1)),
+            ]
+        );
     }
 
     #[test]

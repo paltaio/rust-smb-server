@@ -1292,6 +1292,23 @@ mod tests {
     }
 
     #[test]
+    fn recovery_prunes_superseded_spellings_from_the_rewritten_tombstone() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        store(&dir, &entry("A", None), None);
+        let mut record = tombstone(&dir, &["pre/fix/A", "pre/fix/B"]);
+        record.apart.clone_from(&record.keys);
+        dir.write_record(&record.id, &record.encode()).unwrap();
+        for _ in 0..2 {
+            let recovered = dir.recover("pre/fix", true).unwrap();
+            assert_eq!(recovered.entries.len(), 1);
+            assert_eq!(recovered.tombstones.len(), 1);
+            assert_eq!(recovered.tombstones[0].keys, ["pre/fix/B"]);
+            assert_eq!(recovered.tombstones[0].apart, ["pre/fix/B"]);
+        }
+    }
+
+    #[test]
     fn keys_an_entry_holds_are_dropped_from_tombstone_records() {
         for fold in [false, true] {
             let temp = scratch_dir();

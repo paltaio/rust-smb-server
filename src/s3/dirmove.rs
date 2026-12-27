@@ -287,7 +287,7 @@ impl Shared {
         source: Held,
         to: String,
         retry: &Retry,
-        missing: Option<KeyRead>,
+        missing: Option<Arc<KeyRead>>,
     ) -> SmbResult<()> {
         let (shared, retry) = (Arc::clone(self), retry.clone());
         tokio::spawn(async move { shared.move_dir(source, &to, &retry, missing).await })
@@ -300,7 +300,7 @@ impl Shared {
         source: Held,
         to: &str,
         retry: &Retry,
-        missing: Option<KeyRead>,
+        missing: Option<Arc<KeyRead>>,
     ) -> SmbResult<()> {
         let from = source.entry.state().key.clone();
         if from == to {
@@ -310,7 +310,6 @@ impl Shared {
         if slot(to, fold).starts_with(&slot(&dir_prefix(&from), fold)) {
             return Err(SmbError::InvalidParameter);
         }
-        let missing = missing.map(Arc::new);
         let mut subtree = self.overlay.hold_below(&from)?;
         self.await_deletes(&subtree, retry).await?;
         for _ in 0..ATTEMPTS {
