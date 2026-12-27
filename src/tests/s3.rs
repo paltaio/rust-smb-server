@@ -2,6 +2,7 @@
 
 mod client;
 mod closes;
+mod dirmove;
 mod dirs;
 mod faults;
 pub(super) mod fixture;

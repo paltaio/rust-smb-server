@@ -35,7 +35,7 @@ use crate::tests::logs::Logs;
 use crate::{OpenOptions, S3Error, ShareBackend, SmbError, SmbPath};
 
 /// Every key in the bucket, in order.
-async fn keys(rig: &Rig) -> Vec<String> {
+pub(super) async fn keys(rig: &Rig) -> Vec<String> {
     let mut found = Vec::new();
     let mut token: Option<String> = None;
     loop {
@@ -61,7 +61,7 @@ async fn keys(rig: &Rig) -> Vec<String> {
 }
 
 /// [`folds_case`], with the object it puts to find out taken out again.
-async fn folds(rig: &Rig) -> bool {
+pub(super) async fn folds(rig: &Rig) -> bool {
     let folds = folds_case(rig).await;
     for key in ["Mixed.case", "mixed.case"] {
         let _ = rig.store().delete_object(key, foreground()).await;

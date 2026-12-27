@@ -499,10 +499,9 @@ struct Step {
     data: Option<(Arc<DataFile>, bool)>,
 }
 
-/// The part of `key` below the directory `from`, if it is below it.
-fn below<'a>(key: &'a str, from: &str) -> Option<&'a str> {
-    let rest = key.get(from.len()..)?.strip_prefix('/')?;
-    (!rest.is_empty()).then_some(rest)
+/// The suffix below a directory prefix ending in `/`, excluding the marker.
+fn below<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    key.strip_prefix(prefix).filter(|rest| !rest.is_empty())
 }
 
 /// Whether every name in `path`, which is below a directory and may end in
@@ -522,10 +521,11 @@ fn implied_dirs<'a>(
     named: &HashSet<Slot>,
     fold: bool,
 ) -> Vec<String> {
+    let prefix = dir_prefix(from);
     let mut seen: HashSet<Slot> = HashSet::new();
     let mut dirs: Vec<String> = Vec::new();
     for key in keys {
-        let Some(rest) = below(key, from) else {
+        let Some(rest) = below(key, &prefix) else {
             continue;
         };
         let mut names: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
@@ -665,6 +665,7 @@ fn steps_for(
     listed: &Listed,
 ) -> SmbResult<Option<Vec<Step>>> {
     let fold = shared.case_insensitive;
+    let prefix = dir_prefix(from);
     let held_keys: HashMap<Slot, String> = existing
         .iter()
         .map(|entry| {
@@ -684,7 +685,7 @@ fn steps_for(
     let mut deleted: Vec<&str> = Vec::new();
     let mut objects: Vec<(&ListedObject, Option<Arc<ObjectHead>>)> = Vec::new();
     for (object, head) in listed.objects.iter().zip(&listed.heads) {
-        let Some(rest) = below(&object.key, from) else {
+        let Some(rest) = below(&object.key, &prefix) else {
             continue;
         };
         // Keys to delete do not move, and neither does a listed key that is
@@ -727,14 +728,14 @@ fn steps_for(
             .into_iter()
             .filter(|dir| {
                 !shared.overlay.tombstoned(&dir_prefix(dir))
-                    && below(dir, from).is_some_and(can_open)
+                    && below(dir, &prefix).is_some_and(can_open)
             }),
     );
 
     let mut taken: HashSet<Slot> = HashSet::new();
     taken.insert(slot(to, fold));
     let mut place = |key: &str| -> SmbResult<String> {
-        let name = below(key, from).ok_or(SmbError::Sharing)?;
+        let name = below(key, &prefix).ok_or(SmbError::Sharing)?;
         let new = join_key(to, name);
         if dir_prefix(&new).len() > MAX_KEY_LEN {
             return Err(SmbError::NameInvalid);
@@ -796,16 +797,7 @@ fn commit_dir(
         }
         state.attached()?;
     }
-    // An entry that was renamed away or deleted since it was held is not the
-    // directory's any more.
-    let existing: Vec<Arc<Entry>> = held_entries
-        .iter()
-        .filter(|entry| {
-            let state = entry.state();
-            !state.detached && below(&state.key, from).is_some()
-        })
-        .cloned()
-        .collect();
+    let existing = shared.overlay.move_entries(from, held_entries)?;
     let tombs = shared.overlay.lock_tombs();
     let reserved = shared.overlay.reserve(to, root, None, missing)?;
     #[cfg(test)]
@@ -1065,12 +1057,14 @@ mod tests {
 
     #[test]
     fn a_key_is_below_a_directory_by_a_slash_and_a_name() {
-        assert_eq!(below("a/b", "a"), Some("b"));
-        assert_eq!(below("a/b/c/", "a"), Some("b/c/"));
-        assert_eq!(below("a/", "a"), None);
-        assert_eq!(below("a", "a"), None);
-        assert_eq!(below("ab/c", "a"), None);
-        assert_eq!(below("x", "a/b"), None);
+        assert_eq!(below("a/b", "a/"), Some("b"));
+        assert_eq!(below("a/b/c/", "a/"), Some("b/c/"));
+        assert_eq!(below("a/", "a/"), None);
+        assert_eq!(below("a", "a/"), None);
+        assert_eq!(below("ab/c", "a/"), None);
+        assert_eq!(below("x", "a/b/"), None);
+        assert_eq!(below("A/b", "a/"), None);
+        assert_eq!(below("x/b", "a/"), None);
     }
 
     #[test]

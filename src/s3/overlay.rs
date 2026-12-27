@@ -2130,6 +2130,31 @@ impl Overlay {
         self.touch();
     }
 
+    /// The fence covers every spelling of the directory. Once the caller
+    /// locks the held entries, exclude children that moved out during LIST.
+    /// Pending changes under another spelling make the move ambiguous.
+    pub(super) fn move_entries(
+        &self,
+        dir: &str,
+        held: &[Arc<Entry>],
+    ) -> SmbResult<Vec<Arc<Entry>>> {
+        let prefix = dir_prefix(dir);
+        let folded = self.slot(&prefix);
+        let mut entries = Vec::new();
+        for entry in held {
+            let state = entry.state();
+            if state.detached {
+                continue;
+            }
+            if state.key.starts_with(&prefix) {
+                entries.push(Arc::clone(entry));
+            } else if state.pending() && self.slot(&state.key).starts_with(&folded) {
+                return Err(SmbError::AccessDenied);
+            }
+        }
+        Ok(entries)
+    }
+
     /// Whether the entries of a directory can be moved as `moves` says: those
     /// of `existing` are in the overlay under their keys, and no entry that
     /// stays holds a name that an entry moves to. The caller holds the `io` and
