@@ -884,6 +884,47 @@ async fn a_rename_reaches_watches_by_the_kind_of_entry() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_tree_watch_follows_visible_ancestors_across_an_equal_depth_link() {
+    let td = tempfile::tempdir().unwrap();
+    let d = td.path().join("d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::create_dir_all(td.path().join("other/sub")).unwrap();
+    std::os::unix::fs::symlink("../other/sub", d.join("link")).unwrap();
+    let srv = Server::public(local(td.path()).watch_host_changes(false)).await;
+    let mut watcher = srv.client().await;
+    let mut maker = srv.client().await;
+    let old = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, old, NAMES | LAST_WRITE, true).await;
+    create_file(&mut maker, r"d\link\f").await;
+    rename(&mut maker, r"d\link\f", r"d\link\g", false, 0).await;
+    assert_eq!(
+        now(&mut watcher, old, true).await,
+        Some(vec![
+            added(r"link\f"),
+            old_name(r"link\f"),
+            new_name(r"link\g"),
+            modified("link")
+        ])
+    );
+    let writer = maker
+        .open(r"d\link\g", FILE_WRITE_DATA, SHARE_ALL)
+        .await
+        .unwrap();
+    assert_eq!(maker.write(writer, 0, b"data").await, Ok(4));
+    std::fs::rename(&d, td.path().join("moved")).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    let new = watcher.open_dir("d").await;
+    arm_idle(&mut watcher, new, LAST_WRITE, true).await;
+    maker.close(writer).await;
+    assert_eq!(now(&mut watcher, new, true).await, None);
+    assert_eq!(
+        now(&mut watcher, old, true).await,
+        Some(vec![modified(r"link\g")])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_move_into_a_deeper_symlink_target_reports_the_visible_directory() {
     let td = tempfile::tempdir().unwrap();
     let d = td.path().join("d");

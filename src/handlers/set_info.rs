@@ -493,7 +493,7 @@ fn set_info_ok() -> HandlerResponse {
 
 struct PreparedRename<'a> {
     _lock: tokio::sync::RwLockWriteGuard<'a, ()>,
-    open: Arc<RwLock<Open>>,
+    open: tokio::sync::OwnedRwLockReadGuard<Open>,
     source: LinkPath,
     destination: LinkPath,
     is_directory: bool,
@@ -594,14 +594,14 @@ async fn prepare_rename<'a>(
         None
     };
     let lock = share.files.rename_lock().await;
-    let open = open_arc.read().await;
+    let open = open_arc.read_owned().await;
     let (Some(file), Some(handle)) = (&open.file, &open.handle) else {
         return Err(RenameError::Failed(ntstatus::STATUS_FILE_CLOSED));
     };
     let source = file.link();
     let from = &source.path;
     let is_directory = open.is_directory;
-    let open_index = file.file_index();
+    let mut open_index = file.file_index();
     let entry_index = source.symlink_index.unwrap_or(open_index);
     check_source(from, file, entry_index, is_directory)?;
     let probe = probe_target(share, to).await.map_err(RenameError::Failed)?;
@@ -630,7 +630,16 @@ async fn prepare_rename<'a>(
     let from_id = match rename.expected_source_index.or(source.symlink_index) {
         Some(index) => index,
         None => match handle.stat().await {
-            Ok(info) if info.file_index != 0 => info.file_index,
+            Ok(info) if info.file_index != 0 => {
+                if file.identity_unconfirmed() {
+                    file.refresh_identity(info.file_index);
+                    open_index = file.file_index();
+                }
+                info.file_index
+            }
+            _ if file.identity_unconfirmed() => {
+                return Err(RenameError::Failed(ntstatus::STATUS_ACCESS_DENIED));
+            }
             _ => open_index,
         },
     };
@@ -643,7 +652,6 @@ async fn prepare_rename<'a>(
         && replaced
             .as_ref()
             .is_some_and(|entry| entry.file_index == from_id);
-    drop(open);
     let changes = if same_entry && from.file_name() == to.file_name() {
         Vec::new()
     } else {
@@ -651,7 +659,7 @@ async fn prepare_rename<'a>(
     };
     Ok(PreparedRename {
         _lock: lock,
-        open: open_arc,
+        open,
         source,
         destination: probe.link,
         is_directory,
@@ -665,9 +673,9 @@ async fn prepare_rename<'a>(
 async fn commit_rename(rename: &Rename, ready: PreparedRename<'_>) -> Result<(), RenameError> {
     let PreparedRename {
         _lock,
-        open: open_arc,
+        open,
         source,
-        mut destination,
+        destination,
         is_directory,
         case_sensitive,
         open_index,
@@ -682,15 +690,12 @@ async fn commit_rename(rename: &Rename, ready: PreparedRename<'_>) -> Result<(),
         .map(|(path, action, filter, seen)| Change {
             path,
             ancestors: match *action {
-                // The parent report names the visible directory. A symlink
-                // can put its target at a different depth.
                 FILE_ACTION_MODIFIED => destination
-                    .ancestors
+                    .notify_ancestors()
                     .split_last()
-                    .filter(|_| destination.ancestors.len() == path.components().len())
                     .map_or(&[], |(_, ids)| ids),
-                _ if path == from => &source.ancestors,
-                _ => &destination.ancestors,
+                _ if path == from => source.notify_ancestors(),
+                _ => destination.notify_ancestors(),
             },
             stream: None,
             action: *action,
@@ -715,9 +720,6 @@ async fn commit_rename(rename: &Rename, ready: PreparedRename<'_>) -> Result<(),
                 RenameError::Failed(e.to_nt_status())
             }
         })?;
-    if outcome == RenameOutcome::Moved {
-        destination.symlink_index = source.symlink_index;
-    }
     // HFS+ can decompose a new name. A case-only rename also leaves
     // the destination probe with the old spelling.
     let refreshed = if cfg!(target_os = "macos")
@@ -728,12 +730,15 @@ async fn commit_rename(rename: &Rename, ready: PreparedRename<'_>) -> Result<(),
         && result.entry_index == from_id
     {
         let mut link = LinkPath::resolved(to, result);
-        link.symlink_index = destination.symlink_index;
+        link.symlink_index = source.symlink_index;
+        Some(link)
+    } else if outcome == RenameOutcome::Moved && destination.symlink_index != source.symlink_index {
+        let mut link = destination.clone();
+        link.symlink_index = source.symlink_index;
         Some(link)
     } else {
         None
     };
-    // The file table and watches still use the ID recorded at open.
     let moved = share.files.rename_paths(
         &source,
         refreshed.as_ref().unwrap_or(&destination),
@@ -744,7 +749,18 @@ async fn commit_rename(rename: &Rename, ready: PreparedRename<'_>) -> Result<(),
     for (old, new) in moved {
         share.watches.rename(&old, &new, open_index);
     }
-    if let Some(file) = open_arc.read().await.file.as_ref() {
+    if let Some(file) = &open.file {
+        // A path lookup after the move could describe a host replacement.
+        if outcome == RenameOutcome::Moved
+            && source.symlink_index.is_none()
+            && open_index != 0
+            && let Some(handle) = &open.handle
+        {
+            match handle.stat().await {
+                Ok(info) if info.file_index != 0 => file.refresh_identity(info.file_index),
+                _ => file.remember_rename(tokio::sync::OwnedRwLockReadGuard::rwlock(&open)),
+            }
+        }
         file.close_kept_stream_opens();
     }
     expected.report(&share.watches, &changes);
@@ -984,7 +1000,7 @@ async fn rename_stream(
         Some(to) => {
             let streams = handle.streams().await.map_err(status)?;
             let existing = streams.iter().find(|s| s.name.matches(to));
-            replaces = existing.is_some();
+            replaces = replace && existing.is_some();
             let in_use = file.stream_in_use(to);
             if existing.is_some() || in_use {
                 if !replace {
@@ -1012,7 +1028,7 @@ async fn rename_stream(
             .fixed_times
             .preserve_locked(
                 handle.as_ref(),
-                backend.rename_named_stream(&path, file_index, old, new, replace),
+                backend.rename_named_stream(&path, file_index, old, new, replaces),
             )
             .await
             .map_err(status)?;
@@ -1059,9 +1075,18 @@ async fn rename_stream(
     // NTFS requires the default stream to be closed while data moves into
     // it. Reopen the destination after the move and undo it on failure.
     let move_data = async {
-        backend
-            .rename_stream(&path, file_index, from.as_ref(), to.as_ref(), replace)
-            .await?;
+        match &to {
+            Some(target) => {
+                backend
+                    .rename_default_stream(&path, file_index, target, replaces)
+                    .await?
+            }
+            None => {
+                backend
+                    .rename_stream(&path, file_index, from.as_ref(), None, replace)
+                    .await?
+            }
+        }
         match reopen(backend, &path, to.as_ref(), access).await {
             Ok(reopened) => Ok(Some(reopened)),
             Err(e) => match backend
@@ -1465,10 +1490,11 @@ async fn set_disposition(share: &ShareBindings, open: &Open, delete: bool) -> Re
 /// share's names lock.
 fn end_watches_of_deleted(share: &ShareBindings, open: &Open) {
     if let Some(file) = &open.file {
-        let index = file.file_index();
-        for path in file.open_paths() {
-            share.watches.end_at(&path, index);
-        }
+        file.with_file_index(|index| {
+            for path in file.open_paths() {
+                share.watches.end_at(&path, index);
+            }
+        });
     }
 }
 

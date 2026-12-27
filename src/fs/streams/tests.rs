@@ -2634,6 +2634,8 @@ async fn check_refused_store<F: FnOnce()>(deny: impl FnOnce(PathBuf) -> F) {
     create(&backend, "f", "s", &data).await;
     create(&backend, "f", "source", b"source").await;
     let restore = deny(td.path().join(".smb-streams"));
+    let exclusive = open(&backend, "f", "s", OpenIntent::Create).await;
+    let folded = open(&backend, "f", "S", OpenIntent::Create).await;
     let overwrite = open(&backend, "f", "s", OpenIntent::OverwriteOrCreate).await;
     let truncate = open(&backend, "f", "s", OpenIntent::Truncate).await;
     let open_if = open(&backend, "f", "s", OpenIntent::OpenOrCreate).await;
@@ -2647,6 +2649,12 @@ async fn check_refused_store<F: FnOnce()>(deny: impl FnOnce(PathBuf) -> F) {
         )
         .await;
     restore();
+    assert!(
+        matches!(exclusive, Err(SmbError::AccessDenied)),
+        "exclusive create returned {:?}",
+        exclusive.map(|(_, action)| action)
+    );
+    assert!(matches!(folded, Err(SmbError::AccessDenied)));
     assert!(matches!(overwrite, Err(SmbError::AccessDenied)));
     assert!(matches!(truncate, Err(SmbError::AccessDenied)));
     assert!(matches!(open_if, Err(SmbError::AccessDenied)));

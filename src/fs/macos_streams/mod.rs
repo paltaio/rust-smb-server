@@ -671,6 +671,9 @@ impl Aside {
         }
         for attr in std::iter::once(&stored.main).chain(&stored.others) {
             let taken = get_bounded(fd, attr, io::ErrorKind::StorageFull).and_then(|value| {
+                if !value.is_empty() {
+                    return Err(bad_data());
+                }
                 remove_value(fd, &attr.xattr)?;
                 aside.0.push((attr.xattr.clone(), value));
                 Ok(())
@@ -685,7 +688,7 @@ impl Aside {
 
     fn put_back(&self, fd: &File) {
         for (xattr, value) in &self.0 {
-            if let Err(e) = write_value(fd, xattr, value, 0, 0) {
+            if let Err(e) = write_value(fd, xattr, value, 0, libc::XATTR_CREATE) {
                 debug!(error = %e, attr = ?xattr, "replaced stream not put back");
             }
         }
@@ -944,16 +947,14 @@ impl Place {
                         return Err(io::ErrorKind::AlreadyExists.into());
                     }
                     let moved = data(&base, &source.main)?;
-                    let written = base
-                        .write_all_at(&moved, 0)
-                        .and_then(|()| base.set_len(moved.len() as u64))
-                        .and_then(|()| remove_value(&base, &source.main.xattr));
-                    if let Err(e) = written {
-                        if let Err(e) = base.set_len(0) {
-                            debug!(error = %e, "default stream not emptied again");
-                        }
-                        return Err(e);
+                    if !super::open_streams::move_into_empty(
+                        &base,
+                        moved.as_slice(),
+                        moved.len() as u64,
+                    )? {
+                        return Err(bad_data());
                     }
+                    remove_value(&base, &source.main.xattr)?;
                     remove_others(&base, source);
                 }
                 (None, None) => return Ok(()),

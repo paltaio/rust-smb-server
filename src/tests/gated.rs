@@ -30,6 +30,7 @@ pub(crate) enum Op {
     Resolve,
     Unlink,
     RemoveStream,
+    Streams,
     /// Matched on the source path.
     Rename,
     Stat,
@@ -303,8 +304,22 @@ impl<B: ShareBackend> ShareBackend for Gated<B> {
         to: Option<&StreamName>,
         replace_if_exists: bool,
     ) -> SmbResult<()> {
+        self.gates.pass(Op::Rename, path, false).await;
         self.inner
             .rename_stream(path, file_index, from, to, replace_if_exists)
+            .await
+    }
+
+    async fn rename_default_stream(
+        &self,
+        path: &SmbPath,
+        file_index: u64,
+        to: &StreamName,
+        replace: bool,
+    ) -> SmbResult<()> {
+        self.gates.pass(Op::Rename, path, false).await;
+        self.inner
+            .rename_default_stream(path, file_index, to, replace)
             .await
     }
 
@@ -316,6 +331,7 @@ impl<B: ShareBackend> ShareBackend for Gated<B> {
         to: &StreamName,
         replace_if_exists: bool,
     ) -> SmbResult<crate::StreamRenameOutcome> {
+        self.gates.pass(Op::Rename, path, false).await;
         self.inner
             .rename_named_stream(path, file_index, from, to, replace_if_exists)
             .await
@@ -425,7 +441,12 @@ impl Handle for GatedHandle {
     }
 
     async fn streams(&self) -> SmbResult<Vec<StreamInfo>> {
-        self.inner.streams().await
+        self.around(Op::Streams, self.inner.streams()).await
+    }
+
+    async fn streams_for_overwrite(&self) -> SmbResult<Vec<StreamInfo>> {
+        self.around(Op::Streams, self.inner.streams_for_overwrite())
+            .await
     }
 
     async fn peek_streams(
@@ -654,6 +675,7 @@ mod tests {
                     .rename(&path(&name), &path(&format!("{name}2")), false)
                     .await
             }
+            Op::Streams => file.streams().await.map(drop),
             Op::Stat => file.stat().await.map(drop),
             Op::ListDir => dir.list_dir(None).await.map(drop),
             Op::Read => file.read(0, 1).await.map(drop),
@@ -673,6 +695,7 @@ mod tests {
             Op::Resolve,
             Op::Unlink,
             Op::RemoveStream,
+            Op::Streams,
             Op::Rename,
             Op::Stat,
             Op::ListDir,

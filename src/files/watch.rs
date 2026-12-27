@@ -66,7 +66,7 @@ pub(crate) const STREAM_BASE_CHANGED: u32 =
 /// bits `filter`.
 pub(crate) struct Change<'a> {
     pub path: &'a SmbPath,
-    /// Directory IDs below the share root, ending with the resolved parent.
+    /// Directory IDs for the visible prefixes of the path.
     pub ancestors: &'a [u64],
     /// Reported as `path:stream`.
     pub stream: Option<&'a StreamName>,
@@ -83,15 +83,12 @@ impl Change<'_> {
         self.ancestors.last().copied().unwrap_or(0)
     }
 
-    fn directory_index(&self, depth: usize, parent: usize) -> u64 {
-        if depth == parent {
-            return self.parent_index();
-        }
-        // Expanding a symlink can change the number of path components.
-        if depth == 0 || self.ancestors.len() != parent {
-            return 0;
-        }
-        self.ancestors[depth - 1]
+    fn directory_index(&self, depth: usize) -> u64 {
+        depth
+            .checked_sub(1)
+            .and_then(|i| self.ancestors.get(i))
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -168,7 +165,6 @@ fn dir_key(components: &[String], case_sensitive: bool) -> String {
 
 /// One open's watch (MS-FSA ChangeNotifyEntry).
 pub(crate) struct Watch {
-    file_index: u64,
     /// CompletionFilter of the first request, invalid bits dropped.
     filter: u32,
     /// SMB2_WATCH_TREE was set on the first request.
@@ -313,9 +309,8 @@ impl Echo {
 /// The backend's reports of changes to one watched directory's entries,
 /// shared by every watch of the directory.
 struct Host {
-    file_index: u64,
     /// The directory, moved by renames as its watches are.
-    dir: Mutex<SmbPath>,
+    dir: Mutex<(SmbPath, u64)>,
     share: Weak<ShareBindings>,
     /// What the server itself did to the directory's entries lately, to
     /// tell the backend's reports of it from other changes.
@@ -334,8 +329,7 @@ struct Host {
 impl Host {
     fn new(dir: SmbPath, file_index: u64, share: &Arc<ShareBindings>) -> Self {
         Self {
-            file_index,
-            dir: Mutex::new(dir),
+            dir: Mutex::new((dir, file_index)),
             share: Arc::downgrade(share),
             echo: Mutex::default(),
             waiting: Mutex::default(),
@@ -343,6 +337,11 @@ impl Host {
             stopped: AtomicBool::new(false),
             idle: AtomicBool::new(false),
         }
+    }
+
+    fn key(&self, case_sensitive: bool) -> (String, u64) {
+        let (dir, index) = &*lock(&self.dir);
+        (dir_key(dir.components(), case_sensitive), *index)
     }
 
     /// Takes the backend's reports from `source` until the host stops, the
@@ -536,6 +535,7 @@ impl Drop for Watched {
 }
 
 struct WatchState {
+    file_index: u64,
     /// The watched directory.
     dir: SmbPath,
     /// Encoded entries, each padded to 4 bytes.
@@ -572,11 +572,11 @@ impl Watch {
             return None;
         }
         Some(Arc::new(Self {
-            file_index,
             filter,
             tree,
             limit: len.min(MAX_NOTIFY_BUFFER),
             state: Mutex::new(WatchState {
+                file_index,
                 dir,
                 entries: Vec::new(),
                 last: None,
@@ -793,14 +793,17 @@ impl WatchTable {
 
     fn insert(&self, watch: &Arc<Watch>, open_id: u64) {
         let mut dirs = lock(&self.dirs);
-        let key = dir_key(watch.state().dir.components(), self.case_sensitive);
+        let state = watch.state();
+        let key = dir_key(state.dir.components(), self.case_sensitive);
+        let index = state.file_index;
+        drop(state);
         let dir = dirs.entry(key).or_default();
         // An older open can issue its first request after the replacement.
         if open_id >= dir.latest_open {
             dir.latest_open = open_id;
-            dir.current = Some(watch.file_index);
+            dir.current = Some(index);
         }
-        let watched = dir.by_index.entry(watch.file_index).or_default();
+        let watched = dir.by_index.entry(index).or_default();
         watched.watches.push(Arc::clone(watch));
         self.count.fetch_add(1, Ordering::AcqRel);
         if watch.tree {
@@ -810,11 +813,14 @@ impl WatchTable {
 
     fn remove(&self, watch: &Arc<Watch>) {
         let mut dirs = lock(&self.dirs);
-        let key = dir_key(watch.state().dir.components(), self.case_sensitive);
+        let state = watch.state();
+        let key = dir_key(state.dir.components(), self.case_sensitive);
+        let index = state.file_index;
+        drop(state);
         let Some(dir) = dirs.get_mut(&key) else {
             return;
         };
-        let Some(watched) = dir.by_index.get_mut(&watch.file_index) else {
+        let Some(watched) = dir.by_index.get_mut(&index) else {
             return;
         };
         let Some(at) = watched.watches.iter().position(|w| Arc::ptr_eq(w, watch)) else {
@@ -822,7 +828,7 @@ impl WatchTable {
         };
         watched.watches.swap_remove(at);
         if watched.watches.is_empty() {
-            dir.by_index.remove(&watch.file_index);
+            dir.by_index.remove(&index);
             if dir.by_index.is_empty() {
                 dirs.remove(&key);
             }
@@ -966,7 +972,7 @@ impl WatchTable {
             }
             let top = if deep { 0 } else { parent };
             for depth in (top..=parent).rev() {
-                let index = change.directory_index(depth, parent);
+                let index = change.directory_index(depth);
                 let Some(watched) = dirs
                     .get(&dir_key(&components[..depth], self.case_sensitive))
                     .and_then(|dir| dir.get(index))
@@ -1113,6 +1119,25 @@ impl WatchTable {
         })
     }
 
+    // One directory can be watched under several names.
+    pub(crate) fn rekey(&self, old: u64, new: u64) {
+        let mut dirs = lock(&self.dirs);
+        for dir in dirs.values_mut() {
+            if dir.current == Some(old) {
+                dir.current = Some(new);
+            }
+            if let Some(watched) = dir.by_index.remove(&old) {
+                for watch in &watched.watches {
+                    watch.state().file_index = new;
+                }
+                if let Some(host) = &watched.host {
+                    lock(&host.dir).1 = new;
+                }
+                dir.by_index.insert(new, watched);
+            }
+        }
+    }
+
     /// Moves every watch of `from`, or of a directory below it, to the
     /// matching directory under `to`, which `from` was renamed to, with the
     /// backend's reports for it. What the watches buffered stays.
@@ -1145,8 +1170,8 @@ impl WatchTable {
                 }
             }
             if let Some(host) = &watched.host {
-                let mut dir = lock(&host.dir);
-                if let Some(rebased) = rebase(&dir, from, to, self.case_sensitive) {
+                let (dir, _) = &mut *lock(&host.dir);
+                if let Some(rebased) = rebase(dir, from, to, self.case_sensitive) {
                     new_key
                         .get_or_insert_with(|| dir_key(rebased.components(), self.case_sensitive));
                     *dir = rebased;
@@ -1193,17 +1218,20 @@ impl WatchTable {
         // any.
         let host = {
             let mut dirs = lock(&self.dirs);
-            let dir = watch.state().dir.clone();
+            let state = watch.state();
+            let index = state.file_index;
+            let dir = state.dir.clone();
+            drop(state);
             let Some(watched) = dirs
                 .get_mut(&dir_key(dir.components(), self.case_sensitive))
-                .and_then(|dir| dir.by_index.get_mut(&watch.file_index))
+                .and_then(|dir| dir.by_index.get_mut(&index))
             else {
                 return;
             };
             if watched.host.is_some() || !watched.watches.iter().any(|w| Arc::ptr_eq(w, watch)) {
                 return;
             }
-            let host = Arc::new(Host::new(dir, watch.file_index, share));
+            let host = Arc::new(Host::new(dir, index, share));
             watched.host = Some(Arc::clone(&host));
             host
         };
@@ -1219,10 +1247,8 @@ impl WatchTable {
     /// Takes `host` away from its directory, which can listen again.
     fn detach(&self, host: &Arc<Host>) {
         let mut dirs = lock(&self.dirs);
-        let key = dir_key(lock(&host.dir).components(), self.case_sensitive);
-        if let Some(watched) = dirs
-            .get_mut(&key)
-            .and_then(|d| d.by_index.get_mut(&host.file_index))
+        let (key, index) = host.key(self.case_sensitive);
+        if let Some(watched) = dirs.get_mut(&key).and_then(|d| d.by_index.get_mut(&index))
             && watched.listens_to(host)
         {
             watched.host = None;
@@ -1232,9 +1258,9 @@ impl WatchTable {
     /// The watches of the directory `host` reports for.
     fn watches_of(&self, host: &Arc<Host>) -> Vec<Arc<Watch>> {
         let dirs = lock(&self.dirs);
-        let key = dir_key(lock(&host.dir).components(), self.case_sensitive);
+        let (key, index) = host.key(self.case_sensitive);
         dirs.get(&key)
-            .and_then(|d| d.by_index.get(&host.file_index))
+            .and_then(|d| d.by_index.get(&index))
             .filter(|watched| watched.listens_to(host))
             .map(|watched| watched.watches.clone())
             .unwrap_or_default()
@@ -1252,11 +1278,11 @@ impl WatchTable {
 
     // A move can arrive after a replacement has already claimed the path.
     fn host_moved(&self, host: &Arc<Host>) {
-        if host.file_index == 0 {
+        let mut dirs = lock(&self.dirs);
+        let (key, index) = host.key(self.case_sensitive);
+        if index == 0 {
             return;
         }
-        let mut dirs = lock(&self.dirs);
-        let key = dir_key(lock(&host.dir).components(), self.case_sensitive);
         if let Some(dir) = dirs.get_mut(&key)
             && dir
                 .current()
@@ -1272,15 +1298,15 @@ impl WatchTable {
     fn host_deleted(&self, host: &Arc<Host>) {
         let ended = {
             let mut dirs = lock(&self.dirs);
-            let key = dir_key(lock(&host.dir).components(), self.case_sensitive);
+            let (key, index) = host.key(self.case_sensitive);
             let ours = dirs
                 .get(&key)
-                .and_then(|d| d.by_index.get(&host.file_index))
+                .and_then(|d| d.by_index.get(&index))
                 .is_some_and(|watched| watched.listens_to(host));
             if !ours {
                 return;
             }
-            self.take_entry(&mut dirs, &key, host.file_index)
+            self.take_entry(&mut dirs, &key, index)
         };
         for watch in ended {
             watch.state().gone = true;
@@ -1292,7 +1318,7 @@ impl WatchTable {
     /// in each of its watches whose filter asks for them, but those the
     /// server made.
     fn take_host_changes(&self, share: &ShareBindings, host: &Arc<Host>, changes: Vec<DirChange>) {
-        let dir = lock(&host.dir).clone();
+        let (dir, index) = lock(&host.dir).clone();
         let names = |directory: bool| {
             if directory {
                 FILE_NOTIFY_CHANGE_DIR_NAME
@@ -1408,9 +1434,7 @@ impl WatchTable {
             unless_open.clear();
         }
         let paths: Vec<SmbPath> = unless_open.iter().map(|(_, path)| path.clone()).collect();
-        let open = share
-            .files
-            .open_to_change(&paths, host.file_index, case_sensitive);
+        let open = share.files.open_to_change(&paths, index, case_sensitive);
         let mut dropped = vec![false; heard.len()];
         for ((at, _), open) in unless_open.iter().zip(open) {
             dropped[*at] = open;
@@ -1480,8 +1504,11 @@ impl WatchReg {
         budget: &Arc<NotifyBudget>,
     ) -> Option<Self> {
         let share = file.share();
-        let watch = Watch::new(file.path(), file.file_index(), filter, tree, len, budget)?;
-        share.watches.insert(&watch, file.open_id());
+        let watch = file.with_file_index(|index| {
+            let watch = Watch::new(file.path(), index, filter, tree, len, budget)?;
+            share.watches.insert(&watch, file.open_id());
+            Some(watch)
+        })?;
         Some(Self {
             share: Arc::clone(share),
             watch,

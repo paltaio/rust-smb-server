@@ -903,6 +903,50 @@ impl Store {
         }
     }
 
+    // A store readable by others cannot serve streams. Its private entry
+    // can still rule out a name without opening any stream or changing the store.
+    pub(super) fn check_absent(
+        &self,
+        fd: &File,
+        stream: &StreamName,
+        limit: usize,
+    ) -> io::Result<()> {
+        let record = match read_record(fd)? {
+            Found::None => return Ok(()),
+            Found::Unreadable => return Err(refused()),
+            Found::Record(record) => record,
+        };
+        let dir = match &self.at {
+            At::Share(root) => open_dir(&**root, STORE_NAME, false)?.ok_or_else(refused)?,
+            At::Dir(dir) => dir.try_clone()?,
+        };
+        let st = rustix::fs::fstat(&dir)?;
+        let key = (st.st_dev, st.st_ino);
+        if st.st_uid != euid() || st.st_mode & 0o022 != 0 || *lock(&self.key) != Some(key) {
+            return Err(refused());
+        }
+        let _shared = Shared::take(sweep_lock(key));
+        let matches = |dir: &Dir, name: &str, expected: &[u8]| -> io::Result<bool> {
+            let file = open_file(dir, name, OFlags::RDONLY)?;
+            use std::io::Read as _;
+            let mut data = Vec::with_capacity(expected.len() + 1);
+            file.take((expected.len() + 1) as u64)
+                .read_to_end(&mut data)?;
+            Ok(data == expected)
+        };
+        let entry = open_entry(&dir, &record.dir_name())?.ok_or_else(refused)?;
+        if !matches(&dir, STORE_ID_FILE, &record.store)?
+            || !matches(&entry, OWNER_FILE, &record.encode())?
+        {
+            return Err(refused());
+        }
+        let names = names(&entry, limit)?;
+        if names.len() == limit || names.iter().any(|name| name.matches(stream)) {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
     /// The store directory, made with `create` and held. `None` if it is
     /// missing.
     pub(super) fn hold(&self, create: bool) -> io::Result<Option<Held>> {

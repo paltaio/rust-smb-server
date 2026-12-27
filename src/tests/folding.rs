@@ -152,6 +152,18 @@ impl<B: ShareBackend> ShareBackend for Folding<B> {
             .await
     }
 
+    async fn rename_default_stream(
+        &self,
+        path: &SmbPath,
+        file_index: u64,
+        to: &StreamName,
+        replace_if_exists: bool,
+    ) -> SmbResult<()> {
+        self.inner
+            .rename_default_stream(&fold(path)?, file_index, to, replace_if_exists)
+            .await
+    }
+
     async fn rename_named_stream(
         &self,
         path: &SmbPath,
@@ -278,6 +290,10 @@ impl Handle for FoldingHandle {
         self.inner.streams().await
     }
 
+    async fn streams_for_overwrite(&self) -> SmbResult<Vec<StreamInfo>> {
+        self.inner.streams_for_overwrite().await
+    }
+
     async fn peek_streams(
         &self,
         entries: &[(&str, &[(StreamName, u32)])],
@@ -380,6 +396,26 @@ mod tests {
             .unwrap();
         assert_eq!(files.contents("alpha"), None);
         assert_eq!(files.contents("beta"), Some(Vec::new()));
+    }
+
+    #[cfg(all(feature = "localfs", unix))]
+    #[tokio::test]
+    async fn a_folded_sibling_link_requires_replacement() {
+        let td = tempfile::tempdir().unwrap();
+        let a = td.path().join("a");
+        let b = td.path().join("b");
+        std::fs::write(&a, b"data").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let files = Folding::new(crate::LocalFsBackend::new(td.path()).unwrap());
+        let (from, to) = (path("a"), path("B"));
+        assert!(matches!(
+            files.rename(&from, &to, false).await,
+            Err(SmbError::Exists)
+        ));
+        assert_eq!(std::fs::read(&a).unwrap(), b"data");
+        files.rename(&from, &to, true).await.unwrap();
+        assert!(!a.try_exists().unwrap());
+        assert_eq!(std::fs::read(&b).unwrap(), b"data");
     }
 
     #[tokio::test]

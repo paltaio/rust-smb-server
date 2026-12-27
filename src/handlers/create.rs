@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::proto::header::{SMB2_FLAGS_REPLAY_OPERATION, Smb2Header};
 use crate::proto::messages::change_notify::{
     FILE_ACTION_ADDED, FILE_ACTION_ADDED_STREAM, FILE_ACTION_MODIFIED, FILE_ACTION_MODIFIED_STREAM,
-    FILE_ACTION_REMOVED_STREAM, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_EA, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_STREAM_NAME,
+    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_EA,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_STREAM_NAME,
 };
 use crate::proto::messages::{
     AaplQuery, CreateContext, CreateRequest, CreateResponse, Dialect, DurableReconnect,
@@ -36,9 +36,9 @@ use crate::ea::{self, Ea};
 use crate::error::SmbError;
 use crate::files::{
     AfterSend, BreakWait, CONTENT_CHANGED, Change, Closing, CreateClaim, Durability,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRef, Granted, LeaseId, LeaseRef,
-    LeaseRequest, LeaseState, LeaseVersion, LinkPath, MAX_BREAK_WAIT, OpenRequest, OpenSlot,
-    Refused, STREAM_BASE_CHANGED, STREAM_CHANGED, Sharing, finish_close, v2_timeout,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRef, FileTable, Granted, LeaseId,
+    LeaseRef, LeaseRequest, LeaseState, LeaseVersion, LinkPath, MAX_BREAK_WAIT, OpenRequest,
+    OpenSlot, Refused, STREAM_BASE_CHANGED, STREAM_CHANGED, Sharing, finish_close, v2_timeout,
 };
 use crate::handlers::aapl;
 use crate::handlers::reconnect::{self, Reconnect};
@@ -718,7 +718,7 @@ impl Reserved {
             Ok(info) if self.file.is_for(&info, &args.path) => checks
                 .validate(handle.as_ref(), &info, args.opts, args.sharing.access)
                 .await
-                .map(|()| true)
+                .map(|_| true)
                 .map_err(Failed::Refused),
             Ok(_) => Ok(false),
             Err(e) => Err(e.into()),
@@ -1085,6 +1085,7 @@ async fn attempt(
     let checks = Checks {
         no_ea_knowledge: args.no_ea_knowledge,
         attributes: stream.is_none().then_some(args.new_attributes),
+        check_streams: stream.is_none() && backend.capabilities().named_streams,
     };
     if let Stage::Reserved(reserved) = &stage
         && reserved.opened.is_none()
@@ -1155,6 +1156,11 @@ async fn attempt(
             Err(e) => return fail(e.to_nt_status()),
         },
     };
+    if let Err(status) = share.files.confirm_rename(&link).await {
+        drop(names);
+        stage.release().await;
+        return fail(status);
+    }
     let break_handles = stage.break_handles();
     let open_request = |sharing, overwrite| OpenRequest {
         sharing,
@@ -1251,16 +1257,7 @@ async fn attempt(
                             intent: OpenIntent::Create,
                             ..args.opts
                         };
-                        match open_reported(
-                            &share,
-                            &link,
-                            args,
-                            create,
-                            false,
-                            None,
-                            claim.as_ref(),
-                        )
-                        .await
+                        match open_reported(&share, &link, args, create, None, claim.as_ref()).await
                         {
                             Ok(opened) => break (None, Some(opened)),
                             Err(Failed::Backend(SmbError::Exists)) if tries < 2 => tries += 1,
@@ -1285,21 +1282,16 @@ async fn attempt(
         return fail(e.to_nt_status());
     }
 
-    // An overwrite or supersede replaces the file's extended attributes
-    // before it truncates the file, so a set that fails leaves the file
-    // as it was.
-    // A directory, which the truncating open refuses, keeps them.
-    let mut replaced = None;
-    if let (Some(file), None) = (&reserved, &opened)
+    let (opened, names) = if let (Some(file), None) = (&reserved, &opened)
         && stream.is_none()
-        && share.extended_attributes
-        && !file.is_directory()
     {
-        match replace_eas_of(&share, path, file, args).await {
-            Ok(old) => replaced = old,
-            Err(status) => return fail(status),
+        match overwrite_file(&share, file, args, checks, names).await {
+            Ok(handle) => (Some((handle, OpenAction::Overwritten, false)), None),
+            Err(e) => return open_failed(e),
         }
-    }
+    } else {
+        (opened, Some(names))
+    };
     // A CREATE that would make a file with extended attributes it refuses
     // fails, unless the file is there and the CREATE opens it.
     if let (None, None, Err(status)) = (&reserved, &opened, &args.eas)
@@ -1318,7 +1310,6 @@ async fn attempt(
             &link,
             args,
             args.opts,
-            replaced.is_some(),
             reserved.as_ref(),
             claim.as_ref(),
         )
@@ -1338,15 +1329,7 @@ async fn attempt(
                     Err(e) => return open_failed(e),
                 }
             }
-            Err(e) => {
-                // The file stays as it was, its extended attributes too.
-                if let (Some(old), Some(file)) = (&replaced, &reserved)
-                    && let Err(status) = restore_eas(&share, path, file, &args.eas, old).await
-                {
-                    return fail(status);
-                }
-                return open_failed(e);
-            }
+            Err(e) => return open_failed(e),
         },
     };
 
@@ -1401,8 +1384,9 @@ async fn attempt(
         return fail(status);
     }
     let mut file = match reserved {
-        Some(file) if registered || file.is_for(&info, path) => file,
-        // The file was replaced between the two opens, or did not exist.
+        // Base file overwrites verified the handle before truncating it.
+        Some(file) if registered || stream.is_none() || file.is_for(&info, path) => file,
+        // The stream changed between the two opens, or the file did not exist.
         reserved => {
             drop(reserved);
             let overwrite = action == OpenAction::Overwritten;
@@ -1457,22 +1441,7 @@ async fn attempt(
         }
     };
     drop(claim);
-    // The streams are marked before another CREATE can open one, and the
-    // ones made after the overwrite are left alone.
-    let streams = if action == OpenAction::Overwritten && stream.is_none() && share.named_streams {
-        match handle.streams().await {
-            Ok(streams) => streams.into_iter().map(|s| s.name).collect(),
-            Err(e) => {
-                debug!(error = %stream_error(e), "streams of an overwritten file not listed");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    let removals = file.delete_streams(streams);
     drop(names);
-    removals.run().await;
     let new_eas = match &args.eas {
         Ok(eas) if action == OpenAction::Created && stream.is_none() => Ok(eas.as_slice()),
         Err(status) if action == OpenAction::Created && stream.is_none() => Err(*status),
@@ -1631,14 +1600,12 @@ async fn attempt(
 /// after the backend call, so a CREATE that then waits for a lease break,
 /// or fails, reports the change it made once. A creation is noted before
 /// the call, so the backend's own report of it is left out whenever it
-/// arrives. An overwrite of a file whose extended attributes the CREATE
-/// replaced (`eas_replaced`) reports that with it.
+/// arrives. Base file overwrites use [`overwrite_file`].
 async fn open_reported(
     share: &ShareBindings,
     link: &LinkPath,
     args: &CreateArgs,
     opts: OpenOptions,
-    eas_replaced: bool,
     reserved: Option<&FileRef>,
     claim: Option<&CreateClaim<'_>>,
 ) -> Result<(Box<dyn Handle>, OpenAction, bool), Failed> {
@@ -1651,7 +1618,7 @@ async fn open_reported(
     };
     let added = [Change {
         path,
-        ancestors: &link.ancestors,
+        ancestors: link.notify_ancestors(),
         stream: None,
         action: FILE_ACTION_ADDED,
         filter: names,
@@ -1681,29 +1648,6 @@ async fn open_reported(
         file.finish_overwrite();
     }
     let heard = share.named_streams && !share.watches.is_empty();
-    // An overwrite of the file reports the removal of each of its named
-    // streams first, but for those whose deletion was reported already.
-    let removed = match &opened {
-        Ok((handle, OpenAction::Overwritten)) if stream.is_none() && heard => {
-            let case_sensitive = share.backend.capabilities().case_sensitive;
-            match (handle.stat().await, handle.streams().await) {
-                (Ok(info), Ok(streams)) => streams
-                    .into_iter()
-                    .map(|s| s.name)
-                    .filter(|name| {
-                        !share
-                            .files
-                            .stream_delete_pending(&info, link, name, case_sensitive)
-                    })
-                    .collect(),
-                (Err(e), _) | (_, Err(e)) => {
-                    debug!(error = %stream_error(e), "streams of an overwritten file not listed");
-                    Vec::new()
-                }
-            }
-        }
-        _ => Vec::new(),
-    };
     // The first named stream of a directory changes its attributes.
     let first_of_directory = match &opened {
         Ok((handle, OpenAction::Created)) if stream.is_some() && heard => {
@@ -1715,20 +1659,10 @@ async fn open_reported(
         }
         _ => false,
     };
-    let mut changes: Vec<Change<'_>> = removed
-        .iter()
-        .map(|name| Change {
-            path,
-            ancestors: &link.ancestors,
-            stream: Some(name),
-            action: FILE_ACTION_REMOVED_STREAM,
-            filter: FILE_NOTIFY_CHANGE_STREAM_NAME,
-            seen: false,
-        })
-        .collect();
+    let mut changes = Vec::new();
     let modified = |filter| Change {
         path,
-        ancestors: &link.ancestors,
+        ancestors: link.notify_ancestors(),
         stream: None,
         action: FILE_ACTION_MODIFIED,
         filter,
@@ -1736,21 +1670,13 @@ async fn open_reported(
     };
     let of_stream = |action, filter| Change {
         path,
-        ancestors: &link.ancestors,
+        ancestors: link.notify_ancestors(),
         stream,
         action,
         filter,
         seen: false,
     };
     match (action, stream) {
-        (Some(OpenAction::Overwritten), None) => {
-            let eas = if eas_replaced {
-                FILE_NOTIFY_CHANGE_EA
-            } else {
-                0
-            };
-            changes.push(modified(CONTENT_CHANGED | eas));
-        }
         (Some(OpenAction::Overwritten), Some(_)) => {
             changes.push(modified(STREAM_BASE_CHANGED));
             changes.push(of_stream(FILE_ACTION_MODIFIED_STREAM, STREAM_CHANGED));
@@ -1998,11 +1924,7 @@ fn stream_refusal(
     stream: &StreamName,
     opts: OpenOptions,
 ) -> Option<Failed> {
-    let case_sensitive = share.backend.capabilities().case_sensitive;
-    if share
-        .files
-        .stream_delete_pending(info, link, stream, case_sensitive)
-    {
+    if FileTable::stream_delete_pending(share, info, link, stream) {
         return Some(Failed::Refused(ntstatus::STATUS_DELETE_PENDING));
     }
     if info.read_only && !info.is_directory {
@@ -2117,7 +2039,7 @@ async fn reserve_existing(
             .validate(handle.as_ref(), &info, opts, req.sharing.access)
             .await
         {
-            Ok(()) => FileRef::register(share, &info, link.clone(), req)
+            Ok(_) => FileRef::register(share, &info, link.clone(), req)
                 .map(|(file, wait)| Probe::Reserved(file, wait)),
             Err(status) => Err(status.into()),
         },
@@ -2131,6 +2053,7 @@ async fn reserve_existing(
 /// its place in the table.
 #[derive(Clone, Copy)]
 struct Checks {
+    check_streams: bool,
     /// The open asks for FILE_NO_EA_KNOWLEDGE.
     no_ea_knowledge: bool,
     /// The attributes of an open that overwrites or supersedes the file
@@ -2146,7 +2069,7 @@ impl Checks {
         info: &FileInfo,
         opts: OpenOptions,
         access: u32,
-    ) -> Result<(), u32> {
+    ) -> Result<Vec<StreamName>, u32> {
         let protected = info.attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
         if self.attributes.is_some_and(|asked| protected & !asked != 0) {
             return Err(ntstatus::STATUS_ACCESS_DENIED);
@@ -2157,7 +2080,14 @@ impl Checks {
         if self.no_ea_knowledge {
             refuse_needed_eas(handle).await?;
         }
-        Ok(())
+        if self.check_streams && !info.is_directory {
+            return handle
+                .streams_for_overwrite()
+                .await
+                .map(|streams| streams.into_iter().map(|s| s.name).collect())
+                .map_err(|e| stream_error(e).to_nt_status());
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -2258,76 +2188,101 @@ async fn exists(share: &ShareBindings, path: &SmbPath, opts: OpenOptions) -> boo
     }
 }
 
-/// Gives the existing file at `path`, which `file` holds the place of in
-/// the table, the extended attributes `args` carries in place of its own,
-/// as an overwrite or supersede does. Returns the attributes it had when
-/// that changed any.
-async fn replace_eas_of(
-    share: &ShareBindings,
-    path: &SmbPath,
+/// Check and mutate one writable handle. The earlier sharing probe may
+/// have opened a different file at the same path.
+async fn overwrite_file<'a>(
+    share: &'a ShareBindings,
     file: &FileRef,
     args: &CreateArgs,
-) -> Result<Option<Vec<Ea>>, u32> {
-    let eas = args.eas.as_deref().map_err(|&status| status)?;
+    checks: Checks,
+    mut names: tokio::sync::RwLockReadGuard<'a, ()>,
+) -> Result<Box<dyn Handle>, Failed> {
+    let _overwrite = match file.overwrite_lock().try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            // Stream cleanup needs the exclusive names lock.
+            drop(names);
+            let guard = file.overwrite_lock().lock().await;
+            names = share.files.names_lock().await;
+            if !file.has_name(&args.path, None) || file.delete_pending() {
+                return Err(Failed::Refused(ntstatus::STATUS_SHARING_VIOLATION));
+            }
+            guard
+        }
+    };
     let opts = OpenOptions {
-        read: true,
-        write: false,
-        write_attributes: false,
         intent: OpenIntent::Open,
-        delete_on_close: false,
+        write: true,
+        non_directory: true,
         ..args.opts
     };
-    let (handle, _) = share
-        .backend
-        .open(path, opts)
-        .await
-        .map_err(|e| e.to_nt_status())?;
-    let setting = file.lock_eas().await;
-    let replaced = replace_eas(handle.as_ref(), eas).await;
-    drop(setting);
-    let _ = handle.close().await;
-    if matches!(replaced, Ok(Some(_))) {
-        file.count_ea_change();
+    let (handle, _) = share.backend.open(&args.path, opts).await?;
+    let handle = HeldHandle(Some(handle));
+    let target = handle.0.as_deref().expect("the overwrite holds the file");
+    let changed = async {
+        let _setting = file.lock_eas().await;
+        let _times = file.time_lock().write().await;
+        let info = target.stat().await?;
+        if info.is_directory {
+            return Err(Failed::Backend(SmbError::IsDirectory));
+        }
+        if !file.is_for(&info, &args.path) {
+            return Err(Failed::Backend(SmbError::NotFound));
+        }
+        let streams = checks
+            .validate(target, &info, args.opts, args.sharing.access)
+            .await
+            .map_err(Failed::Refused)?;
+        let mut filter = CONTENT_CHANGED;
+        let old = if share.extended_attributes {
+            let eas = args
+                .eas
+                .as_deref()
+                .map_err(|&status| Failed::Refused(status))?;
+            replace_eas(target, eas).await.map_err(Failed::Refused)?
+        } else {
+            None
+        };
+        if let Err(e) = target.truncate(0).await {
+            if let Some(old) = old {
+                let new = args.eas.as_deref().unwrap_or_default();
+                if let Err(error) = restore_eas(target, new, &old).await {
+                    warn!(%error, path = %args.path, "extended attributes of a file not put back");
+                    return Err(Failed::Refused(ntstatus::STATUS_UNEXPECTED_IO_ERROR));
+                }
+            }
+            return Err(Failed::Backend(e));
+        }
+        if old.is_some() {
+            file.count_ea_change();
+            filter |= FILE_NOTIFY_CHANGE_EA;
+        }
+        file.finish_overwrite();
+        Ok((file.delete_streams(streams), filter))
     }
-    replaced
+    .await;
+    drop(names);
+    let result = match changed {
+        Ok((removals, filter)) => removals.run(filter).await.map_err(Failed::Backend),
+        Err(e) => Err(e),
+    };
+    let handle = handle.take();
+    if let Err(e) = result {
+        let _ = handle.close().await;
+        return Err(e);
+    }
+    Ok(handle)
 }
 
-/// Puts back `old`, the extended attributes the file at `path` had before
-/// [`replace_eas_of`] gave it `new`, when the overwrite then failed. A
-/// failure to put them back fails the CREATE with an I/O error.
-async fn restore_eas(
-    share: &ShareBindings,
-    path: &SmbPath,
-    file: &FileRef,
-    new: &Result<Vec<Ea>, u32>,
-    old: &[Ea],
-) -> Result<(), u32> {
-    let new = new.as_deref().unwrap_or_default();
-    let restored = async {
-        let (handle, _) = share.backend.open(path, OpenOptions::default()).await?;
-        let setting = file.lock_eas().await;
-        let kept: HashSet<String> = old.iter().map(|ea| ea::name_key(&ea.name)).collect();
-        let mut changes: Vec<Ea> = new
-            .iter()
-            .filter(|ea| !kept.contains(&ea::name_key(&ea.name)))
-            .map(|ea| Ea::new(ea.name.as_str(), Vec::new()))
-            .collect();
-        changes.extend_from_slice(old);
-        let result = handle.set_eas(&changes).await;
-        drop(setting);
-        let _ = handle.close().await;
-        result
-    };
-    match restored.await {
-        Ok(()) => {
-            file.count_ea_change();
-            Ok(())
-        }
-        Err(e) => {
-            warn!(error = %e, path = %path, "extended attributes of a file not put back");
-            Err(ntstatus::STATUS_UNEXPECTED_IO_ERROR)
-        }
-    }
+async fn restore_eas(handle: &dyn Handle, new: &[Ea], old: &[Ea]) -> Result<(), SmbError> {
+    let kept: HashSet<String> = old.iter().map(|ea| ea::name_key(&ea.name)).collect();
+    let mut changes: Vec<Ea> = new
+        .iter()
+        .filter(|ea| !kept.contains(&ea::name_key(&ea.name)))
+        .map(|ea| Ea::new(ea.name.as_str(), Vec::new()))
+        .collect();
+    changes.extend_from_slice(old);
+    handle.set_eas(&changes).await
 }
 
 /// Replaces the extended attributes of the file `handle` is open on with
@@ -2428,8 +2383,8 @@ async fn apply_attributes(handle: &dyn Handle, attributes: u32, path: &SmbPath) 
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::gated::{Gated, Op};
     use async_trait::async_trait;
-    use tokio::sync::{Notify, Semaphore};
 
     use super::*;
     use crate::backend::{BackendCapabilities, ShareBackend};
@@ -2438,71 +2393,6 @@ mod tests {
     use crate::tests::faulty::Faulty;
     use crate::tests::memfs::MemFsBackend;
     use crate::{Share, SmbServer};
-
-    /// Memory backend whose truncating opens tell `waiting` they have
-    /// arrived and then wait for a permit from `go`.
-    struct HoldTruncate {
-        inner: Faulty<MemFsBackend>,
-        waiting: Arc<Notify>,
-        go: Arc<Semaphore>,
-    }
-
-    #[async_trait]
-    impl ShareBackend for HoldTruncate {
-        async fn open(
-            &self,
-            path: &SmbPath,
-            opts: OpenOptions,
-        ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-            self.open_with_mode(path, opts, false).await
-        }
-
-        #[doc(hidden)]
-        async fn open_with_mode(
-            &self,
-            path: &SmbPath,
-            opts: OpenOptions,
-            metadata_only: bool,
-        ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
-            if matches!(
-                opts.intent,
-                OpenIntent::Truncate | OpenIntent::OverwriteOrCreate
-            ) {
-                self.waiting.notify_one();
-                self.go.acquire().await.expect("gate").forget();
-            }
-            self.inner.open_with_mode(path, opts, metadata_only).await
-        }
-
-        async fn can_delete(&self, path: &SmbPath) -> SmbResult<()> {
-            self.inner.can_delete(path).await
-        }
-
-        async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
-            self.inner.unlink(path).await
-        }
-
-        async fn rename(&self, from: &SmbPath, to: &SmbPath, replace: bool) -> SmbResult<()> {
-            self.inner.rename(from, to, replace).await
-        }
-
-        #[doc(hidden)]
-        async fn rename_open_entry(
-            &self,
-            from: &SmbPath,
-            to: &SmbPath,
-            replace: bool,
-            expected_source_index: u64,
-        ) -> SmbResult<crate::RenameOutcome> {
-            self.inner
-                .rename_open_entry(from, to, replace, expected_source_index)
-                .await
-        }
-
-        fn capabilities(&self) -> BackendCapabilities {
-            self.inner.capabilities()
-        }
-    }
 
     fn create_body(name: &str, disposition: u32) -> Vec<u8> {
         let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -2748,15 +2638,10 @@ mod tests {
         use crate::proto::messages::LeaseBreakNotification;
         use crate::tests::peer::Peer;
 
-        let waiting = Arc::new(Notify::new());
-        let go = Arc::new(Semaphore::new(0));
         let files = MemFsBackend::new().with_file("f.txt", b"precious");
         let faults = Faulty::new(files.clone());
-        let backend = HoldTruncate {
-            inner: faults.clone(),
-            waiting: Arc::clone(&waiting),
-            go: Arc::clone(&go),
-        };
+        let backend = Gated::new(faults.clone());
+        let gate = backend.arm(Op::Truncate);
         let state = SmbServer::builder()
             .listen("127.0.0.1:0".parse().unwrap())
             .share(Share::new("home", backend).public())
@@ -2841,7 +2726,7 @@ mod tests {
             }
         };
         let during = async {
-            waiting.notified().await;
+            gate.reached().await;
             assert_eq!(files.contents("f.txt").unwrap(), b"precious");
             for mode in [0, FILE_SHARE_READ] {
                 assert_eq!(
@@ -2854,7 +2739,7 @@ mod tests {
             if fail_stat {
                 faults.fail_stat(1, std::io::Error::other("stat failed").into());
             }
-            go.add_permits(1);
+            gate.release();
             file
         };
         let (status, intervening) = tokio::join!(truncating, during);

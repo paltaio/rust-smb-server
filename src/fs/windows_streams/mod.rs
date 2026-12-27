@@ -676,6 +676,9 @@ impl Place {
                 )?;
                 // NTFS refuses to move data into the default stream while
                 // another handle is open on it, `base` included.
+                if replace && base.metadata()?.len() != 0 {
+                    return Err(refused());
+                }
                 drop(base);
                 return rename(&source, None, replace);
             };
@@ -710,6 +713,9 @@ impl Place {
                         }
                         Err(e) => return Err(e),
                     };
+                    if target.metadata()?.len() != 0 {
+                        return Err(refused());
+                    }
                     rename(&target, Some(&aside_name()?), false)?;
                     Some((target, replaced.name))
                 }

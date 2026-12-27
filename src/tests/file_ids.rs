@@ -192,6 +192,13 @@ impl<B: ShareBackend> ShareBackend for FileIds<B> {
         Ok(())
     }
 
+    async fn unlink_open(&self, path: &SmbPath, expected: u64) -> SmbResult<()> {
+        if expected != 0 && self.ids.lock().unwrap().index(&path.display_backslash()) != expected {
+            return Err(crate::SmbError::NotFound);
+        }
+        self.unlink(path).await
+    }
+
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
         self.inner.rename(from, to, replace_if_exists).await?;
         self.ids
@@ -265,6 +272,18 @@ impl<B: ShareBackend> ShareBackend for FileIds<B> {
     ) -> SmbResult<()> {
         self.inner
             .rename_stream(path, 0, from, to, replace_if_exists)
+            .await
+    }
+
+    async fn rename_default_stream(
+        &self,
+        path: &SmbPath,
+        _file_index: u64,
+        to: &StreamName,
+        replace_if_exists: bool,
+    ) -> SmbResult<()> {
+        self.inner
+            .rename_default_stream(path, 0, to, replace_if_exists)
             .await
     }
 
@@ -393,6 +412,10 @@ impl Handle for FileIdsHandle {
 
     async fn streams(&self) -> SmbResult<Vec<StreamInfo>> {
         self.inner.streams().await
+    }
+
+    async fn streams_for_overwrite(&self) -> SmbResult<Vec<StreamInfo>> {
+        self.inner.streams_for_overwrite().await
     }
 
     async fn peek_streams(

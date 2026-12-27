@@ -22,6 +22,23 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A host write can race the size check. Append without truncating and
+/// leave the source in place if the destination contains any extra bytes.
+pub(super) fn move_into_empty(
+    mut base: &File,
+    mut source: impl io::Read,
+    len: u64,
+) -> io::Result<bool> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    fcntl_setfl(base, fcntl_getfl(base)? | OFlags::APPEND)?;
+    if base.metadata()?.len() != 0 {
+        return Ok(false);
+    }
+    let copied = io::copy(&mut source, &mut base)?;
+    Ok(copied == len && base.metadata()?.len() == len)
+}
+
 /// Files with open streams, keyed by device and inode.
 #[derive(Default)]
 pub(super) struct OpenStreams {

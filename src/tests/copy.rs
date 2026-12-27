@@ -2360,14 +2360,6 @@ impl ShareBackend for SpyFs {
         metadata_only: bool,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         let (handle, action) = self.files.open_with_mode(path, opts, metadata_only).await?;
-        if action == OpenAction::Overwritten {
-            handle
-                .set_times(FileTimes {
-                    last_write_time: Some(WRITTEN_AT),
-                    ..FileTimes::default()
-                })
-                .await?;
-        }
         Ok((self.wrap(handle), action))
     }
 
@@ -2614,7 +2606,13 @@ impl Handle for SpyHandle {
 
     async fn truncate(&self, len: u64) -> SmbResult<()> {
         let _call = self.spy.begin_call().await;
-        self.inner.truncate(len).await
+        self.inner.truncate(len).await?;
+        self.inner
+            .set_times(FileTimes {
+                last_write_time: Some(WRITTEN_AT),
+                ..FileTimes::default()
+            })
+            .await
     }
 
     async fn list_dir(&self, pattern: Option<&str>) -> SmbResult<Vec<DirEntry>> {

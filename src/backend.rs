@@ -295,6 +295,8 @@ pub struct PathResolution {
     pub supported: bool,
     /// Directory IDs from just below the share root through the parent.
     pub ancestors: Vec<u64>,
+    // IDs at the client path's directory boundaries when a link redirects the walk.
+    pub(crate) visible_ancestors: Option<Vec<u64>>,
     /// Symlink entry IDs followed in the parent, with the number of trailing components.
     pub traversed_symlinks: Vec<(u64, usize)>,
     /// Share-relative spelling with parent links expanded, when available.
@@ -650,6 +652,19 @@ pub trait ShareBackend: Send + Sync + 'static {
         Err(SmbError::NotSupported)
     }
 
+    /// Move the default stream into a new or empty named stream.
+    #[doc(hidden)]
+    async fn rename_default_stream(
+        &self,
+        path: &SmbPath,
+        file_index: u64,
+        to: &StreamName,
+        replace_if_exists: bool,
+    ) -> SmbResult<()> {
+        self.rename_stream(path, file_index, None, Some(to), replace_if_exists)
+            .await
+    }
+
     /// An error means the source kept its name. A move that survives an
     /// error must reach the file table before the client sees the error.
     #[doc(hidden)]
@@ -868,6 +883,12 @@ pub trait Handle: Send + Sync {
     /// default returns none.
     async fn streams(&self) -> SmbResult<Vec<StreamInfo>> {
         Ok(Vec::new())
+    }
+
+    /// An overwrite needs every stream, including those a listing can omit.
+    #[doc(hidden)]
+    async fn streams_for_overwrite(&self) -> SmbResult<Vec<StreamInfo>> {
+        self.streams().await
     }
 
     /// The named streams of entries of this directory: for each entry of

@@ -785,6 +785,9 @@ impl Handle for MemHandle {
 
     async fn truncate(&self, len: u64) -> SmbResult<()> {
         let mut g = self.inner.lock().unwrap();
+        if g.fail_overwrites && len == 0 {
+            return Err(SmbError::AccessDenied);
+        }
         let buf = self.data(&mut g)?;
         buf.resize(len as usize, 0);
         Ok(())

@@ -241,6 +241,7 @@ struct View {
     /// Where each stream is in `stored`, by its name in lowercase.
     at: HashMap<String, usize>,
     spilled: Lookup,
+    overflow: bool,
 }
 
 impl View {
@@ -265,6 +266,7 @@ impl View {
             }));
         let mut stored: Vec<Stored> = Vec::new();
         let mut at: HashMap<String, usize> = HashMap::new();
+        let mut overflow = false;
         for variant in variants {
             let key = variant.name.as_str().to_lowercase();
             match at.get(&key) {
@@ -285,16 +287,17 @@ impl View {
                         others: Vec::new(),
                     });
                 }
-                None => {}
+                None => overflow = true,
             }
         }
-        if stored.len() == MAX_STREAMS {
+        if overflow {
             debug!("named streams of a file past {MAX_STREAMS} left out");
         }
         Ok(Self {
             stored,
             at,
             spilled,
+            overflow,
         })
     }
 
@@ -365,6 +368,37 @@ pub(super) fn list(fd: &File, store: &Store) -> io::Result<Vec<StreamInfo>> {
         }
     }
     Ok(out)
+}
+
+pub(super) fn list_for_overwrite(
+    fd: &File,
+    store: &Store,
+    open: &Arc<OpenStreams>,
+) -> SmbResult<Vec<StreamInfo>> {
+    let md = fd.metadata().map_err(to_smb)?;
+    let file = open.file((md.dev(), md.ino()));
+    let _guard = lock(&file.open);
+    let access = Access::new(fd, store);
+    let spilled = match access.held(false).map_err(to_smb)? {
+        Some(store) => store.find(fd, MAX_STREAMS + 1).map_err(to_smb)?,
+        None => Lookup::None,
+    };
+    // Even aliases can hide further names beyond the spill listing limit.
+    if matches!(&spilled, Lookup::Entry(entry) if entry.names.len() > MAX_STREAMS) {
+        return Err(SmbError::DiskFull);
+    }
+    let view = View::load(fd, spilled).map_err(to_smb)?;
+    access.check_store(&view).map_err(to_smb)?;
+    if view.overflow {
+        return Err(SmbError::DiskFull);
+    }
+    view.stored
+        .iter()
+        .map(|stored| {
+            let (size, allocation) = view.size(fd, &stored.main).map_err(to_smb)?;
+            Ok(StreamInfo::new(stored.main.name.clone(), size, allocation))
+        })
+        .collect()
 }
 
 /// Like [`list`], with a backend error.
@@ -704,7 +738,7 @@ impl Aside {
     fn put_back(&self, fd: &File, view: &View) {
         for (name, value) in &self.attrs {
             let restored = attr_name(name.as_str())
-                .and_then(|attr| set(fd, &attr, value.clone(), XattrFlags::empty()));
+                .and_then(|attr| set(fd, &attr, value.clone(), XattrFlags::CREATE));
             if let Err(e) = restored {
                 debug!(error = %e, stream = name.as_str(), "replaced stream not put back");
             }
@@ -774,8 +808,12 @@ impl Place {
             let view = access.view()?;
             let existing = view.find(&stream).map(|s| s.main.name.clone());
             match intent {
-                OpenIntent::Create => {}
-                OpenIntent::Open if existing.is_some() => {}
+                OpenIntent::Create | OpenIntent::Open if existing.is_some() => {}
+                OpenIntent::Create if access.held.get().is_none() => {
+                    access
+                        .store
+                        .check_absent(&base, &stream, MAX_STREAMS - view.stored.len())?;
+                }
                 _ => access.check_store(&view)?,
             }
             let action = match (intent, &existing) {
@@ -828,14 +866,17 @@ impl Place {
             let _open = lock(&file.open);
             let access = Access::new(&base, &self.store);
             let view = access.view()?;
+            access.check_store(&view)?;
             let found = view.find(&stream).ok_or(io::ErrorKind::NotFound)?;
             let spilled = std::iter::once(&found.main)
                 .chain(&found.others)
                 .any(|v| v.spilled);
             let view = if spilled { access.own_view()? } else { view };
             let found = view.find(&stream).ok_or(io::ErrorKind::NotFound)?;
+            for other in &found.others {
+                view.remove(&base, other)?;
+            }
             view.remove(&base, &found.main)?;
-            view.remove_others(&base, found);
             Ok(())
         })
         .await
@@ -854,8 +895,9 @@ impl Place {
         from: Option<StreamName>,
         to: Option<StreamName>,
         replace: bool,
+        require_empty: bool,
     ) -> SmbResult<StreamRenameOutcome> {
-        spawn_blocking(move || -> io::Result<StreamRenameOutcome> {
+        spawn_blocking(move || -> io::Result<Option<StreamRenameOutcome>> {
             let moves_data = from.is_none() || to.is_none();
             #[cfg(test)]
             let moves_data = moves_data
@@ -873,6 +915,14 @@ impl Place {
                 Some(from) => Some(view.find(from).ok_or(io::ErrorKind::NotFound)?),
                 None => None,
             };
+            // The target may have grown since the protocol layer listed it.
+            if require_empty
+                && replace
+                && let Some(target) = to.as_ref().and_then(|name| view.find(name))
+                && view.size(&base, &target.main)?.0 != 0
+            {
+                return Ok(None);
+            }
             match (source, to) {
                 (Some(source), Some(to)) => {
                     let src = &source.main;
@@ -904,7 +954,7 @@ impl Place {
                             debug!(error = %undo, "stream rename not undone");
                             view.remove_others(&base, source);
                             touch(&base);
-                            return Ok(StreamRenameOutcome::MovedWithError(to_smb(e)));
+                            return Ok(Some(StreamRenameOutcome::MovedWithError(to_smb(e))));
                         }
                         aside.put_back(&base, &view);
                         if let Err(sync) = spill.sync_dir() {
@@ -953,37 +1003,47 @@ impl Place {
                         return Err(io::ErrorKind::AlreadyExists.into());
                     }
                     let src = &source.main;
-                    let written = if src.spilled {
-                        view.spilled()
-                            .and_then(|s| s.open(&src.name, false))
-                            .and_then(|from| fill(&base, &from, Some(MAX_COPY)))
-                    } else {
-                        attr_name(src.name.as_str())
-                            .and_then(|attr| get(&base, &attr))
-                            .and_then(|data| {
-                                base.write_all_at(&data, 0).map(|()| data.len() as u64)
-                            })
-                    };
-                    let moved = written
-                        .and_then(|len| base.set_len(len))
-                        .and_then(|()| view.remove(&base, src));
-                    if let Err(e) = moved {
-                        if let Err(e) = base.set_len(0) {
-                            debug!(error = %e, "default stream not emptied again");
+                    let moved = if src.spilled {
+                        let from = view.spilled()?.open(&src.name, false)?;
+                        let len = from.metadata()?.len();
+                        if base.metadata()?.len() != 0 {
+                            return Ok(None);
                         }
-                        return Err(e);
+                        if len > MAX_COPY {
+                            rustix::fs::ioctl_ficlone(&base, &from)
+                                .map_err(|_| io::ErrorKind::StorageFull)?;
+                            base.metadata()?.len() == len
+                        } else {
+                            super::open_streams::move_into_empty(
+                                &base,
+                                std::io::Read::take(from, len),
+                                len,
+                            )?
+                        }
+                    } else {
+                        let data = get(&base, &attr_name(src.name.as_str())?)?;
+                        super::open_streams::move_into_empty(
+                            &base,
+                            data.as_slice(),
+                            data.len() as u64,
+                        )?
+                    };
+                    if !moved {
+                        return Ok(None);
                     }
+                    view.remove(&base, src)?;
                     view.remove_others(&base, source);
                 }
-                (None, None) => return Ok(StreamRenameOutcome::Moved),
+                (None, None) => return Ok(Some(StreamRenameOutcome::Moved)),
             }
             touch(&base);
-            Ok(StreamRenameOutcome::Moved)
+            Ok(Some(StreamRenameOutcome::Moved))
         })
         .await
         .map_err(join_to_io)
         .map_err(to_smb)?
-        .map_err(to_smb)
+        .map_err(to_smb)?
+        .ok_or(SmbError::InvalidParameter)
     }
 }
 

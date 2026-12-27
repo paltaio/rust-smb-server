@@ -1214,6 +1214,12 @@ impl<'a> Walk<'a> {
         self.reach_traced(None)
     }
 
+    // A literal search accepts an 8.3 alias and returns the long name.
+    fn listed_leaf(&self, name: Vec<u16>) -> io::Result<OsString> {
+        let dir = reopen(self.dir_file(), FILE_LIST_DIRECTORY)?;
+        Ok(Entries::new(dir, name).next().ok_or_else(moved)??.name)
+    }
+
     /// A listed link went above the held directory. Pin its ancestors
     /// from the share root before using any of them.
     fn recover_ancestors(&mut self) -> io::Result<()> {
@@ -1245,7 +1251,11 @@ impl<'a> Walk<'a> {
         &mut self,
         mut trace: Option<&mut super::local::LinkWalk>,
     ) -> io::Result<Option<OsString>> {
+        let depth = self.pending.len().saturating_sub(1);
         while let Some(name) = self.pending.pop_front() {
+            if let Some(walk) = &mut trace {
+                walk.record_parent(depth, self.pending.len());
+            }
             if name == ".." {
                 if self.at_start() && self.links != 0 {
                     self.recover_ancestors()?;
@@ -1276,9 +1286,7 @@ impl<'a> Walk<'a> {
                 if let Some(walk) = &mut trace {
                     let key = super::local::file_key(&Metadata::from_file(&next)?);
                     let id = super::local::file_index(walk.root_dev, key);
-                    walk.result
-                        .traversed_symlinks
-                        .push((id, self.pending.len()));
+                    walk.follow_link(id, self.pending.len());
                 }
                 self.follow(&next)?;
             } else if !ty.is_dir() {
@@ -1494,12 +1502,15 @@ impl Dir {
             }
             Err(e) => return Err(e),
         }
-        // A literal directory query also matches a short name and returns the long one.
-        let listed = reopen(walk.dir_file(), FILE_LIST_DIRECTORY)
-            .ok()
-            .and_then(|dir| Entries::new(dir, name.encode_wide().collect()).next()?.ok());
-        trace.path.push(listed.map_or(name, |entry| entry.name));
+        let listed = walk.listed_leaf(name.encode_wide().collect());
+        trace.path.push(listed.unwrap_or(name));
         Ok(())
+    }
+
+    pub(super) fn stored_leaf(&self, path: &Path) -> io::Result<OsString> {
+        let mut walk = Walk::new(self, path)?;
+        let name = walk.reach_name()?;
+        walk.listed_leaf(name)
     }
 
     /// Metadata of this directory.
@@ -1707,11 +1718,11 @@ impl Dir {
         to_dir: &Dir,
         to: impl AsRef<Path>,
     ) -> io::Result<()> {
-        self.rename_checked(from, to_dir, to, None)
+        self.rename_checked(from, to_dir, to, None, true)
     }
 
     /// Renames what `from` names, a link there itself, to what `to` names
-    /// below `to_dir`, replacing a file there.
+    /// below `to_dir`, replacing an existing file only when requested.
     ///
     /// A target the plain rename refuses with ERROR_ACCESS_DENIED, such as
     /// a file open elsewhere, is replaced with POSIX semantics where the
@@ -1725,6 +1736,7 @@ impl Dir {
         to_dir: &Dir,
         to: impl AsRef<Path>,
         expected: Option<(u64, u64)>,
+        replace: bool,
     ) -> io::Result<()> {
         let mut source = Walk::new(self, from.as_ref())?;
         let from_name = source.reach_name()?;
@@ -1753,7 +1765,7 @@ impl Dir {
         )?;
         check_identity(&file, expected)?;
         self.volume
-            .rename(&file, target.dir(), &to_name, true)
+            .rename(&file, target.dir(), &to_name, replace)
             .map_err(|status| match status {
                 STATUS_ACCESS_DENIED => {
                     let access = match attribute_tag(&file) {

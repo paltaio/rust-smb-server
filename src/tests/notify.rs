@@ -1833,6 +1833,35 @@ async fn answered_at_once(peer: &mut Peer, state: &Arc<ServerState>, dir: FileId
     status(&reply)
 }
 
+#[cfg(feature = "localfs")]
+#[tokio::test]
+async fn a_watch_tracks_a_directory_whose_id_changes_on_rename() {
+    let backend =
+        crate::tests::file_ids::FileIds::changing_on_rename(MemFsBackend::new().with_dir("d"));
+    let state = crate::tests::streams::server_on(Share::new("home", backend).public());
+    let mut watcher = Peer::new(&state, false).await;
+    let dir = open_dir(&mut watcher, &state, "d").await;
+    let (_, waiting) = wait_notify(&mut watcher, &state, dir).await;
+    let mut owner = Peer::new(&state, false).await;
+    rename(
+        &mut owner,
+        &state,
+        "d",
+        "longer",
+        false,
+        FILE_DIRECTORY_FILE,
+    )
+    .await;
+    let mark = dir_for_delete(&mut owner, &state, "longer", 0).await;
+    assert_eq!(set_info(&mut owner, &state, mark, 13, vec![1]).await, 0);
+    assert_eq!(home(&state).await.watches.len(), 0);
+    let reply = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+        .await
+        .unwrap();
+    assert_eq!(header(&reply).async_id(), Some(waiting));
+    assert_eq!(status(&reply), ntstatus::STATUS_DELETE_PENDING);
+}
+
 #[tokio::test]
 async fn marking_a_watched_directory_for_deletion_ends_every_watch_of_it() {
     let (state, _) = server();

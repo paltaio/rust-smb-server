@@ -226,6 +226,20 @@ pub(crate) async fn finish_close(
                     .unwrap_or(false),
                 _ => false,
             });
+    if let (Some(file), Some(handle)) = (&file, &handle)
+        && file.identity_unconfirmed()
+    {
+        let _names = if exclusive.is_none() {
+            Some(file.share().files.names_lock().await)
+        } else {
+            None
+        };
+        if let Ok(info) = handle.stat().await
+            && info.file_index != 0
+        {
+            file.refresh_identity(info.file_index);
+        }
+    }
     if let Some(handle) = handle
         && let Err(e) = handle.close().await
     {

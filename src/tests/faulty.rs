@@ -58,10 +58,18 @@ pub(crate) fn check_fsync(fail_next: &std::sync::atomic::AtomicBool) -> std::io:
 /// Clones share the faults, the counters and the logs.
 ///
 /// Handles it returns have no `as_any`.
-#[derive(Clone)]
 pub(crate) struct Faulty<B> {
-    inner: B,
+    inner: Arc<B>,
     state: Arc<Mutex<State>>,
+}
+
+impl<B> Clone for Faulty<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            state: Arc::clone(&self.state),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -85,8 +93,11 @@ struct State {
     truncate_fault: Option<Fault>,
     close_fault: Option<Fault>,
     list_fault: Option<Fault>,
+    streams_error: Option<SmbError>,
+    removal_error: Option<SmbError>,
     deny_next_handle_stat: bool,
     stat_fault: Option<Fault>,
+    zero_index: bool,
     max_read: Option<u32>,
     max_write: Option<usize>,
     size: Option<u64>,
@@ -198,7 +209,7 @@ enum Plan {
 impl<B: ShareBackend> Faulty<B> {
     pub(crate) fn new(inner: B) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
             state: Arc::default(),
         }
     }
@@ -272,6 +283,15 @@ impl<B: ShareBackend> Faulty<B> {
         self.state.lock().unwrap().list_fault = Some(Fault::new(nth, error));
     }
 
+    #[cfg(all(feature = "localfs", target_os = "linux"))]
+    pub(crate) fn fail_streams(&self, error: SmbError) {
+        self.state.lock().unwrap().streams_error = Some(error);
+    }
+
+    pub(crate) fn fail_remove_stream(&self, error: SmbError) {
+        self.state.lock().unwrap().removal_error = Some(error);
+    }
+
     pub(crate) fn deny_stat_on_next_handle(&self) {
         self.state.lock().unwrap().deny_next_handle_stat = true;
     }
@@ -280,6 +300,11 @@ impl<B: ShareBackend> Faulty<B> {
     /// `error`.
     pub(crate) fn fail_stat(&self, nth: usize, error: SmbError) {
         self.state.lock().unwrap().stat_fault = Some(Fault::new(nth, error));
+    }
+
+    #[cfg(feature = "localfs")]
+    pub(crate) fn report_zero_index(&self, zero: bool) {
+        self.state.lock().unwrap().zero_index = zero;
     }
 
     /// Makes every read return at most `max` bytes, or lifts the limit.
@@ -480,6 +505,9 @@ impl<B: ShareBackend> ShareBackend for Faulty<B> {
         file_index: u64,
         stream: &StreamName,
     ) -> SmbResult<()> {
+        if let Some(error) = self.state.lock().unwrap().removal_error.take() {
+            return Err(error);
+        }
         self.inner.remove_stream(path, file_index, stream).await
     }
 
@@ -493,6 +521,18 @@ impl<B: ShareBackend> ShareBackend for Faulty<B> {
     ) -> SmbResult<()> {
         self.inner
             .rename_stream(path, file_index, from, to, replace_if_exists)
+            .await
+    }
+
+    async fn rename_default_stream(
+        &self,
+        path: &SmbPath,
+        file_index: u64,
+        to: &StreamName,
+        replace: bool,
+    ) -> SmbResult<()> {
+        self.inner
+            .rename_default_stream(path, file_index, to, replace)
             .await
     }
 
@@ -610,7 +650,11 @@ impl Handle for FaultyHandle {
             return Err(fault.error);
         }
         let mut info = self.inner.stat().await?;
-        if let Some(size) = self.state.lock().unwrap().size
+        let state = self.state.lock().unwrap();
+        if state.zero_index {
+            info.file_index = 0;
+        }
+        if let Some(size) = state.size
             && !info.is_directory
         {
             info.end_of_file = size;
@@ -684,7 +728,17 @@ impl Handle for FaultyHandle {
     }
 
     async fn streams(&self) -> SmbResult<Vec<StreamInfo>> {
+        if let Some(error) = self.state.lock().unwrap().streams_error.take() {
+            return Err(error);
+        }
         self.inner.streams().await
+    }
+
+    async fn streams_for_overwrite(&self) -> SmbResult<Vec<StreamInfo>> {
+        if let Some(error) = self.state.lock().unwrap().streams_error.take() {
+            return Err(error);
+        }
+        self.inner.streams_for_overwrite().await
     }
 
     async fn peek_streams(

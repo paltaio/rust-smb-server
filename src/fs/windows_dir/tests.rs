@@ -1360,6 +1360,19 @@ async fn alias_83_open_blocks_rename_and_rebases() {
     let alias = format!(r"{parent}\{leaf}");
     let long = r"longdirectoryname\longfilename.txt";
 
+    let sibling = dir.join("sibling.txt");
+    fs::hard_link(&target, &sibling).unwrap();
+    let local = LocalFsBackend::new(td.path()).unwrap();
+    for replace in [true, false] {
+        for (from, to) in [(alias.as_str(), long), (long, alias.as_str())] {
+            local.rename(&path(from), &path(to), replace).await.unwrap();
+            for name in [&target, &sibling, &td.path().join(&alias)] {
+                assert_eq!(fs::read(name).unwrap(), b"original", "{from} to {to}");
+            }
+        }
+    }
+    fs::remove_file(sibling).unwrap();
+
     let backend = Gated::new(LocalFsBackend::new(td.path()).unwrap());
     let rename = backend.arm(Op::Rename);
     let state = server_on(crate::Share::new("home", backend).public());

@@ -23,7 +23,8 @@ use crate::error::SmbError;
 use crate::ntstatus;
 use crate::path::{SmbPath, rebase, same_path};
 use crate::proto::messages::change_notify::{
-    FILE_ACTION_REMOVED, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED, FILE_ACTION_REMOVED_STREAM,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_STREAM_NAME,
 };
 use crate::server::ShareBindings;
 use crate::stream::{StreamName, same_stream, stream_error};
@@ -122,6 +123,8 @@ pub(crate) struct FileTable {
 #[derive(Default)]
 struct Files {
     nodes: HashMap<FileKey, Arc<FileNode>>,
+    // A move committed but the handle did not report its new ID.
+    unconfirmed: HashMap<FileKey, Weak<tokio::sync::RwLock<super::Open>>>,
     creating: HashMap<u64, Creation>,
     // A creator learns the ID only after an open through another name may have closed.
     last_registration: HashMap<u64, u64>,
@@ -197,6 +200,7 @@ pub(super) struct FileNode {
     /// Held across a read, check and set of the file's extended
     /// attributes, so sets through different opens run one at a time.
     eas: tokio::sync::Mutex<()>,
+    overwrite: tokio::sync::Mutex<()>,
     /// Ordinary I/O shares the lock. Setting times or saving and restoring
     /// them around I/O needs exclusive access across all opens.
     times: tokio::sync::RwLock<()>,
@@ -207,7 +211,8 @@ pub(super) struct FileNode {
 #[derive(Clone, Default)]
 pub(crate) struct LinkPath {
     pub path: SmbPath,
-    pub ancestors: Vec<u64>,
+    ancestors: Vec<u64>,
+    visible_ancestors: Option<Vec<u64>>,
     traversed_symlinks: Vec<(u64, usize)>,
     resolved: Option<SmbPath>,
     stored_leaf: bool,
@@ -230,6 +235,7 @@ impl LinkPath {
         Self {
             path: path.clone(),
             ancestors: result.ancestors,
+            visible_ancestors: result.visible_ancestors,
             traversed_symlinks: result.traversed_symlinks,
             resolved: result.canonical,
             stored_leaf: result.stored_leaf,
@@ -248,6 +254,10 @@ impl LinkPath {
 
     pub(crate) fn spelling(&self) -> &SmbPath {
         self.resolved.as_ref().unwrap_or(&self.path)
+    }
+
+    pub(crate) fn notify_ancestors(&self) -> &[u64] {
+        self.visible_ancestors.as_deref().unwrap_or(&self.ancestors)
     }
 
     fn parent_index(&self) -> Option<u64> {
@@ -284,6 +294,11 @@ impl LinkPath {
     }
 
     fn rebase_symlinks(&mut self, to: &Self, tail: usize) {
+        if self.visible_ancestors.is_some() || to.visible_ancestors.is_some() {
+            let ids = self.notify_ancestors();
+            let start = ids.len().saturating_sub(tail);
+            self.visible_ancestors = Some([to.notify_ancestors(), &ids[start..]].concat());
+        }
         let prefix = to.traversed_symlinks.iter().map(|&(id, n)| (id, n + tail));
         self.traversed_symlinks.retain(|&(_, n)| n <= tail);
         self.traversed_symlinks.splice(..0, prefix);
@@ -292,6 +307,10 @@ impl LinkPath {
     fn below(&self, dir: &SmbPath, index: u64, case_sensitive: bool) -> bool {
         (index != 0
             && (self.ancestors.contains(&index)
+                || self
+                    .visible_ancestors
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&index))
                 || self.traversed_symlinks.iter().any(|&(id, _)| id == index)))
             || is_below(&self.path, dir, case_sensitive)
     }
@@ -356,6 +375,7 @@ impl PathChange<'_> {
             // A relative link can leave the moved directory through "..".
             link.path = if self.dir_index != 0 {
                 link.traversed_symlinks.clear();
+                link.visible_ancestors = None;
                 link.resolved.take().unwrap_or(path)
             } else {
                 path
@@ -373,6 +393,7 @@ impl PathChange<'_> {
             path
         } else if let Some(path) = &resolved {
             link.traversed_symlinks.clear();
+            link.visible_ancestors = None;
             path.clone()
         } else {
             return false;
@@ -1146,10 +1167,83 @@ fn overlaps(a_offset: u64, a_length: u64, b_offset: u64, b_length: u64) -> bool 
     a_offset <= last_byte(b_offset, b_length) && last_byte(a_offset, a_length) >= b_offset
 }
 
+impl Files {
+    fn unconfirmed_at(&self, link: &LinkPath) -> Option<&Weak<tokio::sync::RwLock<super::Open>>> {
+        self.unconfirmed.iter().find_map(|(old, open)| {
+            let state = self.nodes.get(old)?.state();
+            let matches = state.link_open(link)
+                || state.link_deleted(link)
+                || state.deleted_streams.iter().any(|stream| {
+                    stream
+                        .closing_path
+                        .as_ref()
+                        .is_some_and(|base| base.matches(link, state.case_sensitive))
+                });
+            matches.then_some(open)
+        })
+    }
+
+    // Opens, leases and pending removals read the ID from the same node.
+    fn rekey(&mut self, node: &Arc<FileNode>, index: u64, watches: &super::WatchTable) {
+        let mut state = node.state();
+        let old = state.key.file_index();
+        if old == index {
+            self.unconfirmed.remove(&state.key);
+            return;
+        }
+        let new = FileKey::Index(index);
+        if self.nodes.contains_key(&new) {
+            self.unconfirmed.entry(state.key.clone()).or_default();
+            return;
+        }
+        let directory = state.is_directory;
+        self.unconfirmed.remove(&state.key);
+        self.nodes.remove(&state.key);
+        state.key = new.clone();
+        self.nodes.insert(new, Arc::clone(node));
+        drop(state);
+        if directory {
+            watches.rekey(old, index);
+            for node in self.nodes.values() {
+                let mut state = node.state();
+                let FileState {
+                    opens,
+                    pending_links,
+                    deleted_streams,
+                    ..
+                } = &mut *state;
+                let links = opens
+                    .iter_mut()
+                    .map(|e| &mut e.link)
+                    .chain(pending_links.iter_mut().map(|mark| &mut mark.link))
+                    .chain(
+                        deleted_streams
+                            .iter_mut()
+                            .filter_map(|s| s.closing_path.as_mut()),
+                    );
+                for link in links {
+                    for id in link
+                        .ancestors
+                        .iter_mut()
+                        .chain(link.visible_ancestors.iter_mut().flatten())
+                    {
+                        if *id == old {
+                            *id = index;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 impl Files {
     fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.creating.is_empty() && self.last_registration.is_empty()
+        self.nodes.is_empty()
+            && self.unconfirmed.is_empty()
+            && self.creating.is_empty()
+            && self.last_registration.is_empty()
     }
 }
 
@@ -1305,18 +1399,49 @@ impl FileTable {
         CreateClaim { table: self, id }
     }
 
+    // Only the original handle can distinguish a changed ID from a replacement.
+    pub(crate) async fn confirm_rename(&self, link: &LinkPath) -> Result<(), u32> {
+        let open = self.files().unconfirmed_at(link).cloned();
+        let Some(open) = open else {
+            return Ok(());
+        };
+        let busy = ntstatus::STATUS_SHARING_VIOLATION;
+        let open = open.upgrade().ok_or(busy)?;
+        let open = open.try_read().map_err(|_| busy)?;
+        let file = open.file.as_ref().ok_or(busy)?;
+        let info = open
+            .handle
+            .as_ref()
+            .ok_or(busy)?
+            .stat()
+            .await
+            .map_err(|_| busy)?;
+        if info.file_index == 0 {
+            return Err(busy);
+        }
+        file.refresh_identity(info.file_index);
+        if file.identity_unconfirmed() {
+            return Err(busy);
+        }
+        Ok(())
+    }
+
     /// Whether a new open of the named stream `stream` of the file `info`
     /// describes, reached through `path`, is refused because the file or
     /// the stream is marked for deletion.
     pub(crate) fn stream_delete_pending(
-        &self,
+        share: &ShareBindings,
         info: &FileInfo,
         path: &LinkPath,
         stream: &StreamName,
-        case_sensitive: bool,
     ) -> bool {
-        let key = FileKey::new(info.file_index, &path.path, case_sensitive);
-        let Some(node) = self.files().nodes.get(&key).cloned() else {
+        let key = FileKey::new(
+            info.file_index,
+            &path.path,
+            share.backend.capabilities().case_sensitive,
+        );
+        let files = share.files.files();
+        let Some(node) = files.nodes.get(&key) else {
             return false;
         };
         let state = node.state();
@@ -1541,6 +1666,10 @@ impl FileRef {
         let key = FileKey::new(info.file_index, path, case_sensitive);
         let table = &share.files;
         let mut files = table.files();
+        // A new base file can reuse the name of a file removed on the host.
+        if (claim.is_none() || req.stream.is_some()) && files.unconfirmed_at(&link).is_some() {
+            return Err(ntstatus::STATUS_SHARING_VIOLATION.into());
+        }
         if files.creating.values().any(|create| {
             create.removing.as_ref().is_some_and(|removing| {
                 removing == &key || create.link.matches(&link, case_sensitive)
@@ -1569,6 +1698,7 @@ impl FileRef {
                         ea_changes: 0,
                     }),
                     eas: tokio::sync::Mutex::new(()),
+                    overwrite: tokio::sync::Mutex::new(()),
                     times: tokio::sync::RwLock::new(()),
                 })
             })
@@ -1951,6 +2081,31 @@ impl FileRef {
         self.node.state().key.file_index()
     }
 
+    pub(crate) fn identity_unconfirmed(&self) -> bool {
+        let files = self.share.files.files();
+        files.unconfirmed.contains_key(&self.node.state().key)
+    }
+
+    pub(crate) fn remember_rename(&self, open: &Arc<tokio::sync::RwLock<super::Open>>) {
+        let mut files = self.share.files.files();
+        files
+            .unconfirmed
+            .insert(self.node.state().key.clone(), Arc::downgrade(open));
+    }
+
+    pub(crate) fn refresh_identity(&self, index: u64) {
+        self.share
+            .files
+            .files()
+            .rekey(&self.node, index, &self.share.watches);
+    }
+
+    // A CREATE can confirm the ID while another open arms or ends a watch.
+    pub(crate) fn with_file_index<T>(&self, f: impl FnOnce(u64) -> T) -> T {
+        let _files = self.share.files.files();
+        f(self.file_index())
+    }
+
     pub(crate) fn link(&self) -> LinkPath {
         self.node
             .state()
@@ -1973,7 +2128,7 @@ impl FileRef {
         self.node
             .state()
             .entry(self.id)
-            .map(|e| (e.link.path.clone(), e.link.ancestors.clone()))
+            .map(|e| (e.link.path.clone(), e.link.notify_ancestors().to_vec()))
             .unwrap_or_default()
     }
 
@@ -2197,6 +2352,10 @@ impl FileRef {
         drop(notices);
     }
 
+    pub(crate) fn overwrite_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.node.overwrite
+    }
+
     /// Open streams stay marked until their last close. The overwrite
     /// owns only the unopened streams it marks itself.
     pub(crate) fn delete_streams(&self, streams: Vec<StreamName>) -> StreamRemovals<'_> {
@@ -2219,14 +2378,15 @@ impl FileRef {
                 continue;
             }
             if state.stream_open(&stream) {
-                state.mark_stream(stream);
+                state.mark_stream(stream.clone());
+                removals.streams.push((stream, true));
             } else {
                 state.deleted_streams.push(PendingStream {
                     name: stream.clone(),
                     overwrite: Some(self.id),
                     closing_path: None,
                 });
-                removals.streams.push(stream);
+                removals.streams.push((stream, false));
             }
         }
         drop(state);
@@ -2473,7 +2633,7 @@ impl FileRef {
         }
         let key = state.key.clone();
         drop(state);
-        remove_node(&mut files.nodes, &key, &self.node);
+        remove_node(&mut files, &key, &self.node);
         None
     }
 }
@@ -2481,25 +2641,57 @@ impl FileRef {
 /// Borrows the open so its node stays registered until the marks are gone.
 pub(crate) struct StreamRemovals<'a> {
     file: &'a FileRef,
-    streams: Vec<StreamName>,
+    // Inventory order, with a flag for a committed removal or last-close mark.
+    streams: Vec<(StreamName, bool)>,
 }
 
 impl StreamRemovals<'_> {
-    pub(crate) async fn run(self) {
-        if self.streams.is_empty() {
-            return;
-        }
+    pub(crate) async fn run(mut self, filter: u32) -> Result<(), SmbError> {
         let share = &self.file.share;
-        let _renames = share.files.rename_lock().await;
-        let path = self.file.path();
+        let _renames = if self.streams.iter().all(|(_, committed)| *committed) {
+            None
+        } else {
+            Some(share.files.rename_lock().await)
+        };
+        let (path, ancestors) = self.file.notify_path();
         let file_index = self.file.file_index();
-        for stream in &self.streams {
-            if let Err(e) = share.backend.remove_stream(&path, file_index, stream).await {
-                let e = stream_error(e);
-                debug!(error = %e, path = %path, stream = ?stream.as_str(), "stream removal failed");
+        let mut result = Ok(());
+        for (stream, committed) in &mut self.streams {
+            if *committed {
+                continue;
             }
+            if let Err(e) = share.backend.remove_stream(&path, file_index, stream).await {
+                result = Err(stream_error(e));
+                break;
+            }
+            *committed = true;
+        }
+        if !share.watches.is_empty() {
+            let mut changes = Vec::new();
+            if share.named_streams {
+                changes.extend(self.streams.iter().filter(|(_, committed)| *committed).map(
+                    |(name, _)| Change {
+                        path: &path,
+                        ancestors: &ancestors,
+                        stream: Some(name),
+                        action: FILE_ACTION_REMOVED_STREAM,
+                        filter: FILE_NOTIFY_CHANGE_STREAM_NAME,
+                        seen: false,
+                    },
+                ));
+            }
+            changes.push(Change {
+                path: &path,
+                ancestors: &ancestors,
+                stream: None,
+                action: FILE_ACTION_MODIFIED,
+                filter,
+                seen: true,
+            });
+            share.watches.report(&changes);
         }
         drop(self);
+        result
     }
 }
 
@@ -2535,9 +2727,10 @@ fn is_below(path: &SmbPath, dir: &SmbPath, case_sensitive: bool) -> bool {
         && rebase(path, dir, dir, case_sensitive).is_some()
 }
 
-fn remove_node(files: &mut HashMap<FileKey, Arc<FileNode>>, key: &FileKey, node: &Arc<FileNode>) {
-    if files.get(key).is_some_and(|n| Arc::ptr_eq(n, node)) {
-        files.remove(key);
+fn remove_node(files: &mut Files, key: &FileKey, node: &Arc<FileNode>) {
+    if files.nodes.get(key).is_some_and(|n| Arc::ptr_eq(n, node)) {
+        files.unconfirmed.remove(key);
+        files.nodes.remove(key);
     }
 }
 
@@ -2558,8 +2751,9 @@ impl PendingDelete {
     }
 
     fn stream_target(&self, stream: &StreamName) -> Option<(SmbPath, u64)> {
+        let files = self.share.files.files();
         let state = self.node.state();
-        if state.stream_open(stream) {
+        if files.unconfirmed.contains_key(&state.key) || state.stream_open(stream) {
             return None;
         }
         let mark = state
@@ -2573,7 +2767,11 @@ impl PendingDelete {
     }
 
     fn link_target(&self) -> Option<(SmbPath, u64, bool, Vec<u64>)> {
+        let files = self.share.files.files();
         let mut state = self.node.state();
+        if files.unconfirmed.contains_key(&state.key) {
+            return None;
+        }
         let owner = self.link?;
         let at = state.closing_link(owner)?;
         let link = &state.pending_links[at].link;
@@ -2581,7 +2779,7 @@ impl PendingDelete {
         if state.rollback.as_ref().is_some_and(|r| r.owner == owner) {
             let path = link.rollback_path(index)?;
             let ancestors = if path == &link.path {
-                link.ancestors.clone()
+                link.notify_ancestors().to_vec()
             } else {
                 Vec::new()
             };
@@ -2591,7 +2789,7 @@ impl PendingDelete {
             link.path.clone(),
             link.symlink_index.unwrap_or(index),
             link.symlink_index.is_some(),
-            link.ancestors.clone(),
+            link.notify_ancestors().to_vec(),
         ))
     }
 
@@ -2675,7 +2873,7 @@ impl Drop for PendingDelete {
         }
         let key = state.key.clone();
         drop(state);
-        remove_node(&mut files.nodes, &key, &self.node);
+        remove_node(&mut files, &key, &self.node);
     }
 }
 
@@ -2855,7 +3053,7 @@ mod tests {
             assert!(b.node.state().stream_deleted(&second));
             tokio::select! {
                 biased;
-                () = pending.run() => panic!("removal must wait for the names lock"),
+                _ = pending.run(0) => panic!("removal must wait for the names lock"),
                 () = std::future::ready(()) => {}
             }
         }
