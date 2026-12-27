@@ -87,6 +87,42 @@ pub(crate) fn delete_posix(file: &File, ignore_readonly: bool) -> Result<(), NTS
     if status < 0 { Err(status) } else { Ok(()) }
 }
 
+/// Size and identity of the volume holding `file`.
+#[cfg(unix)]
+pub(crate) fn volume_info_of(
+    file: &impl std::os::fd::AsFd,
+    root_dev: Option<u64>,
+) -> std::io::Result<VolumeInfo> {
+    let st = rustix::fs::fstatvfs(file)?;
+    let id = if st.f_fsid != 0 {
+        st.f_fsid
+    } else {
+        root_dev.unwrap_or(0)
+    };
+    #[cfg(target_os = "macos")]
+    let info = macos_volume_info(&st, &rustix::fs::fstatfs(file)?, id);
+    #[cfg(not(target_os = "macos"))]
+    let info = volume_info(&st, id);
+    Ok(info)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_volume_info(
+    st: &rustix::fs::StatVfs,
+    fs: &rustix::fs::StatFs,
+    fsid: u64,
+) -> VolumeInfo {
+    // On macOS only statfs has 64-bit block counts, in units of f_bsize.
+    let stats = rustix::fs::StatVfs {
+        f_frsize: u64::from(fs.f_bsize),
+        f_blocks: fs.f_blocks,
+        f_bfree: fs.f_bfree,
+        f_bavail: fs.f_bavail,
+        ..*st
+    };
+    volume_info(&stats, fsid)
+}
+
 /// The volume `st` describes, in units of its own block size. `fsid` is the
 /// filesystem id the serial number is made from.
 #[cfg(unix)]

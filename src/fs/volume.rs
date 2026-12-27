@@ -13,19 +13,54 @@ use crate::backend::VolumeInfo;
 /// filesystem id.
 #[cfg(unix)]
 pub(super) fn volume_info(dir: &Dir, root_dev: Option<u64>) -> io::Result<VolumeInfo> {
-    let st = rustix::fs::fstatvfs(dir)?;
-    let id = if st.f_fsid != 0 {
-        st.f_fsid
-    } else {
-        root_dev.unwrap_or(0)
-    };
-    Ok(crate::host::volume_info(&st, id))
+    crate::host::volume_info_of(dir, root_dev)
 }
 
 /// Size and identity of the volume holding `dir`.
 #[cfg(windows)]
 pub(super) fn volume_info(dir: &Dir, _root_dev: Option<u64>) -> io::Result<VolumeInfo> {
     crate::host::volume_info_of(dir)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_64bit_fstatfs_handles_over_16_tib() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Dir::open_ambient_dir(temp.path(), super::dir::ambient_authority()).unwrap();
+    let st = rustix::fs::fstatvfs(&dir).unwrap();
+    let mut fs = rustix::fs::fstatfs(&dir).unwrap();
+    let check = |info: VolumeInfo| {
+        assert!(info.bytes_per_sector <= 4096);
+        assert!(info.total_allocation_units > 0);
+        assert!(info.caller_available_allocation_units > 0);
+        assert!(info.actual_available_allocation_units > 0);
+        assert_eq!(info.total_allocation_units, fs.f_blocks);
+        assert_eq!(info.allocation_unit(), u64::from(fs.f_bsize));
+        assert_eq!(info.serial_number, (st.f_fsid ^ (st.f_fsid >> 32)) as u32);
+    };
+    check(volume_info(&dir, None).unwrap());
+    #[cfg(feature = "s3")]
+    {
+        let cache = crate::s3::cachedir::CacheDir::open(temp.path(), "identity").unwrap();
+        check(cache.volume_info().unwrap());
+    }
+
+    fs.f_blocks = (1_u64 << 33) + 1234;
+    fs.f_bfree = (1_u64 << 32) + 9012;
+    fs.f_bavail = (1_u64 << 32) + 5678;
+    for size in [4096, 131_072] {
+        fs.f_bsize = size;
+        let info = crate::host::macos_volume_info(&st, &fs, st.f_fsid);
+        assert_eq!(info.bytes_per_sector, 4096);
+        assert_eq!(info.sectors_per_allocation_unit, size / 4096);
+        for (reported, blocks) in [
+            (info.total_allocation_units, fs.f_blocks),
+            (info.actual_available_allocation_units, fs.f_bfree),
+            (info.caller_available_allocation_units, fs.f_bavail),
+        ] {
+            assert_eq!(reported * info.allocation_unit(), blocks * u64::from(size));
+        }
+    }
 }
 
 /// The file system flags and name of the volume `file` is open on.

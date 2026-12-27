@@ -386,8 +386,7 @@ impl CacheDir {
         if let Some(info) = self.hooks.volume.lock().unwrap().clone() {
             return Ok(info);
         }
-        let st = rustix::fs::fstatvfs(&self.lock)?;
-        Ok(crate::host::volume_info(&st, st.f_fsid))
+        crate::host::volume_info_of(&self.lock, None)
     }
 
     /// The size and free space of the volume of the directory.
