@@ -167,7 +167,7 @@ async fn rename_checks_the_replacement_of_a_stale_hard_link() {
     let mut c = server.client().await;
     let a = c.open("a", RW | DELETE, SHARE_ALL).await.unwrap();
     let stale = c.open("b", RW | DELETE, SHARE_ALL).await.unwrap();
-    std::fs::remove_file(root.join("b")).unwrap();
+    std::fs::rename(root.join("b"), root.join("gone")).unwrap();
     std::fs::write(root.join("b"), b"target").unwrap();
     let b = c.open("b", RW | DELETE, SHARE_ALL).await.unwrap();
     assert_eq!(c.set_delete(b, true).await, 0);
