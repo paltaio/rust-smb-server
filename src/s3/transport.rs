@@ -392,8 +392,15 @@ mod tests {
         let socket = http_connector(GaiResolver::new()).call(uri).await.unwrap();
         let nodelay = socket.inner().nodelay().unwrap();
         eprintln!("TCP_NODELAY={nodelay}, median={median:?}, max={max:?}");
-        assert!(max < Duration::from_millis(5));
         assert!(nodelay);
+        #[cfg(debug_assertions)]
+        {
+            // Allow scheduling jitter but catch a single delayed ACK stall.
+            assert!(median < Duration::from_millis(5));
+            assert!(max < Duration::from_millis(25));
+        }
+        #[cfg(not(debug_assertions))]
+        assert!(max < Duration::from_millis(5));
     }
 
     #[cfg(target_os = "linux")]

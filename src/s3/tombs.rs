@@ -6,13 +6,12 @@ use std::io;
 use std::sync::Arc;
 
 use tokio::task::spawn_blocking;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tracing::{debug, error, warn};
 
 use super::backend::Shared;
-use super::cache::Known;
 use super::change;
-use super::client::{ListRequest, MAX_DELETE_KEYS, MAX_LISTED};
+use super::client::{ListRequest, MAX_DELETE_KEYS, MAX_LISTED, Pagination};
 use super::entry::Entry;
 use super::error::S3Error;
 use super::keys::{dir_prefix, join_key};
@@ -175,12 +174,12 @@ impl Shared {
             format!("{above}{}/", names_b[at]),
         ];
         let mut seen = [false, false];
-        let mut token: Option<String> = None;
+        let mut pages = Pagination::default();
         for _ in 0..MAX_LIST_PAGES {
             let request = ListRequest {
                 prefix: &above,
                 delimited: true,
-                continuation_token: token.as_deref(),
+                continuation_token: pages.token(),
                 max_keys: None,
             };
             let page = self.client.list_objects(&request, retry.clone()).await?;
@@ -190,8 +189,7 @@ impl Shared {
             if seen == [true, true] {
                 return Ok(Comparison::Apart);
             }
-            token = page.next_token;
-            if token.is_none() {
+            if !pages.advance(page.next_token)? {
                 return Ok(Comparison::Same(()));
             }
         }
@@ -315,9 +313,11 @@ impl Shared {
             let Some(check) = self.overlay.marker_check(&marker) else {
                 continue;
             };
-            check
-                .get_or_try_init(|| self.ensure_marker(&dir, &marker, keys, &retry))
-                .await?;
+            let mut check = check.lock().await;
+            if check.is_some_and(|at| at.elapsed() < self.cache().ttl) {
+                continue;
+            }
+            *check = self.ensure_marker(&dir, &marker, keys, &retry).await?;
         }
         Ok(())
     }
@@ -328,10 +328,10 @@ impl Shared {
         marker: &str,
         keys: &[String],
         retry: &Retry,
-    ) -> Result<(), S3Error> {
-        let known = self.cache().known(dir, tokio::time::Instant::now());
-        if matches!(known, Some(Known::Dir(Some(_)))) {
-            return Ok(());
+    ) -> Result<Option<Instant>, S3Error> {
+        let started = Instant::now();
+        if let Some(at) = self.cache().marker_observed_at(dir, started) {
+            return Ok(Some(at));
         }
         let deleting = self.overlay.deleting_below(marker);
         let request = ListRequest {
@@ -347,8 +347,11 @@ impl Shared {
         let stays = |key: &str| {
             !deleting(key) && !keys.iter().any(|gone| gone == key) && !self.overlay.tombstoned(key)
         };
-        if !needs_marker(dir, &listed, stays) || self.overlay.tombstoned(marker) {
-            return Ok(());
+        if !needs_marker(dir, &listed, stays) {
+            return Ok(Some(started));
+        }
+        if self.overlay.tombstoned(marker) {
+            return Ok(None);
         }
         let metadata = meta::marker_metadata(meta::same_times(self.built), 0);
         match change::store_marker(self, dir, metadata, retry.clone()).await {
@@ -361,7 +364,7 @@ impl Shared {
             }
             Err(e) => return Err(e),
         }
-        Ok(())
+        Ok(Some(started))
     }
 
     /// Deletes the keys of `claim`: the markers of the directories above

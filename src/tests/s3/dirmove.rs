@@ -4,10 +4,10 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use super::dirs::{folds, keys};
-use super::fixture::put;
-use super::moves::{is_delete, make, path, remote};
+use super::fixture::{foreground, put};
+use super::moves::{deletes_key, is_delete, make, path, remote};
 use super::proxy::{Fault, Reply};
-use super::share::{Rig, open_handle, put_all, wait_for_requests, wait_until};
+use super::share::{Rig, listing_reply, open_handle, put_all, wait_for_requests, wait_until};
 use super::uploads::{held, is_put_of, stored, sync, uploading};
 use crate::{ShareBackend, SmbError};
 
@@ -48,6 +48,79 @@ async fn folder_move_avoids_per_file_lists() {
         sync(&rig.backend).await.unwrap();
         assert_eq!(remote(&rig, "parent/only.txt").await, None);
         assert_eq!(remote(&rig, "parent/").await.unwrap(), b"");
+    }
+}
+
+async fn hold_last_copy(rig: &Rig) -> Arc<Notify> {
+    for key in ["p/src/a", "p/src/b"] {
+        put(rig.store(), key, b"x").await;
+    }
+    let release = Arc::new(Notify::new());
+    let last = || is_put_of(&rig.bucket.name, "dst/b");
+    rig.proxy
+        .inject(last(), Fault::Hold(Arc::clone(&release)), 1);
+    rig.backend
+        .rename(&path("p/src"), &path("dst"), false)
+        .await
+        .unwrap();
+    wait_for_requests(&rig.proxy, 1, last()).await;
+    wait_for_requests(&rig.proxy, 1, deletes_key("p/src/a")).await;
+    release
+}
+
+async fn advance_clock(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn folder_move_rechecks_an_expired_sibling_before_the_last_delete() {
+    let ttl = Duration::from_secs(5);
+    let rig = Rig::writable_with(|b| uploading(b).metadata_ttl(ttl).upload_concurrency(2)).await;
+    put(rig.store(), "p/keep", b"x").await;
+    let release = hold_last_copy(&rig).await;
+    assert_eq!(remote(&rig, "p/").await, None);
+    rig.store()
+        .delete_object("p/keep", foreground())
+        .await
+        .unwrap();
+    advance_clock(ttl + Duration::from_secs(1)).await;
+    release.notify_one();
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(keys(&rig).await, ["dst/", "dst/a", "dst/b", "p/"]);
+}
+
+#[tokio::test]
+async fn folder_move_recreates_an_expired_parent_marker_before_the_last_delete() {
+    let ttl = Duration::from_secs(5);
+    for cached in [false, true] {
+        let rig =
+            Rig::writable_with(|b| uploading(b).metadata_ttl(ttl).upload_concurrency(2)).await;
+        put(rig.store(), "p/", b"").await;
+        if cached {
+            open_handle(&rig.backend, "p").await.close().await.unwrap();
+            advance_clock(Duration::from_secs(3)).await;
+        }
+        let release = hold_last_copy(&rig).await;
+        let marker = is_put_of(&rig.bucket.name, "p/");
+        assert_eq!(rig.proxy.count(&marker), 0);
+
+        // The gateway cannot remove a nonempty directory independently of its children.
+        rig.proxy.inject(
+            |seen| {
+                seen.has_param("list-type") && seen.query().split('&').any(|p| p == "prefix=p%2F")
+            },
+            Fault::Reply(listing_reply(&[("p/src/b", 1)], &[])),
+            1,
+        );
+        advance_clock(if cached { Duration::from_secs(3) } else { ttl }).await;
+        release.notify_one();
+        sync(&rig.backend).await.unwrap();
+        let sent = rig.proxy.seen();
+        let delete = sent.iter().position(deletes_key("p/src/b")).unwrap();
+        assert!(sent[..delete].iter().any(marker), "cached: {cached}");
+        assert_eq!(keys(&rig).await, ["dst/", "dst/a", "dst/b", "p/"]);
     }
 }
 

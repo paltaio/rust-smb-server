@@ -341,7 +341,7 @@ impl Drop for KeyRead {
 /// it, as the store may hold them as one.
 #[derive(Debug)]
 pub(super) struct MetaCache {
-    ttl: Duration,
+    pub(super) ttl: Duration,
     fold: bool,
     keys: Lru<Learned<Known>>,
     changes: HashMap<Slot, Changes>,
@@ -396,6 +396,13 @@ impl MetaCache {
         let ttl = self.ttl;
         let learned = self.keys.get(key)?;
         fresh(ttl, learned.at, now).then(|| learned.value.clone())
+    }
+
+    /// Sharing a cached marker across deletes must preserve its original age.
+    pub(super) fn marker_observed_at(&mut self, dir: &str, now: Instant) -> Option<Instant> {
+        let learned = self.keys.get(dir)?;
+        (matches!(learned.value, Known::Dir(Some(_))) && fresh(self.ttl, learned.at, now))
+            .then_some(learned.at)
     }
 
     /// The last HEAD of `key`, at any age, if it describes the object that a

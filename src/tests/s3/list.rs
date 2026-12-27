@@ -8,9 +8,10 @@ use tokio::task::JoinSet;
 
 use super::fixture::put;
 use super::moves::make;
-use super::proxy::Fault;
+use super::proxy::{Fault, Reply};
 use super::share::{Rig, filetime, heads, listings, open_handle, put_with, wait_until};
 use super::uploads::{held, sync};
+use crate::{S3Error, SmbError};
 
 #[tokio::test]
 async fn concurrent_cold_browse_coalesces_requests() {
@@ -59,6 +60,88 @@ async fn concurrent_cold_browse_coalesces_requests() {
     let (lists, heads) = (listings(&rig.proxy), heads(&rig.proxy));
     eprintln!("{PEERS} peers, {FILES} files, {lists} LIST, {heads} HEAD");
     assert!(lists <= 2 && heads <= FILES, "{lists} LIST, {heads} HEAD");
+}
+
+#[tokio::test]
+async fn a_repeated_continuation_token_ends_the_shared_listing() {
+    let rig = Rig::new().await;
+    put(rig.store(), "real", b"x").await;
+    let release = Arc::new(Notify::new());
+    let page = |token: &str| {
+        Reply::new(
+            200,
+            format!(
+                "<ListBucketResult><IsTruncated>true</IsTruncated>\
+                 <CommonPrefixes><Prefix>partial/</Prefix></CommonPrefixes>\
+                 <NextContinuationToken>{token}</NextContinuationToken></ListBucketResult>"
+            ),
+        )
+    };
+    let list = |seen: &super::proxy::Seen| seen.has_param("delimiter");
+    rig.proxy
+        .inject(list, Fault::HoldReply(Arc::clone(&release), page("a")), 1);
+    rig.proxy.inject(list, Fault::Reply(page("b")), 1);
+    rig.proxy.inject(list, Fault::Reply(page("a")), 1);
+    let mut readers = JoinSet::new();
+    for _ in 0..2 {
+        let root = open_handle(&rig.backend, "").await;
+        readers.spawn(async move { root.list_dir(None).await });
+    }
+    wait_until("both readers", || rig.backend.metadata_waiters().0 == 2).await;
+    release.notify_one();
+    let results = tokio::time::timeout(Duration::from_secs(5), readers.join_all())
+        .await
+        .unwrap();
+    assert_eq!(listings(&rig.proxy), 3);
+    for result in results {
+        let Err(SmbError::Io(error)) = result else {
+            panic!("expected a listing error");
+        };
+        assert!(matches!(
+            error.downcast::<S3Error>(),
+            Ok(S3Error::InvalidResponse(_))
+        ));
+    }
+    assert_eq!(rig.backend.metadata_requests(), 0);
+    assert_eq!(rig.backend.listing_reads(), 0);
+    let root = open_handle(&rig.backend, "").await;
+    let rows = root.list_dir(None).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].info.name, "real");
+    assert_eq!(listings(&rig.proxy), 4);
+}
+
+#[tokio::test]
+async fn overlapping_readers_cannot_extend_a_stalled_listing_indefinitely() {
+    let rig = Rig::with(|b| b.request_timeout(Duration::from_secs(10))).await;
+    put(rig.store(), "file", b"x").await;
+    rig.proxy
+        .inject(|seen| seen.has_param("delimiter"), Fault::Stall, 1);
+    let mut readers = JoinSet::new();
+    for i in 0..3 {
+        let root = open_handle(&rig.backend, "").await;
+        readers.spawn(async move { root.list_dir(None).await });
+        wait_until("readers share the listing", || {
+            rig.backend.metadata_waiters().0 == if i == 0 { 1 } else { 2 }
+        })
+        .await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::time::resume();
+        if i > 0 {
+            assert!(readers.join_next().await.unwrap().unwrap().is_err());
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(readers.join_next().await.unwrap().unwrap().is_err());
+    })
+    .await
+    .expect("the shared request expires before the last reader");
+    assert_eq!(listings(&rig.proxy), 1);
+    assert_eq!(rig.backend.metadata_requests(), 0);
+    assert_eq!(rig.backend.listing_reads(), 0);
+    let root = open_handle(&rig.backend, "").await;
+    assert_eq!(root.list_dir(None).await.unwrap()[0].info.name, "file");
 }
 
 #[tokio::test]

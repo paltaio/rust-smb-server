@@ -1,6 +1,7 @@
 //! The client of an S3 store: the calls the backend makes, signed, sent over
 //! the pooled transport, retried and checked.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -319,6 +320,32 @@ pub(crate) struct ListRequest<'a> {
     pub(crate) delimited: bool,
     pub(crate) continuation_token: Option<&'a str>,
     pub(crate) max_keys: Option<u32>,
+}
+
+/// A continuation token must be new within a listing, even across empty pages.
+#[derive(Default)]
+pub(super) struct Pagination {
+    current: Option<String>,
+    seen: HashSet<String>,
+}
+
+impl Pagination {
+    pub(super) fn token(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+
+    pub(super) fn advance(&mut self, next: Option<String>) -> Result<bool, S3Error> {
+        let Some(next) = next else {
+            return Ok(false);
+        };
+        if !self.seen.insert(next.clone()) {
+            return Err(S3Error::InvalidResponse(
+                "a listing repeated a continuation token",
+            ));
+        }
+        self.current = Some(next);
+        Ok(true)
+    }
 }
 
 /// The metadata a copy gives the new object.

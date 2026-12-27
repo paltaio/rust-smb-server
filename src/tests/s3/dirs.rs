@@ -15,8 +15,8 @@ use super::moves::{
 };
 use super::proxy::{Fault, Reply, Seen};
 use super::share::{
-    DELETE, READ, Rig, Spec, filetime, listing_reply, names, put_all, put_with, run_bounded,
-    wait_for_requests, wait_until, wait_until_async,
+    DELETE, READ, Rig, Spec, filetime, listing_reply, names, open_handle, put_all, put_with,
+    run_bounded, wait_for_requests, wait_until, wait_until_async,
 };
 use super::uploads::{
     fill, held, is_create_of, is_head_of, is_put_of, left, sync, sync_while_progressing, uploading,
@@ -3322,6 +3322,47 @@ async fn a_case_only_rename_onto_a_directory_of_the_new_spelling_is_refused() {
     ));
     assert_unchanged(&rig);
     assert_eq!(listed(&mut rig, "").await, ["DOCS", "docs"]);
+}
+
+#[tokio::test]
+async fn a_case_only_rename_checks_for_collisions_after_a_browse_starts() {
+    let rig = Rig::writable_with(|b| held(b).metadata_ttl(Duration::ZERO)).await;
+    if folds(&rig).await {
+        return;
+    }
+    put(rig.store(), "docs/a.txt", b"source").await;
+    let root = open_handle(&rig.backend, "").await;
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    rig.proxy.inject(
+        |seen| seen.has_param("delimiter") && !seen.has_param("prefix"),
+        Fault::HoldAnswer {
+            ready: Arc::clone(&ready),
+            release: Arc::clone(&release),
+        },
+        1,
+    );
+    let browse = tokio::spawn(async move { root.list_dir(None).await });
+    tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        .await
+        .unwrap();
+    put(rig.store(), "DOCS/a.txt", b"destination").await;
+    let moving = tokio::spawn({
+        let backend = rig.backend.clone();
+        async move { backend.rename(&path("docs"), &path("DOCS"), false).await }
+    });
+    wait_until("the rename checks the destination", || {
+        moving.is_finished() || rig.backend.metadata_waiters().0 == 2
+    })
+    .await;
+    release.notify_one();
+    let result = moving.await.unwrap();
+    browse.await.unwrap().unwrap();
+    assert!(matches!(result, Err(SmbError::AccessDenied)), "{result:?}");
+    assert_unchanged(&rig);
+    assert_eq!(keys(&rig).await, ["DOCS/a.txt", "docs/a.txt"]);
+    assert_eq!(remote(&rig, "docs/a.txt").await.unwrap(), b"source");
+    assert_eq!(remote(&rig, "DOCS/a.txt").await.unwrap(), b"destination");
 }
 
 #[tokio::test]

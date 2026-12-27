@@ -13,7 +13,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tracing::error;
 
 use crate::error::{SmbError, SmbResult};
@@ -61,8 +61,8 @@ struct Watch {
     changed: bool,
 }
 
-/// Each spelling needs its own listing even when the deletes share a slot.
-type MarkerChecks = HashMap<String, Arc<OnceCell<()>>>;
+/// When a marker or a surviving sibling was last observed.
+type MarkerCheck = Arc<AsyncMutex<Option<tokio::time::Instant>>>;
 
 /// The entries, keys to delete and requests in flight of a backend. Every map
 /// that decides whether a request may start is keyed by [`Slot`], which is the
@@ -86,8 +86,8 @@ struct Index {
     gone: HashMap<String, Vec<Arc<Entry>>>,
     /// The keys to delete, owned or not, by slot.
     hidden: BTreeMap<Slot, Vec<String>>,
-    /// Successful checks shared by the pending deletes below each directory.
-    marker_checks: HashMap<Slot, MarkerChecks>,
+    /// Each spelling needs its own listing even when the deletes share a slot.
+    marker_checks: HashMap<Slot, HashMap<String, MarkerCheck>>,
     /// The keys among `hidden` that the store holds as another object than
     /// the other spellings of their name. Such a key hides its own spelling
     /// only.
@@ -2043,8 +2043,8 @@ impl Overlay {
         self.lock().has_hidden_below(&dir_prefix(dir))
     }
 
-    /// A check in flight keeps its own cell if a new delete invalidates it.
-    pub(super) fn marker_check(&self, marker: &str) -> Option<Arc<OnceCell<()>>> {
+    /// A check in flight keeps its own lock if a new delete invalidates it.
+    pub(super) fn marker_check(&self, marker: &str) -> Option<MarkerCheck> {
         let mut index = self.lock();
         if index.hides(marker) {
             return None;

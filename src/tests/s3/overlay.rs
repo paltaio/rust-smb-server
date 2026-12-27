@@ -587,14 +587,17 @@ async fn an_incomplete_listing_cannot_join_two_exact_keys() {
         Fault::Reply(identical_head()),
         usize::MAX,
     );
-    super::share::answer_listing(
-        &rig.proxy,
-        "",
-        super::proxy::Reply::new(
-            200,
-            "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>more</NextContinuationToken></ListBucketResult>",
-        ),
-    );
+    for token in 1..=100 {
+        let page = format!(
+            "<ListBucketResult><IsTruncated>true</IsTruncated>\
+             <NextContinuationToken>{token}</NextContinuationToken></ListBucketResult>"
+        );
+        rig.proxy.inject(
+            |s| s.has_param("delimiter") && !s.has_param("prefix"),
+            Fault::Reply(super::proxy::Reply::new(200, page)),
+            1,
+        );
+    }
     let lower = open_handle(&rig.backend, "d/item").await;
     assert_eq!(super::share::listings(&rig.proxy), 100);
     lower.write(0, b"changed").await.unwrap();

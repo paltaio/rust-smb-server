@@ -13,7 +13,7 @@ use crate::path::{SmbPath, is_valid_component};
 
 use super::backend::Shared;
 use super::cache::{KeyRead, Known};
-use super::client::{ListRequest, MAX_LISTED, S3Client};
+use super::client::{ListRequest, MAX_LISTED, Pagination, S3Client};
 use super::error::S3Error;
 use super::keys::{
     DirListing, ListingBuilder, MAX_KEY_LEN, Row, RowKind, child_key, dir_prefix, join_key,
@@ -473,7 +473,7 @@ impl Shared {
     ) -> SmbResult<Found> {
         let mut dir = self.prefix.clone();
         for component in parents {
-            let listing = self.listing(&dir, retry).await?;
+            let listing = self.listing(&dir, retry, Probe::Read).await?;
             let Some(row) = listing.find_folded(component, |row| {
                 row.is_dir() && !self.overlay.dir_dead(&join_key(&dir, &row.name))
             }) else {
@@ -493,7 +493,7 @@ impl Shared {
         retry: &Retry,
         probe: Probe,
     ) -> SmbResult<Found> {
-        let listing = self.listed(dir, retry, probe).await?.rows;
+        let listing = self.listing(dir, retry, probe).await?;
         let Some(row) =
             listing.find_folded(name, |row| self.row_visible(&join_key(dir, &row.name), row))
         else {
@@ -710,10 +710,11 @@ impl Shared {
         fetch
             .wait(retry, || {
                 let client = self.client.clone();
+                let retry = self.shared_retry();
                 let object = at;
                 let row = kind.map(|_| Arc::clone(read));
                 async move {
-                    let head = object_head(&client, &object, store_retry()).await?;
+                    let head = object_head(&client, &object, retry).await?;
                     if let Some(read) = row {
                         if let Some(key) = object.strip_suffix('/') {
                             read.publish(key, Known::Dir(head.clone()));
@@ -734,8 +735,9 @@ impl Shared {
         self: &Arc<Self>,
         dir: &str,
         retry: &Retry,
+        probe: Probe,
     ) -> SmbResult<Arc<DirListing>> {
-        Ok(self.listed(dir, retry, Probe::Read).await?.rows)
+        Ok(self.listed(dir, retry, probe).await?.rows)
     }
 
     /// [`listing`](Self::listing), with a note of whether the backend changed
@@ -860,22 +862,30 @@ impl Shared {
         Ok(Listed { rows, read })
     }
 
+    // A later waiter can outlive the first without extending the fetch on each arrival.
+    fn shared_retry(&self) -> Retry {
+        Retry::within(
+            self.request_timeout
+                .saturating_mul(2)
+                .min(Duration::from_hours(1)),
+        )
+    }
+
     async fn fetch_listing(&self, dir: &str) -> Result<DirListing, S3Error> {
-        let retry = store_retry();
+        let retry = self.shared_retry();
         let prefix = dir_prefix(dir);
         let mut builder = ListingBuilder::new(prefix.clone());
-        let mut token: Option<String> = None;
+        let mut pages = Pagination::default();
         loop {
             let request = ListRequest {
                 prefix: &prefix,
                 delimited: true,
-                continuation_token: token.as_deref(),
+                continuation_token: pages.token(),
                 max_keys: None,
             };
             let page = self.client.list_objects(&request, retry.clone()).await?;
             builder.add(&page);
-            token = page.next_token;
-            if token.is_none() {
+            if !pages.advance(page.next_token)? {
                 break;
             }
         }
@@ -895,12 +905,12 @@ impl Shared {
         let max_keys = u32::try_from(hidden + 2)
             .unwrap_or(u32::MAX)
             .min(MAX_LISTED);
-        let mut token: Option<String> = None;
+        let mut pages = Pagination::default();
         loop {
             let request = ListRequest {
                 prefix: &prefix,
                 delimited: false,
-                continuation_token: token.as_deref(),
+                continuation_token: pages.token(),
                 max_keys: Some(max_keys),
             };
             let page = self
@@ -915,8 +925,10 @@ impl Shared {
             if stays {
                 return Ok(false);
             }
-            token = page.next_token;
-            if token.is_none() {
+            if !pages
+                .advance(page.next_token)
+                .map_err(S3Error::into_smb_error)?
+            {
                 return Ok(true);
             }
         }
@@ -1013,12 +1025,6 @@ impl Drop for Pending {
             }
         }
     }
-}
-
-// Each waiter bounds the request by its own deadline. The last waiter
-// aborts the task, even when the store is still waiting for a reply.
-fn store_retry() -> Retry {
-    Retry::within(Duration::MAX)
 }
 
 pub(super) struct Flight<T> {

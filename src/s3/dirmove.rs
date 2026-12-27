@@ -17,7 +17,7 @@ use super::backend::Shared;
 use super::cache::{KeyRead, Known};
 use super::cachedir::{CacheDir, new_id};
 use super::change::{persist_held, recount_source};
-use super::client::ListRequest;
+use super::client::{ListRequest, Pagination};
 use super::data::{DataFile, disk_error};
 use super::entry::{Base, Entry, RecordUpdate, Sealed, State};
 use super::error::S3Error;
@@ -467,12 +467,12 @@ impl Shared {
             .saturating_add(self.overlay.hidden_below(&prefix))
             .saturating_add(1);
         let mut found: Vec<ListedObject> = Vec::new();
-        let mut token: Option<String> = None;
+        let mut pages = Pagination::default();
         loop {
             let request = ListRequest {
                 prefix: &prefix,
                 delimited: false,
-                continuation_token: token.as_deref(),
+                continuation_token: pages.token(),
                 max_keys: None,
             };
             let page = self
@@ -484,8 +484,10 @@ impl Shared {
             if found.len() > limit {
                 return Err(SmbError::AccessDenied);
             }
-            token = page.next_token;
-            if token.is_none() {
+            if !pages
+                .advance(page.next_token)
+                .map_err(S3Error::into_smb_error)?
+            {
                 return Ok(found);
             }
         }

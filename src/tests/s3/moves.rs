@@ -95,7 +95,7 @@ pub(super) async fn exists(rig: &mut Rig, name: &str) -> bool {
 }
 
 /// A request that deletes `key`, among others.
-fn deletes_key(key: &str) -> impl Fn(&Seen) -> bool + Send + Sync + 'static {
+pub(super) fn deletes_key(key: &str) -> impl Fn(&Seen) -> bool + Send + Sync + 'static {
     let named = format!("<Key>{key}</Key>");
     move |seen| is_delete(seen) && String::from_utf8_lossy(&seen.body).contains(&named)
 }

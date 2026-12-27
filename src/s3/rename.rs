@@ -17,7 +17,7 @@ use super::data::disk_error;
 use super::dirmove::Left;
 use super::entry::{Entry, RecordUpdate, Sealed, State};
 use super::keys::{RowKind, child_key, dir_prefix, last_name, path_below, slot};
-use super::lookup::Located;
+use super::lookup::{Located, Probe};
 use super::overlay::{Held, Moving};
 use super::record::TombstoneRecord;
 use super::retry::Retry;
@@ -116,7 +116,7 @@ impl Shared {
         if held == key {
             return Ok(());
         }
-        let listing = self.listing(parent, retry).await?;
+        let listing = self.listing(parent, retry, Probe::Claim).await?;
         let is_dir = |name: &str| {
             listing
                 .find_exact(name)
