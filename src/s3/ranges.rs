@@ -81,7 +81,25 @@ impl RangeSet {
 
     /// Whether every byte below `len` is held.
     pub(crate) fn covers(&self, len: u64) -> bool {
-        self.segments(0..len).iter().all(|(_, held)| *held)
+        self.next_gap(0..len).is_none()
+    }
+
+    /// The first missing interval in `range`. Held ranges never touch, so
+    /// skipping the one covering the cursor lands directly in a gap.
+    pub(super) fn next_gap(&self, range: Range<u64>) -> Option<Range<u64>> {
+        let mut start = range.start;
+        if let Some((_, &end)) = self.ranges.range(..=start).next_back() {
+            start = start.max(end);
+        }
+        if start >= range.end {
+            return None;
+        }
+        let end = self
+            .ranges
+            .range(start..range.end)
+            .next()
+            .map_or(range.end, |(&next, _)| next);
+        Some(start..end)
     }
 
     /// Cuts `range` into consecutive pieces that are each held entirely or
@@ -210,6 +228,19 @@ mod tests {
     fn the_end_is_that_of_the_last_range() {
         assert_eq!(RangeSet::new().end(), 0);
         assert_eq!(set(&[3..9, 20..21]).end(), 21);
+    }
+
+    #[test]
+    fn next_gap_skips_held_bytes_and_stops_at_the_limit() {
+        let ranges = set(&[10..20, 30..40]);
+        assert_eq!(ranges.next_gap(0..50), Some(0..10));
+        assert_eq!(ranges.next_gap(10..20), None);
+        assert_eq!(ranges.next_gap(15..50), Some(20..30));
+        assert_eq!(ranges.next_gap(20..25), Some(20..25));
+        assert_eq!(ranges.next_gap(23..50), Some(23..30));
+        assert_eq!(ranges.next_gap(40..50), Some(40..50));
+        assert_eq!(ranges.next_gap(50..50), None);
+        assert_eq!(set(&[0..u64::MAX]).next_gap(1..u64::MAX), None);
     }
 
     #[test]

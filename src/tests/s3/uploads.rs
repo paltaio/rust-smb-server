@@ -493,8 +493,85 @@ async fn a_write_during_a_multipart_upload_aborts_it_and_the_next_one_stores_the
 }
 
 #[tokio::test]
-async fn a_write_that_lands_while_the_missing_bytes_are_fetched_is_never_overwritten() {
+async fn scattered_writes_coalesce_fill_gets() {
     let mut rig = Rig::writable_with(held).await;
+    let key = "scattered.bin";
+    let mut expected = pattern(7, 4 * MIB).to_vec();
+    let etag = put(rig.store(), key, &expected).await;
+    let file = rig.smb.create(key, open_rw()).await.unwrap();
+    for i in 0..128 {
+        let offset = i * 32 * 1024;
+        let block = [i as u8; 4096];
+        assert_eq!(
+            rig.smb.write(file.id, offset as u64, &block).await,
+            Ok(4096)
+        );
+        expected[offset..offset + block.len()].copy_from_slice(&block);
+    }
+    rig.smb.close(file.id).await;
+    resume_uploads(&rig).await.unwrap();
+
+    let requests = rig.proxy.seen();
+    let gets: Vec<_> = requests.iter().filter(|s| is_data_read(s)).collect();
+    for get in &gets {
+        assert!(get.header("range").is_some());
+        assert_eq!(get.header("if-match"), Some(etag.as_str()));
+    }
+    assert!(stored(&rig, key).await.0 == expected);
+    assert!((1..=4).contains(&gets.len()), "{} ranged GETs", gets.len());
+}
+
+#[tokio::test]
+async fn fill_splits_reads_at_large_writes_and_the_overfetch_limit() {
+    const GAP: usize = 16 << 10;
+    const SPAN: usize = 256 << 10;
+    const STEP: usize = GAP + SPAN;
+
+    for (chunk, bridges) in [(MIB, 2), (4 * MIB, 4)] {
+        let mut rig = Rig::writable_with(|b| held(b).read_chunk(chunk as u32)).await;
+        let key = "bridges.bin";
+        // One more span than the first read can bridge, then a span one byte too long.
+        let last = (bridges + 2) * STEP;
+        let mut expected = pattern(3, last + 1 + GAP).to_vec();
+        put(rig.store(), key, &expected).await;
+        let file = rig.smb.create(key, open_rw()).await.unwrap();
+        for end in (STEP..=last).step_by(STEP) {
+            let start = end - SPAN;
+            let span = &mut expected[start..end + usize::from(end == last)];
+            span.fill(255);
+            let mut offset = start as u64;
+            for piece in span.chunks(60_000) {
+                assert_eq!(
+                    rig.smb.write(file.id, offset, piece).await,
+                    Ok(piece.len() as u32)
+                );
+                offset += piece.len() as u64;
+            }
+        }
+        rig.smb.close(file.id).await;
+        resume_uploads(&rig).await.unwrap();
+
+        let requests = rig.proxy.seen();
+        let ranges: Vec<_> = requests
+            .iter()
+            .filter(|s| is_data_read(s))
+            .map(|s| s.header("range").unwrap())
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                format!("bytes=0-{}", bridges * STEP + GAP - 1),
+                format!("bytes={}-{}", last - STEP, last - SPAN - 1),
+                format!("bytes={}-{}", last + 1, expected.len() - 1),
+            ]
+        );
+        assert!(stored(&rig, key).await.0 == expected);
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_lands_while_the_missing_bytes_are_fetched_is_never_overwritten() {
+    let mut rig = Rig::writable_with(|b| held(b).read_chunk(MIB as u32)).await;
     let base = pattern(5, 3 * MIB);
     put(rig.store(), "big.bin", &base).await;
     let file = rig.smb.create("big.bin", open_rw()).await.unwrap();
@@ -506,6 +583,8 @@ async fn a_write_that_lands_while_the_missing_bytes_are_fetched_is_never_overwri
         .inject(is_data_read, Fault::Hold(Arc::clone(&gate)), 1);
     rig.backend.hold_uploads(false);
     wait_for_requests(&rig.proxy, 1, is_data_read).await;
+    let get = rig.proxy.seen().into_iter().find(is_data_read).unwrap();
+    assert_eq!(get.header("range"), Some("bytes=0-1048575"));
 
     let again = rig.smb.create("big.bin", open_rw()).await.unwrap();
     assert_eq!(rig.smb.write(again.id, 150_000, &[2; 20]).await, Ok(20));

@@ -611,9 +611,12 @@ impl Job<'_> {
         }
     }
 
-    /// The next chunk at or after `from` that the file does not hold, with
-    /// the base it comes from.
+    /// Groups nearby gaps into one read. The fill rechecks which bytes
+    /// are missing under the entry's I/O lock when the read returns.
     fn missing(&self, from: u64) -> Result<Option<Want>, Halt> {
+        const MAX_BRIDGE: u64 = 256 << 10;
+        const MAX_OVERFETCH: u64 = 1 << 20;
+
         let state = self.entry().state();
         if state.detached {
             return Err(Halt::Gone);
@@ -621,16 +624,25 @@ impl Job<'_> {
         let Some(local) = state.local() else {
             return Err(Halt::Gone);
         };
-        if from >= local.len {
+        let Some(mut range) = local.present.next_gap(from..local.len) else {
             return Ok(None);
+        };
+        let chunk = self.shared.read_chunk;
+        let limit = local.len.min(range.start.saturating_add(chunk));
+        range.end = range.end.min(limit);
+        let mut budget = MAX_OVERFETCH.min(chunk / 2);
+        while range.end < limit
+            && let Some(next) = local.present.next_gap(range.end..limit)
+        {
+            let bridge = next.start - range.end;
+            if bridge > MAX_BRIDGE || bridge > budget {
+                break;
+            }
+            budget -= bridge;
+            range.end = next.end;
         }
-        let next = local
-            .present
-            .segments(from..local.len)
-            .into_iter()
-            .find(|(_, present)| !present);
-        Ok(next.map(|(range, _)| Want {
-            range: range.start..range.end.min(range.start + self.shared.read_chunk),
+        Ok(Some(Want {
+            range,
             base: state
                 .base
                 .as_ref()
