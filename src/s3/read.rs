@@ -19,18 +19,19 @@ use super::object::{ByteRange, ObjectHead};
 use super::readahead::{Claim, Outcome, ReadAhead, Version, assemble, extent, span};
 use super::retry::Retry;
 
-/// What a read of an entry is made of.
 enum Plan {
-    /// Nothing: the read is of no bytes or past the end.
-    Empty,
-    /// The object of the base, which the entry has no local data over.
+    Ready(Bytes),
     Base(BasePlan),
-    /// Pieces of local data and of the base, in order.
-    Local {
-        file: Arc<DataFile>,
-        base: Option<(String, Arc<ObjectHead>)>,
-        pieces: Vec<(Range<u64>, bool)>,
-    },
+    Local(LocalPlan),
+}
+
+/// Local bytes are fixed before any gap is fetched from the base.
+struct LocalPlan {
+    file: Arc<DataFile>,
+    key: String,
+    head: Arc<ObjectHead>,
+    data: Vec<u8>,
+    gaps: Vec<Range<u64>>,
 }
 
 struct BasePlan {
@@ -52,36 +53,84 @@ impl BasePlan {
     }
 }
 
-impl Entry {
-    fn plan(&self, offset: u64, len: u32) -> Plan {
-        let state = self.state();
-        let size = state.size();
-        if len == 0 || offset >= size {
-            return Plan::Empty;
+impl Plan {
+    fn base(state: &State, offset: u64, len: u32) -> Self {
+        let Some(base) = &state.base else {
+            return Self::Ready(Bytes::new());
+        };
+        if len == 0 || offset >= base.head.size {
+            return Self::Ready(Bytes::new());
         }
+        Self::Base(BasePlan {
+            moved_to: (state.key != base.key).then(|| state.key.clone()),
+            key: base.key.clone(),
+            head: Arc::clone(&base.head),
+            generation: state.generation,
+        })
+    }
+}
+
+impl Entry {
+    async fn plan(self: &Arc<Self>, offset: u64, len: u32) -> SmbResult<Plan> {
+        {
+            let state = self.state();
+            if state.local().is_none() {
+                return Ok(Plan::base(&state, offset, len));
+            }
+        }
+        let entry = Arc::clone(self);
+        tokio::task::spawn_blocking(move || entry.snapshot(offset, len))
+            .await
+            .map_err(|e| SmbError::Io(io::Error::other(e)))?
+    }
+
+    fn snapshot(&self, offset: u64, len: u32) -> SmbResult<Plan> {
+        // A write can change both the ranges and their bytes. Hold the same
+        // lock across both, but release the state lock before disk I/O.
+        let _io = self.lock_io();
+        let state = self.state();
+        let Some(local) = state.local() else {
+            return Ok(Plan::base(&state, offset, len));
+        };
+        if len == 0 || offset >= local.len {
+            return Ok(Plan::Ready(Bytes::new()));
+        }
+        let end = offset.saturating_add(u64::from(len)).min(local.len);
+        let pieces = local.present.segments(offset..end);
+        let file = Arc::clone(&local.file);
         let base = state
             .base
             .as_ref()
-            .map(|base| (base.key.clone(), Arc::clone(&base.head)));
-        match state.local() {
-            None => match base {
-                Some((key, head)) => Plan::Base(BasePlan {
-                    moved_to: (state.key != key).then(|| state.key.clone()),
-                    key,
-                    head,
-                    generation: state.generation,
-                }),
-                None => Plan::Empty,
-            },
-            Some(local) => {
-                let end = offset.saturating_add(u64::from(len)).min(local.len);
-                Plan::Local {
-                    file: Arc::clone(&local.file),
-                    base,
-                    pieces: local.present.segments(offset..end),
-                }
+            .map(|b| (b.key.clone(), Arc::clone(&b.head)));
+        drop(state);
+
+        let mut data = vec![0; (end - offset) as usize];
+        let mut gaps = Vec::new();
+        let mut disk = None;
+        for (range, present) in pieces {
+            if !present {
+                gaps.push(range);
+                continue;
+            }
+            let disk = match &disk {
+                Some(open) => open,
+                None => disk.insert(file.file().map_err(disk_error)?),
+            };
+            let buf = &mut data[(range.start - offset) as usize..(range.end - offset) as usize];
+            if read_full_at(disk, buf, range.start).map_err(disk_error)? != buf.len() {
+                return Err(disk_error(io::ErrorKind::UnexpectedEof.into()));
             }
         }
+        let Some((key, head)) = base.filter(|_| !gaps.is_empty()) else {
+            return Ok(Plan::Ready(Bytes::from(data)));
+        };
+        Ok(Plan::Local(LocalPlan {
+            file,
+            key,
+            head,
+            data,
+            gaps,
+        }))
     }
 
     /// A sync can replace the base and clear the local data while HEAD is in flight.
@@ -105,21 +154,6 @@ impl Entry {
         Ok(())
     }
 
-    /// Whether a read of the entry is still planned over the local data in
-    /// `file` and the object `base`: the entry has that file and that base.
-    fn reads_over(&self, file: &Arc<DataFile>, base: Option<&(String, Arc<ObjectHead>)>) -> bool {
-        let state = self.state();
-        let same_file = state
-            .local()
-            .is_some_and(|local| Arc::ptr_eq(&local.file, file));
-        let same_base = match (state.base.as_ref(), base) {
-            (Some(held), Some((key, head))) => held.key == *key && held.head.same_object(head),
-            (None, None) => true,
-            _ => false,
-        };
-        same_file && same_base
-    }
-
     /// Reads up to `len` bytes at `offset`. The bytes of local data come from
     /// its file, and the others from the object of the base, all of one
     /// version.
@@ -132,23 +166,23 @@ impl Entry {
     /// the object, asks the store for the object as it is, and reads again
     /// from that, once. With local data, the base changing fails the read: the
     /// bytes of the entry are not those of the new object.
-    pub(super) async fn read(&self, shared: &Shared, offset: u64, len: u32) -> SmbResult<Bytes> {
+    pub(super) async fn read(
+        self: &Arc<Self>,
+        shared: &Shared,
+        offset: u64,
+        len: u32,
+    ) -> SmbResult<Bytes> {
         let retry = shared.retry();
         let (mut replanned, mut refreshed) = (false, false);
         loop {
-            let plan = match self.plan(offset, len) {
-                Plan::Empty => return Ok(Bytes::new()),
-                Plan::Local { file, base, pieces } => {
-                    let read = self
-                        .read_local(shared, &file, base.as_ref(), &pieces, &retry)
-                        .await?;
-                    if let Some(data) = read {
-                        return Ok(data);
+            let plan = match self.plan(offset, len).await? {
+                Plan::Ready(data) => return Ok(data),
+                Plan::Local(mut local) => {
+                    if local.fill(shared, offset, &retry).await? {
+                        return Ok(Bytes::from(local.data));
                     }
-                    if let Some((key, _)) = &base {
-                        shared.forget_file(key);
-                    }
-                    if replanned || self.reads_over(&file, base.as_ref()) {
+                    shared.forget_file(&local.key);
+                    if replanned || local.matches(&self.state()) {
                         return Err(SmbError::Io(io::Error::other(
                             "the object changed after it was opened",
                         )));
@@ -183,74 +217,37 @@ impl Entry {
             refreshed = true;
         }
     }
+}
 
-    /// The bytes of `pieces`, those present in `file` and the others from
-    /// `base`. `None` if the object of the base is not the version the plan
-    /// started from.
-    async fn read_local(
-        &self,
-        shared: &Shared,
-        file: &Arc<DataFile>,
-        base: Option<&(String, Arc<ObjectHead>)>,
-        pieces: &[(Range<u64>, bool)],
-        retry: &Retry,
-    ) -> SmbResult<Option<Bytes>> {
-        let from_file: Vec<Range<u64>> = pieces
-            .iter()
-            .filter(|(_, present)| *present)
-            .map(|(range, _)| range.clone())
-            .collect();
-        let mut present = if from_file.is_empty() {
-            Vec::new()
-        } else {
-            let data = Arc::clone(file);
-            tokio::task::spawn_blocking(move || {
-                let file = data.file()?;
-                from_file
-                    .into_iter()
-                    .map(|range| {
-                        let mut bytes = vec![0; (range.end - range.start) as usize];
-                        read_full_at(&file, &mut bytes, range.start).map(|()| bytes)
-                    })
-                    .collect::<io::Result<Vec<Vec<u8>>>>()
-            })
-            .await
-            .map_err(|e| SmbError::Io(io::Error::other(e)))?
-            .map_err(disk_error)?
-        }
-        .into_iter();
+impl LocalPlan {
+    fn matches(&self, state: &State) -> bool {
+        state
+            .local()
+            .is_some_and(|local| Arc::ptr_eq(&local.file, &self.file))
+            && state
+                .base
+                .as_ref()
+                .is_some_and(|base| base.key == self.key && base.head.same_object(&self.head))
+    }
 
-        let total: u64 = pieces
-            .iter()
-            .map(|(range, _)| range.end - range.start)
-            .sum();
-        let mut out = Vec::with_capacity(usize::try_from(total).unwrap_or_default());
-        for (range, is_present) in pieces {
-            if *is_present {
-                out.extend_from_slice(&present.next().unwrap_or_default());
-                continue;
-            }
-            let Some((key, head)) = base else {
-                // No object lies under the missing bytes.
-                out.resize(out.len() + (range.end - range.start) as usize, 0);
-                continue;
-            };
-            let len =
-                u32::try_from(range.end - range.start).map_err(|_| SmbError::InvalidParameter)?;
+    /// Returns false if the base changed while fetching the gaps.
+    async fn fill(&mut self, shared: &Shared, offset: u64, retry: &Retry) -> SmbResult<bool> {
+        for gap in &self.gaps {
+            let len = u32::try_from(gap.end - gap.start).map_err(|_| SmbError::InvalidParameter)?;
             match shared
-                .fetch_version(key, head, range.start, len, retry)
+                .fetch_version(&self.key, &self.head, gap.start, len, retry)
                 .await
             {
                 Fetched::Data(data) => {
-                    out.extend_from_slice(&data);
-                    // The object may end before the entry does.
-                    out.resize(out.len() + (len as usize).saturating_sub(data.len()), 0);
+                    // Any part of the gap beyond the base stays zero.
+                    let start = (gap.start - offset) as usize;
+                    self.data[start..start + data.len()].copy_from_slice(&data);
                 }
                 Fetched::Failed(e) => return Err(e),
-                Fetched::Changed(_) => return Ok(None),
+                Fetched::Changed(_) => return Ok(false),
             }
         }
-        Ok(Some(Bytes::from(out)))
+        Ok(true)
     }
 }
 
@@ -435,7 +432,7 @@ mod tests {
     use super::*;
 
     fn base_plan(entry: &Entry) -> BasePlan {
-        let Plan::Base(plan) = entry.plan(0, 1) else {
+        let Plan::Base(plan) = Plan::base(&entry.state(), 0, 1) else {
             panic!("expected a base read");
         };
         plan

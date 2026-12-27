@@ -148,9 +148,9 @@ fn write_at(file: &File, data: &[u8], offset: u64) -> io::Result<usize> {
     }
 }
 
-/// Fills `buf` from `offset`. What lies past the end of the file reads as
-/// zeros.
-pub(super) fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+/// Returns the number of bytes read from `offset` and fills the rest of `buf`
+/// with zeros.
+pub(super) fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let mut done = 0;
     while done < buf.len() {
         match read_at(file, &mut buf[done..], offset + done as u64) {
@@ -161,7 +161,7 @@ pub(super) fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> io::Resu
         }
     }
     buf[done..].fill(0);
-    Ok(())
+    Ok(done)
 }
 
 /// Writes all of `data` at `offset`.

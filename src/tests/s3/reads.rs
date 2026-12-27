@@ -471,6 +471,100 @@ async fn a_read_after_an_outside_overwrite_returns_the_new_object_and_never_a_mi
     assert_eq!(key_checks(&rig) - key_checks_before, 1);
 }
 
+async fn file_with_gap(rig: &Rig, key: &str) -> Box<dyn Handle> {
+    put(rig.store(), key, b"abcdef").await;
+    let handle = open_handle(&rig.backend, key).await;
+    handle.write(0, b"AB").await.unwrap();
+    handle.write(4, b"EF").await.unwrap();
+    handle
+}
+
+#[tokio::test]
+async fn a_short_local_range_fails_before_fetching_the_gap() {
+    let rig = Rig::writable().await;
+    let handle = file_with_gap(&rig, "short.bin").await;
+    handle.flush().await.unwrap();
+    let id = &super::writes::records(&rig)[0].id;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(rig.cache_dir().join("data").join(id.as_str()))
+        .unwrap();
+    file.set_len(5).unwrap();
+    assert!(matches!(
+        handle.read(0, 6).await,
+        Err(crate::SmbError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+    assert_eq!(reads(&rig.proxy), 0);
+    handle.write(5, b"F").await.unwrap();
+    assert_eq!(handle.read(0, 6).await.unwrap(), "ABcdEF");
+}
+
+#[tokio::test]
+async fn a_gap_read_releases_the_file_while_waiting_for_the_store() {
+    let rig = Rig::writable().await;
+    let handle = file_with_gap(&rig, "held.bin").await;
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    rig.proxy.inject(
+        is_data_read,
+        Fault::HoldAnswer {
+            ready: Arc::clone(&ready),
+            release: Arc::clone(&release),
+        },
+        1,
+    );
+    let (read, ()) = tokio::join!(handle.read(0, 6), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            ready.notified().await;
+            handle.write(1, b"1234").await.unwrap();
+            handle.truncate(3).await.unwrap();
+        })
+        .await
+        .expect("the file can change while the proxy holds the GET");
+        release.notify_one();
+    });
+    assert_eq!(read.unwrap(), "ABcdEF");
+    assert_eq!(handle.read(0, 6).await.unwrap(), "A12");
+}
+
+#[test]
+fn concurrent_read_vs_truncate_and_gap_write() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let rig = Rig::writable().await;
+        // Queue each change ahead of the disk read on the only blocking
+        // thread. The entry stays unchanged until both requests start.
+        let first = file_with_gap(&rig, "short.bin").await;
+        let hold = rig.backend.hold_io("short.bin").unwrap();
+        let (truncate, short, ()) = tokio::join!(
+            biased;
+            first.truncate(3),
+            first.read(0, 6),
+            async { drop(hold) },
+        );
+        truncate.unwrap();
+
+        let second = file_with_gap(&rig, "gap.bin").await;
+        let hold = rig.backend.hold_io("gap.bin").unwrap();
+        let (write, gap, ()) = tokio::join!(
+            biased;
+            second.write(1, b"1234"),
+            second.read(0, 6),
+            async { drop(hold) },
+        );
+        assert_eq!(write.unwrap(), 4);
+        let (short, gap) = (short.unwrap(), gap.unwrap());
+        assert!(
+            (short == "ABcdEF" || short == "ABc") && (gap == "ABcdEF" || gap == "A1234F"),
+            "read during truncate: {short:?}, read during write: {gap:?}"
+        );
+    });
+}
+
 #[tokio::test]
 async fn delayed_head_does_not_clobber_synced_state() {
     let rig = Rig::writable_with(uploading).await;
