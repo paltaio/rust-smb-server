@@ -54,9 +54,10 @@ async fn blocking<T: Send + 'static>(
 /// overlay. If it is not, the record just written for it, `record`, is
 /// removed.
 fn commit<T>(
-    cache: &CacheDir,
+    shared: &Shared,
     entry: &Entry,
     record: Option<&RecordId>,
+    tombs: TombsHeld<'_>,
     apply: impl FnOnce(&mut State) -> T,
 ) -> SmbResult<T> {
     let mut state = entry.state();
@@ -65,7 +66,15 @@ fn commit<T>(
         Err(e) => {
             drop(state);
             if let Some(id) = record {
-                let _ = cache.remove_record(id);
+                let guard;
+                let tombs = match tombs {
+                    Some(held) => held,
+                    None => {
+                        guard = shared.overlay.lock_tombs();
+                        &guard
+                    }
+                };
+                let _ = shared.overlay.remove_record(tombs, shared.local()?, id);
             }
             Err(e)
         }
@@ -83,13 +92,18 @@ fn commit_record(
     tombs: TombsHeld<'_>,
     apply: impl FnOnce(&mut State),
 ) -> SmbResult<()> {
-    let cache = shared.local()?;
-    commit(cache, entry, record.map(|record| &record.id), |state| {
-        apply(state);
-        if let Some(record) = record {
-            state.set_recorded(record);
-        }
-    })?;
+    commit(
+        shared,
+        entry,
+        record.map(|record| &record.id),
+        tombs,
+        |state| {
+            apply(state);
+            if let Some(record) = record {
+                state.set_recorded(record);
+            }
+        },
+    )?;
     if record.is_some() {
         recount_source(shared, entry);
         superseded(shared, entry, tombs);
@@ -134,7 +148,7 @@ fn write_data(shared: &Shared, entry: &Entry, offset: u64, end: u64, data: &[u8]
     let cache = shared.local()?;
     let _io = entry.lock_io();
     let _change = shared.overlay.first_change(entry)?;
-    let mut local = ensure_local(cache, entry, None, end)?;
+    let local = ensure_local(cache, entry, None, end)?;
     let file = &local.file;
     if let Err(e) = cache.write_data(file, data, offset) {
         // Part of the bytes may be in the file. The next flush has to sync
@@ -148,9 +162,8 @@ fn write_data(shared: &Shared, entry: &Entry, offset: u64, end: u64, data: &[u8]
         }
         return Err(disk_error(e));
     }
-    local.len = local.len.max(end);
     let now = now_filetime();
-    commit(cache, entry, None, |state| {
+    commit(shared, entry, None, None, |state| {
         if let Some(local) = state.local_mut() {
             if offset > local.len {
                 local.present.insert(local.len..offset);
@@ -168,12 +181,21 @@ pub(super) struct LocalFile<'a> {
     cache: &'a CacheDir,
     data: Arc<DataFile>,
     file: Arc<File>,
-    len: u64,
+    entry: &'a Entry,
 }
 
 impl Drop for LocalFile<'_> {
     fn drop(&mut self) {
-        self.cache.account(&self.data.claim, &self.file, self.len);
+        let Some((len, present)) = self
+            .entry
+            .state()
+            .local()
+            .map(|local| (local.len, local.present.bytes()))
+        else {
+            return;
+        };
+        self.cache
+            .account(&self.data.claim, &self.file, len, present);
     }
 }
 
@@ -182,7 +204,7 @@ impl Drop for LocalFile<'_> {
 /// `io` lock.
 pub(super) fn ensure_local<'a>(
     cache: &'a CacheDir,
-    entry: &Entry,
+    entry: &'a Entry,
     len: Option<u64>,
     end: u64,
 ) -> SmbResult<LocalFile<'a>> {
@@ -198,6 +220,7 @@ pub(super) fn ensure_local<'a>(
         if let Some(local) = state.local() {
             let data = Arc::clone(&local.file);
             let size = local.len;
+            let present = local.present.bytes();
             drop(state);
             let file = data.file().map_err(disk_error)?;
             if end > size || (data.claim.blocked() && len.is_none()) {
@@ -205,7 +228,7 @@ pub(super) fn ensure_local<'a>(
                     .admit(
                         &data.claim,
                         end.max(size),
-                        allocated(&file).map_err(disk_error)?,
+                        allocated(&file, present).map_err(disk_error)?,
                     )
                     .map_err(disk_error)?;
             }
@@ -213,7 +236,7 @@ pub(super) fn ensure_local<'a>(
                 cache,
                 data,
                 file,
-                len: size,
+                entry,
             });
         }
         let len = len.unwrap_or_else(|| state.size());
@@ -240,7 +263,7 @@ pub(super) fn ensure_local<'a>(
         cache,
         data,
         file,
-        len,
+        entry,
     })
 }
 
@@ -277,15 +300,14 @@ fn set_len(shared: &Shared, entry: &Arc<Entry>, new_len: u64, force: bool) -> Sm
     let now = now_filetime();
     let _change = shared.overlay.first_change(entry)?;
     // The bytes that stay are those of the base.
-    let mut held = ensure_local(cache, entry, Some(new_len.min(old_len)), new_len)?;
+    let held = ensure_local(cache, entry, Some(new_len.min(old_len)), new_len)?;
     let file = &held.file;
 
     if new_len >= old_len {
         if new_len > old_len {
             file.set_len(new_len).map_err(disk_error)?;
-            held.len = new_len;
         }
-        return commit(cache, entry, None, |state| {
+        return commit(shared, entry, None, None, |state| {
             if let Some(local) = state.local_mut().filter(|_| new_len > old_len) {
                 local.len = new_len;
                 local.present.insert(old_len..new_len);
@@ -330,12 +352,6 @@ fn set_len(shared: &Shared, entry: &Arc<Entry>, new_len: u64, force: bool) -> Sm
         replaced = Some(record);
     }
     file.set_len(new_len).map_err(disk_error)?;
-    held.len = new_len;
-    if held.data.claim.blocked() {
-        let _ = cache.admit(&held.data.claim, new_len, allocated(file).unwrap_or(0));
-    }
-    drop(held);
-    cache.restore_reserve();
     commit_record(shared, entry, replaced.as_ref(), None, |state| {
         if let Some(local) = state.local_mut() {
             local.len = new_len;
@@ -348,7 +364,21 @@ fn set_len(shared: &Shared, entry: &Arc<Entry>, new_len: u64, force: bool) -> Sm
                 len: new_len,
             });
         }
-    })
+    })?;
+    if held.data.claim.blocked() {
+        let present = entry
+            .state()
+            .local()
+            .map_or(0, |local| local.present.bytes());
+        let _ = cache.admit(
+            &held.data.claim,
+            new_len,
+            allocated(file, present).unwrap_or(0),
+        );
+    }
+    drop(held);
+    cache.restore_reserve();
+    Ok(())
 }
 
 fn write_record(cache: &CacheDir, record: &EntryRecord) -> SmbResult<()> {
@@ -715,7 +745,10 @@ pub(super) async fn marker_put(
             )
         };
         let gone = match id.filter(|_| unchanged && !keeps_keys) {
-            Some(id) => match cache.remove_record(&id) {
+            Some(id) => match shared
+                .overlay
+                .remove_record(&shared.overlay.lock_tombs(), cache, &id)
+            {
                 Ok(()) => true,
                 Err(e) => {
                     warn!(error = %e, "the record of a new directory could not be removed");
@@ -762,7 +795,10 @@ pub(super) async fn abandon(shared: &Arc<Shared>, held: &Held) -> SmbResult<()> 
             state.id.clone()
         };
         if let Some(id) = id {
-            cache.remove_record(&id).map_err(disk_error)?;
+            shared
+                .overlay
+                .remove_record(&shared.overlay.lock_tombs(), cache, &id)
+                .map_err(disk_error)?;
         }
         let mut state = entry.state();
         state.creating = false;

@@ -15,7 +15,7 @@ use super::backend::Shared;
 use super::cache::KeyRead;
 use super::data::disk_error;
 use super::dirmove::Left;
-use super::entry::{Entry, Sealed, State};
+use super::entry::{Entry, RecordUpdate, Sealed, State};
 use super::keys::{RowKind, child_key, dir_prefix, last_name, path_below, slot};
 use super::lookup::Located;
 use super::overlay::{Held, Moving};
@@ -166,6 +166,7 @@ struct Replaced<'a> {
     entry: &'a Arc<Entry>,
     target: TombstoneRecord,
     left: Option<Left>,
+    staged_idle: bool,
 }
 
 /// The moved entry commits the new name and the fate of the replaced
@@ -222,8 +223,16 @@ fn rename_file(
         let record = shared.overlay.tomb_record(&id, x, Some(moving));
         // A batch can be rewritten or removed independently. Give its
         // member a durable record at its current name before it leaves.
+        let staged_idle =
+            batch.is_none() && !recorded && !record.keys.is_empty() && !x.state().has_work();
         if batch.is_some() || (!recorded && !record.keys.is_empty()) {
             super::change::persist_locked(shared, x, &tombs)?;
+        }
+        if record.keys.is_empty() {
+            shared
+                .overlay
+                .before_remove(&tombs, cache, &id)
+                .map_err(disk_error)?;
         }
         let left = match batch {
             Some(batch) => batch.cancel(cache, &id)?,
@@ -231,6 +240,7 @@ fn rename_file(
         };
         replacing = Some(Replaced {
             entry: x,
+            staged_idle,
             target: record,
             left,
         });
@@ -246,7 +256,12 @@ fn rename_file(
                 {
                     warn!(%error, "the replaced file keeps its own record outside the batch");
                 }
-                if x.entry.state().recorded {
+                if x.staged_idle {
+                    match shared.overlay.remove_record(&tombs, cache, &x.target.id) {
+                        Ok(()) => x.entry.state().settled(),
+                        Err(_) => x.entry.state().pending_record = Some(RecordUpdate::Remove),
+                    }
+                } else if x.entry.state().recorded {
                     super::change::superseded(shared, x.entry, Some(&tombs));
                 }
             }
@@ -270,6 +285,9 @@ fn rename_file(
                 state.set_sealed(sealed);
             }
             state.recorded = moved.recorded;
+            if moved.recorded && !state.has_work() {
+                state.pending_record = Some(RecordUpdate::Remove);
+            }
             state.recorded_source = moved.source;
             if moved.left_batch {
                 state.batch = None;
@@ -328,7 +346,7 @@ fn move_record(
     let Some(record) = record else {
         // The entry has nothing to record: a batch that lists it must not
         // bring its earlier place back.
-        drop_record(shared, cache, batch.as_ref(), id.as_ref(), recorded)?;
+        drop_record(shared, cache, tombs, batch.as_ref(), id.as_ref(), recorded)?;
         return Ok(Moved {
             sealed: None,
             recorded: false,
@@ -351,6 +369,10 @@ fn move_record(
     if let Some(target) = target {
         let idle = !record.has_work();
         if idle && let Some(batch) = &batch {
+            shared
+                .overlay
+                .before_remove(tombs, cache, &record.id)
+                .map_err(disk_error)?;
             super::change::persist_locked(shared, entry, tombs)?;
             batch.cancel(cache, &record.id)?;
         }
@@ -359,7 +381,7 @@ fn move_record(
             let cleanup = shared
                 .overlay
                 .drop_tombs_held(tombs, cache, std::slice::from_ref(&record.key))
-                .and_then(|()| cache.remove_record(&record.id));
+                .and_then(|()| shared.overlay.remove_record(tombs, cache, &record.id));
             if let Err(error) = &cleanup {
                 warn!(%error, "the record of a file back at its base could not be removed");
             }

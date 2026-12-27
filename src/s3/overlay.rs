@@ -41,8 +41,6 @@ struct Tomb {
     due: Instant,
     /// Numbers the keys in the order they became keys to delete.
     seq: u64,
-    /// The data was reclaimed but the tombstone could not be written.
-    journal_error: Option<S3Error>,
     /// Why the key could not be deleted.
     failure: Option<S3Error>,
     /// A job waits for the key to go: it needs no pause in the deletes.
@@ -75,6 +73,8 @@ struct Index {
     entries: BTreeMap<(Slot, String), Arc<Entry>>,
     /// The keys to delete from the bucket that no entry owns, by key.
     tombs: HashMap<String, Tomb>,
+    // A raw delete marker can still name keys omitted from its tombstone.
+    pending_deletes: HashMap<RecordId, Option<S3Error>>,
     next_seq: u64,
     /// The entries that own each key to delete, by key.
     gone: HashMap<String, Vec<Arc<Entry>>>,
@@ -84,9 +84,9 @@ struct Index {
     /// the other spellings of their name. Such a key hides its own spelling
     /// only.
     apart: HashSet<String>,
-    /// The entries that left a batch with a tombstone record standing for
-    /// them, with the batch, until its record is rewritten without them.
-    covered: HashMap<RecordId, Arc<Batch>>,
+    /// Batches that still list an entry superseded by a newer generation
+    /// or a tombstone, until their records are rewritten without it.
+    covered: HashMap<RecordId, Vec<Arc<Batch>>>,
     /// The entries that copy from a key that is not their own, by the slot of
     /// the key: one for each key, several for a slot.
     sources: HashMap<Slot, Vec<Source>>,
@@ -489,6 +489,7 @@ impl Index {
     fn in_use(&self, key: &str, owner: Option<&Arc<Entry>>) -> bool {
         let name = self.slot(key);
         self.written_by_other(&name, owner)
+            || self.at(&name).any(|entry| entry.state().pending_variants)
             || self.deleting.contains_key(&name)
             || !self.holders(&name, None).is_empty()
             || (key.ends_with('/') && self.has_hidden_below(key))
@@ -959,7 +960,6 @@ impl Index {
                 seq,
                 failure: None,
                 urgent: false,
-                journal_error: None,
             },
         );
     }
@@ -1046,7 +1046,7 @@ impl Index {
             let state = entry.state();
             // A local record update needs no bucket key, even when the
             // previous record still pins the source of a copy.
-            if state.pending_record.is_some() {
+            if state.batch.is_none() && state.pending_record.is_some() {
                 return Blocked::No;
             }
             (
@@ -1578,10 +1578,8 @@ impl Overlay {
                 return Claim::Skip;
             }
         };
-        // A copy cycle first materializes the base as a local upload.
-        let large = state.pending_record.is_none()
-            && (state.local().is_some() || cycle)
-            && state.size() > part_size;
+        let large =
+            state.pending_record.is_none() && (state.writes() || cycle) && state.size() > part_size;
         if large && !allow_large {
             let seq = index.next_deferred;
             index.next_deferred += 1;
@@ -1654,7 +1652,7 @@ impl Overlay {
             })
             .collect();
         failures.extend(index.tombs.iter().filter_map(|(key, tomb)| {
-            let error = tomb.journal_error.clone()?;
+            let error = index.pending_deletes.get(&tomb.id)?.clone()?;
             Some((path_below(prefix, key), error))
         }));
         failures.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2096,6 +2094,47 @@ impl Overlay {
         count
     }
 
+    pub(super) fn restore_deletes(&self, pending: HashMap<RecordId, Option<S3Error>>) {
+        self.lock().pending_deletes = pending;
+    }
+
+    pub(super) fn has_pending_deletes(&self) -> bool {
+        !self.lock().pending_deletes.is_empty()
+    }
+
+    pub(super) fn retry_deletes(&self, cache: &CacheDir) {
+        let tombs = self.lock_tombs();
+        let pending: Vec<_> = {
+            let index = self.lock();
+            index
+                .pending_deletes
+                .keys()
+                .map(|id| index.remaining_tombs(id.clone(), &[]))
+                .collect()
+        };
+        for record in pending {
+            let id = &record.id;
+            let result = if record.keys.is_empty() {
+                self.remove_record(&tombs, cache, id)
+            } else {
+                cache.write_record(id, &record.encode())
+            };
+            let mut index = self.lock();
+            match result {
+                Ok(()) => {
+                    index.pending_deletes.remove(id);
+                    index.cleared = true;
+                }
+                Err(error) => {
+                    index
+                        .pending_deletes
+                        .insert(id.clone(), Some(super::cachedir::cache_error(error)));
+                }
+            }
+        }
+        self.touch();
+    }
+
     /// Takes `entry` out of the overlay for good, as an unlink or a replace
     /// does: it takes no more changes, and `keys` become keys to delete that
     /// the record `id` names.
@@ -2130,12 +2169,10 @@ impl Overlay {
     ) {
         let mut index = self.lock();
         self.drop_entry(&mut index, entry, &record.keys, &record.id);
-        let error = S3Error::Cache(Arc::new(error));
-        for key in &record.keys {
-            if let Some(tomb) = index.tombs.get_mut(key) {
-                tomb.journal_error = Some(error.clone());
-            }
-        }
+        index
+            .pending_deletes
+            .insert(record.id.clone(), Some(super::cachedir::cache_error(error)));
+        index.cleared = true;
         drop(index);
         self.touch();
     }
@@ -2306,6 +2343,7 @@ impl Overlay {
                 index.vacate(old, &moved.entry);
             }
         }
+        let mut previous = Vec::new();
         for moved in moves {
             {
                 let mut state = moved.entry.state();
@@ -2321,13 +2359,20 @@ impl Overlay {
                 if state.is_dir() {
                     state.set_marker_pending(true);
                 }
-                state.batch = Some(Arc::clone(batch));
+                if let Some(old) = state.batch.replace(Arc::clone(batch))
+                    && let Some(id) = &state.id
+                {
+                    previous.push((old, id.clone()));
+                }
                 index.recount(&moved.entry, &mut state, true);
                 self.schedule(&moved.entry, &mut state);
             }
             index.put_entry(Arc::clone(&moved.entry));
         }
         drop(index);
+        for (old, id) in previous {
+            self.left_batch(&old, &id);
+        }
         self.touch();
         true
     }
@@ -2344,7 +2389,10 @@ impl Overlay {
                 index.vacate_if_idle(member, &mut state);
             }
         }
-        index.covered.retain(|_, held| !Arc::ptr_eq(held, batch));
+        index.covered.retain(|_, batches| {
+            batches.retain(|held| !Arc::ptr_eq(held, batch));
+            !batches.is_empty()
+        });
         index.cleared(batch.key());
         drop(index);
         self.touch();
@@ -2393,13 +2441,14 @@ impl Overlay {
         }
     }
 
-    /// Notes that the entry `id` left `batch` in memory only: a tombstone
-    /// record stands for it, and the record of the batch is written without
-    /// the entry before the tombstone record goes. Returns what puts the entry
-    /// back.
+    /// A newer record stands for `id` until the batch no longer lists it.
     pub(super) fn left_batch(&self, batch: &Arc<Batch>, id: &RecordId) -> Option<Left> {
         let left = batch.cover(id)?;
-        self.lock().covered.insert(id.clone(), Arc::clone(batch));
+        self.lock()
+            .covered
+            .entry(id.clone())
+            .or_default()
+            .push(Arc::clone(batch));
         Some(left)
     }
 
@@ -2410,21 +2459,28 @@ impl Overlay {
     /// Fails when the record of the batch cannot be written with the entry. It
     /// is a member in memory all the same.
     pub(super) fn rejoin_batch(&self, cache: &CacheDir, left: Left) -> io::Result<()> {
-        self.lock().covered.remove(left.id());
+        {
+            let mut index = self.lock();
+            if let Some(batches) = index.covered.get_mut(left.id()) {
+                batches.retain(|held| !Arc::ptr_eq(held, left.batch()));
+                if batches.is_empty() {
+                    index.covered.remove(left.id());
+                }
+            }
+        }
         Batch::rejoin(left, cache)
     }
 
-    /// Writes the batch records that have a tombstone record of `ids` to stand
-    /// for entries that left them, without those entries.
-    fn flush_batches(&self, cache: &CacheDir, ids: &[&RecordId]) -> io::Result<()> {
+    /// Remove stale mentions of these entries before dropping their records.
+    pub(super) fn flush_batches(&self, cache: &CacheDir, ids: &[&RecordId]) -> io::Result<()> {
         let mut batches: Vec<Arc<Batch>> = Vec::new();
         {
             let index = self.lock();
             for id in ids {
-                if let Some(batch) = index.covered.get(*id)
-                    && !batches.iter().any(|held| Arc::ptr_eq(held, batch))
-                {
-                    batches.push(Arc::clone(batch));
+                for batch in index.covered.get(*id).into_iter().flatten() {
+                    if !batches.iter().any(|held| Arc::ptr_eq(held, batch)) {
+                        batches.push(Arc::clone(batch));
+                    }
                 }
             }
         }
@@ -2432,11 +2488,44 @@ impl Overlay {
             batch.flush(cache)?;
         }
         if !batches.is_empty() {
-            self.lock()
-                .covered
-                .retain(|_, held| !batches.iter().any(|batch| Arc::ptr_eq(batch, held)));
+            let mut index = self.lock();
+            for id in ids {
+                if let Some(held) = index.covered.get_mut(*id) {
+                    held.retain(|batch| !batches.iter().any(|done| Arc::ptr_eq(done, batch)));
+                    if held.is_empty() {
+                        index.covered.remove(*id);
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Until the raw markers are gone, any record may protect a live key
+    /// from replay. Hold the tombstone lock through the removal.
+    pub(super) fn before_remove(
+        &self,
+        _tombs: &MutexGuard<'_, ()>,
+        cache: &CacheDir,
+        id: &RecordId,
+    ) -> io::Result<()> {
+        {
+            let index = self.lock();
+            if !index.pending_deletes.is_empty() && !index.pending_deletes.contains_key(id) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+        }
+        self.flush_batches(cache, &[id])
+    }
+
+    pub(super) fn remove_record(
+        &self,
+        tombs: &MutexGuard<'_, ()>,
+        cache: &CacheDir,
+        id: &RecordId,
+    ) -> io::Result<()> {
+        self.before_remove(tombs, cache, id)?;
+        cache.remove_record(id)
     }
 
     /// Makes the counts of `entry` those of its state, after its keys to
@@ -2541,6 +2630,17 @@ impl Overlay {
         self.touch();
     }
 
+    pub(super) fn variants_settled(&self, entry: &Arc<Entry>) {
+        let mut index = self.lock();
+        let mut state = entry.state();
+        if state.pending_variants {
+            state.pending_variants = false;
+            let key = state.key.clone();
+            drop(state);
+            index.cleared(&key);
+        }
+    }
+
     /// A store job checks every other spelling except its own keys. A
     /// listing checks only keys that could still hide the listed spelling.
     pub(super) fn variants(
@@ -2580,6 +2680,9 @@ impl Overlay {
     /// The owner may have unlinked the file while the store compared the keys.
     pub(super) fn keep_tomb_apart(&self, cache: &CacheDir, key: &str) -> io::Result<()> {
         let _tombs = self.lock_tombs();
+        if self.has_pending_deletes() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         let mut record = {
             let index = self.lock();
             let Some(tomb) = index.tombs.get(key) else {
@@ -2681,7 +2784,7 @@ impl Overlay {
     /// [`lock_tombs`](Self::lock_tombs), which it passes as `tombs`.
     pub(super) fn drop_tombs_held(
         &self,
-        _tombs: &MutexGuard<'_, ()>,
+        tombs: &MutexGuard<'_, ()>,
         cache: &CacheDir,
         keys: &[String],
     ) -> io::Result<()> {
@@ -2697,15 +2800,12 @@ impl Overlay {
                 .map(|id| index.remaining_tombs(id, keys))
                 .collect()
         };
-        let removed: Vec<&RecordId> = rewrites
-            .iter()
-            .filter(|record| record.keys.is_empty())
-            .map(|record| &record.id)
-            .collect();
-        self.flush_batches(cache, &removed)?;
+        if !rewrites.is_empty() && self.has_pending_deletes() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         for record in rewrites {
             if record.keys.is_empty() {
-                cache.remove_record(&record.id)?;
+                self.remove_record(tombs, cache, &record.id)?;
             } else {
                 cache.write_record(&record.id, &record.encode())?;
             }
@@ -2727,6 +2827,9 @@ impl Overlay {
     /// being deleted until the claim is dropped.
     pub(super) fn claim_tombs(self: &Arc<Self>, now: Instant) -> Option<Deleting> {
         let mut index = self.lock();
+        if !index.pending_deletes.is_empty() {
+            return None;
+        }
         let open = index.sweep_gate().is_some_and(|gate| gate <= now);
         if !open && !index.tombs.values().any(|tomb| tomb.urgent) {
             return None;
@@ -3447,6 +3550,33 @@ mod tests {
         assert_eq!(queued(&overlay), 1, "its open puts the marker");
         let _plain = overlay.insert_new(plain("p")).unwrap();
         assert_eq!(queued(&overlay), 1);
+    }
+
+    #[test]
+    fn a_large_metadata_copy_waits_for_a_multipart_slot() {
+        let overlay = test_overlay(false);
+        let mut state = State::new("doc".into(), false);
+        let mut base = crate::s3::entry::Base::at("doc");
+        Arc::make_mut(&mut base.head).size = 6 << 30;
+        state.base = Some(base);
+        state.own = Some(state.own_or_base(std::time::UNIX_EPOCH));
+        state.recorded = true;
+        let held = overlay.insert_new(Entry::from_state(state)).unwrap();
+        let later = Instant::now() + Duration::from_secs(60);
+        let entry = overlay.queue().pop_due(later).unwrap();
+        assert!(matches!(
+            overlay.claim_job(entry, later, 8 << 20, false),
+            Claim::Skip
+        ));
+        let entry = overlay.pop_deferred().unwrap();
+        assert!(Arc::ptr_eq(&entry, &held.entry));
+        assert!(matches!(
+            overlay.claim_job(entry, later, 8 << 20, true),
+            Claim::Run {
+                multipart: true,
+                ..
+            }
+        ));
     }
 
     #[test]

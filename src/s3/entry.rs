@@ -187,6 +187,8 @@ pub(super) struct State {
     /// A record of the entry is on disk.
     pub(super) recorded: bool,
     pub(super) pending_record: Option<RecordUpdate>,
+    /// Other spellings must stay protected until their deletion records agree.
+    pub(super) pending_variants: bool,
     /// Why the last job of the entry failed for good. The entry gets no job
     /// until the next backend is built.
     pub(super) failure: Option<S3Error>,
@@ -245,6 +247,7 @@ impl State {
             rest_until: None,
             recorded: false,
             pending_record: None,
+            pending_variants: false,
             failure: None,
             gone: Vec::new(),
             apart: Vec::new(),
@@ -330,7 +333,16 @@ impl State {
         }
     }
 
+    fn oversized(&self) -> bool {
+        self.pending_record.is_none()
+            && self.writes()
+            && self.size() > super::parts::MAX_OBJECT_SIZE
+    }
+
     pub(super) fn space_error(&self) -> Option<S3Error> {
+        if self.oversized() {
+            return Some(S3Error::cache(SmbError::DiskFull));
+        }
         self.local()
             .filter(|local| local.file.claim.blocked())
             .map(|_| S3Error::cache(SmbError::DiskFull))
@@ -483,7 +495,9 @@ impl State {
             base.self_copy = None;
         }
         self.recorded = true;
-        self.pending_record = None;
+        if !self.pending_variants {
+            self.pending_record = None;
+        }
         self.apart.clone_from(&record.apart);
         self.recorded_source = record.source().map(str::to_owned);
     }
@@ -517,6 +531,7 @@ impl State {
             || self.failure.is_some()
             || self.detached
             || self.creating
+            || self.oversized()
             || !self.has_work();
         if blocked {
             return None;
@@ -840,7 +855,11 @@ impl Entry {
         ahead: &Arc<ReadAhead>,
     ) -> Arc<Entry> {
         let source = record.source().map(str::to_owned);
+        let idle = record.upload_id.is_none() && !record.has_work();
         let mut state = State::new(record.key, record.is_dir);
+        if idle {
+            state.pending_record = Some(RecordUpdate::Remove);
+        }
         state.id = Some(record.id);
         state.may_exist = record.remote;
         state.base = record.base.map(|base| {

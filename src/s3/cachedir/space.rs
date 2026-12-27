@@ -115,10 +115,9 @@ impl CacheDir {
         Ok(())
     }
 
-    /// Account for partial writes too. If stat fails, keep the claim until
-    /// the next operation can measure the file again.
-    pub(in crate::s3) fn account(&self, claim: &Reservation, file: &File, len: u64) {
-        if let Ok(bytes) = allocated(file)
+    /// Keep the claim if the file cannot be measured.
+    pub(in crate::s3) fn account(&self, claim: &Reservation, file: &File, len: u64, present: u64) {
+        if let Ok(bytes) = allocated(file, present)
             && let Ok(info) = self.volume_info()
         {
             let need = rounded(len, info.allocation_unit()).saturating_sub(bytes);
@@ -144,12 +143,10 @@ impl CacheDir {
     }
 
     /// Keep newly freed blocks available for the tombstone until its write
-    /// finishes. A failure with a reserve still available has another cause.
+    /// finishes. Even a partial reserve can prevent a retry.
     pub(super) fn reclaim_guard(&self) -> io::Result<impl Drop + '_> {
-        let reserve = self.reserve();
-        if reserve.len != 0 {
-            return Err(io::ErrorKind::StorageFull.into());
-        }
+        let mut reserve = self.reserve();
+        reserve.shrink(u64::MAX)?;
         Ok(reserve)
     }
 
@@ -177,7 +174,12 @@ impl CacheDir {
             reserve.shrink(u64::MAX)?;
             result = write();
         }
-        reserve.restore(self);
+        if !result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::StorageFull)
+        {
+            reserve.restore(self);
+        }
         result
     }
 }
@@ -237,14 +239,20 @@ impl Reserve {
     }
 }
 
+// The filesystem can charge extent metadata to the file. Credit no more
+// than the bytes covered by the local ranges.
+pub(in crate::s3) fn allocated(file: &File, present: u64) -> io::Result<u64> {
+    Ok(disk_bytes(file)?.min(present))
+}
+
 #[cfg(unix)]
-pub(in crate::s3) fn allocated(file: &File) -> io::Result<u64> {
+fn disk_bytes(file: &File) -> io::Result<u64> {
     use std::os::unix::fs::MetadataExt as _;
     Ok(file.metadata()?.blocks().saturating_mul(512))
 }
 
 #[cfg(windows)]
-pub(in crate::s3) fn allocated(file: &File) -> io::Result<u64> {
+fn disk_bytes(file: &File) -> io::Result<u64> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,

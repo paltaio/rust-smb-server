@@ -3015,3 +3015,152 @@ async fn a_multipart_upload_over_a_name_another_file_took_and_left_knows_the_eta
     );
     assert_eq!(rig.backend.failures().len(), 1);
 }
+
+#[tokio::test]
+async fn a_newer_batch_keeps_bytes_appended_after_replacement() {
+    let mut rig = Rig::writable_with(held).await;
+    let dir = rig.smb.create("d", create_dir()).await.unwrap();
+    rig.smb.close(dir.id).await;
+    make(&mut rig, "d\\dst", b"old").await;
+    make(&mut rig, "d\\src", b"abc").await;
+    rig.backend
+        .hooks()
+        .record_removals
+        .store(usize::MAX, SeqCst);
+    rig.backend
+        .rename(&path("d\\src"), &path("d\\dst"), true)
+        .await
+        .unwrap();
+    let file = open_handle(&rig.backend, "d\\dst").await;
+    file.write(3, b"def").await.unwrap();
+    let (reached, resume) = rig.backend.pause_after_batch();
+    rig.backend
+        .rename(&path("d"), &path("e"), false)
+        .await
+        .unwrap();
+    reached.notified().await;
+    file.close().await.unwrap();
+    let (bucket, proxy, cache) = crash(rig, resume).await;
+    let mut rig = Rig::start(bucket, proxy, cache, held).await;
+    assert_eq!(left(&rig, "conflicts"), 0);
+    assert_eq!(rig.smb.contents("e\\dst", 10).await, b"abcdef");
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(stored(&rig, "e/dst").await.0, b"abcdef");
+}
+
+#[tokio::test]
+async fn sync_retires_a_replacement_back_at_its_base() {
+    let mut rig = Rig::writable_with(held).await;
+    put(rig.store(), "doc", b"original").await;
+    rig.backend
+        .rename(&path("doc"), &path("backup"), false)
+        .await
+        .unwrap();
+    make(&mut rig, "doc", b"temporary").await;
+    let hooks = rig.backend.hooks();
+    hooks.record_removals.store(usize::MAX, SeqCst);
+    rig.backend
+        .rename(&path("backup"), &path("doc"), true)
+        .await
+        .unwrap();
+    assert_eq!(left(&rig, "records"), 2);
+    hooks.record_removals.store(0, SeqCst);
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert!(all_records(&rig).is_empty());
+    assert_eq!(left(&rig, "data"), 0);
+    assert_eq!(rig.smb.contents("doc", 12).await, b"original");
+}
+
+#[tokio::test]
+async fn failed_folded_replace_releases_the_remote_target() {
+    for restart in [false, true] {
+        let mut rig = Rig::writable_with(|b| held(b).metadata_ttl(Duration::ZERO)).await;
+        put(rig.store(), "src", b"source").await;
+        put(rig.store(), "DST", b"old").await;
+        let hooks = rig.backend.hooks();
+        hooks.record_write_skips.store(1, SeqCst);
+        hooks.record_writes.store(1, SeqCst);
+        if restart {
+            hooks.record_removals.store(1, SeqCst);
+        }
+        assert!(
+            rig.backend
+                .rename(&path("src"), &path("dst"), true)
+                .await
+                .is_err()
+        );
+        if restart {
+            assert_eq!(left(&rig, "records"), 1);
+            rig = rig.restart_with(held).await;
+        }
+        assert_eq!(left(&rig, "records"), 0);
+        put(rig.store(), "DST", b"updated").await;
+        assert_eq!(rig.smb.contents("DST", 12).await, b"updated");
+    }
+}
+
+#[tokio::test]
+async fn large_remote_copies_leave_a_slot_for_small_changes() {
+    let mut rig = Rig::writable_with(|b| held(b).upload_concurrency(2)).await;
+    rig.backend.limit_copy(5 << 20);
+    put(rig.store(), "remove", b"old").await;
+    for from in ["a", "b"] {
+        put(rig.store(), from, &vec![1; 6 * MIB]).await;
+        rig.backend
+            .rename(&path(from), &path(&format!("{from}2")), false)
+            .await
+            .unwrap();
+    }
+    let first =
+        |seen: &Seen| is_part_copy(seen) && seen.query().split('&').any(|p| p == "partNumber=1");
+    let release = Arc::new(Notify::new());
+    rig.proxy.inject(first, Fault::Hold(release.clone()), 2);
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 1, first).await;
+    make(&mut rig, "small", b"new").await;
+    rig.backend.unlink(&path("remove")).await.unwrap();
+    wait_until_async("small changes or a second large copy", async || {
+        rig.proxy.count(first) > 1
+            || (remote(&rig, "small").await.is_some() && remote(&rig, "remove").await.is_none())
+    })
+    .await;
+    assert_eq!(rig.proxy.count(first), 1);
+    rig.proxy.clear_rules();
+    release.notify_one();
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(rig.proxy.count(is_complete), 2);
+}
+
+#[tokio::test]
+#[cfg(target_pointer_width = "64")]
+async fn an_oversized_remote_copy_stops_before_multipart_creation() {
+    let rig = Rig::writable_with(held).await;
+    rig.proxy.inject(
+        is_head_of(&rig.bucket.name, "source"),
+        Fault::Reply(
+            Reply::new(200, [])
+                .declaring((50_000usize << 30) + 1)
+                .header("etag", "\"large\"")
+                .header("last-modified", super::fixture::OLD),
+        ),
+        2,
+    );
+    rig.backend
+        .rename(&path("source"), &path("dest"), false)
+        .await
+        .unwrap();
+    rig.proxy.inject(
+        is_create_of(&rig.bucket.name, "dest"),
+        Fault::Reply(Reply::error(403, "AccessDenied")),
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    assert!(sync(&rig.backend).await.is_err());
+    assert_eq!(rig.backend.failures().len(), 1);
+    assert_eq!(rig.proxy.count(is_create_of(&rig.bucket.name, "dest")), 0);
+    assert_eq!(rig.proxy.count(is_data_read), 0);
+    rig.backend.unlink(&path("dest")).await.unwrap();
+    sync(&rig.backend).await.unwrap();
+}

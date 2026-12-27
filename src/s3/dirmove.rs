@@ -19,7 +19,7 @@ use super::cachedir::{CacheDir, new_id};
 use super::change::{persist_held, recount_source};
 use super::client::ListRequest;
 use super::data::{DataFile, disk_error};
-use super::entry::{Base, Entry, Sealed, State};
+use super::entry::{Base, Entry, RecordUpdate, Sealed, State};
 use super::error::S3Error;
 use super::job::FULL_DISK_REST;
 use super::keys::{
@@ -43,6 +43,7 @@ use super::xml::ListedObject;
 pub(super) struct Batch {
     /// What the entries wait on: a name no key spells.
     key: String,
+    ids: Vec<RecordId>,
     state: Mutex<BatchState>,
 }
 
@@ -96,18 +97,32 @@ impl Left {
     pub(super) fn id(&self) -> &RecordId {
         &self.member.id
     }
+
+    pub(super) fn batch(&self) -> &Arc<Batch> {
+        &self.batch
+    }
 }
 
 impl Batch {
     pub(super) fn new(record: BatchRecord) -> Batch {
         Batch {
             key: format!("\0batch {}", record.id),
+            ids: record
+                .members
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect(),
             state: Mutex::new(BatchState {
                 record,
                 disk: Disk::Current,
                 writes: 0,
             }),
         }
+    }
+
+    pub(super) fn record_id(&self) -> Option<RecordId> {
+        let state = self.lock();
+        (!state.is_over()).then(|| state.record.id.clone())
     }
 
     /// The name the entries of the batch wait on.
@@ -357,6 +372,40 @@ impl Shared {
     pub(super) async fn await_deletes(&self, subtree: &Subtree, retry: &Retry) -> SmbResult<()> {
         self.await_clear(retry, || Ok((!subtree.deleting()).then_some(())))
             .await
+    }
+
+    pub(super) fn resume_batches(
+        self: &Arc<Self>,
+        records: Vec<BatchRecord>,
+        entries: &HashMap<RecordId, Arc<Entry>>,
+    ) {
+        // Attach every entry before any task can retire a batch.
+        let mut moves = Vec::new();
+        for record in records {
+            let mut members = Vec::new();
+            let mut covered = Vec::new();
+            for member in &record.members {
+                if let Some(entry) = entries.get(&member.id).filter(|entry| {
+                    let state = entry.state();
+                    state.generation == member.generation && state.batch.is_none()
+                }) {
+                    members.push(Arc::clone(entry));
+                } else {
+                    covered.push(member.id.clone());
+                }
+            }
+            let batch = Arc::new(Batch::new(record));
+            for id in covered {
+                self.overlay.left_batch(&batch, &id);
+            }
+            for entry in &members {
+                entry.state().batch = Some(Arc::clone(&batch));
+            }
+            moves.push(Committed { batch, members });
+        }
+        for committed in moves {
+            self.finish_move(committed);
+        }
     }
 
     /// Starts the tasks that give the entries of a move records of their own
@@ -946,6 +995,11 @@ fn write_members(
         record_member(shared, batch, entry)?;
         *next += 1;
     }
+    let ids: Vec<_> = batch.ids.iter().collect();
+    shared
+        .overlay
+        .flush_batches(cache, &ids)
+        .map_err(disk_error)?;
     batch.finish(cache).map_err(disk_error)?;
     Ok(true)
 }
@@ -963,11 +1017,16 @@ fn record_member(shared: &Shared, batch: &Arc<Batch>, entry: &Arc<Entry>) -> Smb
         if state.detached || !state.in_batch(batch) || !state.pending() {
             return Ok(());
         }
-        (!state.has_work(), state.id.clone())
+        let idle = !state.has_work() || state.pending_record == Some(RecordUpdate::Remove);
+        (idle, state.id.clone())
     };
     if idle {
         if let Some(id) = id {
-            shared.local()?.remove_record(&id).map_err(disk_error)?;
+            let tombs = shared.overlay.lock_tombs();
+            shared
+                .overlay
+                .remove_record(&tombs, shared.local()?, &id)
+                .map_err(disk_error)?;
         }
         entry.state().settled();
         recount_source(shared, entry);

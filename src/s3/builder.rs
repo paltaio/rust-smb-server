@@ -57,6 +57,8 @@ pub struct S3BackendBuilder {
     held_uploads: bool,
     #[cfg(test)]
     pub(crate) cache_volume: Option<crate::VolumeInfo>,
+    #[cfg(test)]
+    pub(crate) fail_record_writes: bool,
 }
 
 impl fmt::Debug for S3BackendBuilder {
@@ -114,6 +116,8 @@ impl S3Backend {
             held_uploads: false,
             #[cfg(test)]
             cache_volume: None,
+            #[cfg(test)]
+            fail_record_writes: false,
         }
     }
 }
@@ -350,6 +354,11 @@ impl S3BackendBuilder {
                 #[cfg(test)]
                 {
                     *opened.hooks.volume.lock().unwrap() = self.cache_volume;
+                    if self.fail_record_writes {
+                        use std::sync::atomic::Ordering::SeqCst;
+                        opened.hooks.disk_full.store(true, SeqCst);
+                        opened.hooks.record_writes.store(usize::MAX, SeqCst);
+                    }
                 }
                 Some(Arc::new(opened))
             }
@@ -394,12 +403,21 @@ impl S3BackendBuilder {
         let built = SystemTime::now();
         let ahead = Arc::new(ReadAhead::new());
         let overlay = Overlay::new(self.case_insensitive, self.upload_delay);
+        let mut members = std::collections::HashMap::new();
         let entries = recovered
             .entries
             .into_iter()
-            .map(|(record, data)| Entry::recovered(record, data, &ahead))
+            .map(|(record, data)| {
+                let id = record.id.clone();
+                let entry = Entry::recovered(record, data, &ahead);
+                if !recovered.batches.is_empty() {
+                    members.insert(id, Arc::clone(&entry));
+                }
+                entry
+            })
             .collect();
         let restored = overlay.install(entries, recovered.tombstones);
+        overlay.restore_deletes(recovered.pending_deletes);
         if restored > 0 {
             info!(
                 entries = restored,
@@ -435,6 +453,7 @@ impl S3BackendBuilder {
             }),
             jobs,
         });
+        shared.resume_batches(recovered.batches, &members);
         let worker = Arc::new(Guard::start(&shared));
         Ok(S3Backend {
             shared,

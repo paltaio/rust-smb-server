@@ -2,7 +2,7 @@
 //! keys it may have in the bucket become keys to delete.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use tokio::task::spawn_blocking;
 use tracing::warn;
@@ -50,12 +50,13 @@ pub(super) fn keys_to_delete(state: &State) -> Vec<String> {
 pub(super) fn leave_batch(
     shared: &Shared,
     cache: &CacheDir,
+    tombs: &MutexGuard<'_, ()>,
     batch: Option<&Arc<Batch>>,
     record: &TombstoneRecord,
     recorded: bool,
 ) -> SmbResult<Option<Left>> {
     if record.keys.is_empty() {
-        return drop_record(shared, cache, batch, Some(&record.id), recorded);
+        return drop_record(shared, cache, tombs, batch, Some(&record.id), recorded);
     }
     cache
         .write_record(&record.id, &record.encode())
@@ -76,10 +77,17 @@ pub(super) fn leave_batch(
 pub(super) fn drop_record(
     shared: &Shared,
     cache: &CacheDir,
+    tombs: &MutexGuard<'_, ()>,
     batch: Option<&Arc<Batch>>,
     id: Option<&RecordId>,
     recorded: bool,
 ) -> SmbResult<Option<Left>> {
+    if let Some(id) = id {
+        shared
+            .overlay
+            .before_remove(tombs, cache, id)
+            .map_err(disk_error)?;
+    }
     let left = match (batch, id) {
         (Some(batch), Some(id)) => batch.cancel(cache, id)?,
         _ => None,
@@ -206,17 +214,30 @@ fn unlink_entry(shared: &Shared, held: &Held) -> SmbResult<()> {
         )
     };
     let record = shared.overlay.tomb_record(&id, entry, None);
-    match leave_batch(shared, cache, batch.as_ref(), &record, recorded) {
+    match leave_batch(shared, cache, &tombs, batch.as_ref(), &record, recorded) {
         Ok(_) => {
             if let Err(e) = cache.remove_data(&id) {
                 warn!(error = %e, "a data file that is no longer needed could not be removed");
             }
             shared.overlay.unlinked(entry, &record.keys, &id);
         }
-        Err(SmbError::DiskFull) if !record.keys.is_empty() && batch.is_none() && has_data => {
-            let failure = cache.reclaim(&record, recorded).map_err(disk_error)?;
+        Err(SmbError::DiskFull)
+            if has_data && (batch.is_some() || (recorded && !record.keys.is_empty())) =>
+        {
+            let batch_id = batch.as_ref().and_then(|batch| batch.record_id());
+            let failure = cache
+                .reclaim(&record, batch_id.as_ref())
+                .map_err(disk_error)?;
+            if let Some(batch) = &batch {
+                shared.overlay.left_batch(batch, &id);
+            }
+            let failure = if record.keys.is_empty() {
+                shared.overlay.remove_record(&tombs, cache, &id).err()
+            } else {
+                failure
+            };
             if let Some(error) = failure {
-                warn!(%error, "the pending delete is only in memory");
+                warn!(%error, "the delete marker remains in the cache");
                 shared.overlay.unrecorded_delete(entry, &record, error);
             } else {
                 shared.overlay.unlinked(entry, &record.keys, &id);

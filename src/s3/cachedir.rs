@@ -35,7 +35,9 @@ use crate::backend::VolumeInfo;
 use super::data::{self, DataFile, private_options};
 use super::error::S3Error;
 use super::keys::{Slot, dir_prefix, join_key, slot};
-use super::record::{EntryRecord, MAX_RECORD_LEN, Record, RecordId, TombstoneRecord, escape};
+use super::record::{
+    BatchRecord, EntryRecord, MAX_RECORD_LEN, Record, RecordId, TombstoneRecord, escape,
+};
 
 const SUBDIRS: [&str; 4] = ["data", "records", "conflicts", "tmp"];
 
@@ -133,6 +135,8 @@ pub(crate) struct Recovered {
     /// The entries, with the data file of those that have local data.
     pub(crate) entries: Vec<(EntryRecord, Option<DataFile>)>,
     pub(crate) tombstones: Vec<TombstoneRecord>,
+    pub(super) batches: Vec<BatchRecord>,
+    pub(super) pending_deletes: HashMap<RecordId, Option<S3Error>>,
 }
 
 /// The text of the `identity` file for a backend of `bucket` at `endpoint`,
@@ -181,7 +185,7 @@ impl Drop for CacheDir {
 
 impl CacheDir {
     /// Makes the directory `root` if it is missing, takes its lock, and
-    /// checks that it belongs to `identity`. Empties `tmp/`.
+    /// checks that it belongs to `identity`. Discards uncommitted writes.
     ///
     /// # Errors
     ///
@@ -248,6 +252,9 @@ impl CacheDir {
         }
 
         for name in list_names(&root.join("tmp")).map_err(cache_error)? {
+            if deleted_id(&name).is_some() {
+                continue;
+            }
             let path = root.join("tmp").join(name);
             if fs::remove_file(&path).is_err() {
                 let _ = fs::remove_dir_all(&path);
@@ -262,7 +269,10 @@ impl CacheDir {
     /// Unix hosts it then syncs the directory of `target`.
     fn write_file(&self, name: &str, target: PathBuf, text: &str) -> io::Result<()> {
         let tmp = self.stage(name, text)?;
-        fs::rename(tmp, &target)?;
+        if let Err(error) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(tmp);
+            return Err(error);
+        }
         self.sync_parent(&target)
     }
 
@@ -336,39 +346,66 @@ impl CacheDir {
         Ok(())
     }
 
-    /// A full volume can leave no block for a tombstone. Retire the record
-    /// durably before removing the data it describes. Until then a failed
-    /// unlink must leave the old file usable.
+    fn deleted_path(&self, id: &RecordId) -> PathBuf {
+        self.root.join("tmp").join(format!("{id}.deleted"))
+    }
+
+    fn clear_deleted(&self, id: &RecordId) -> io::Result<()> {
+        match fs::remove_file(self.deleted_path(id)) {
+            Ok(()) => sync_dir(&self.root.join("tmp")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The old record carries the delete intent until the tombstone commits.
+    /// A batch must stay at its own name for the other members.
     pub(super) fn reclaim(
         &self,
         record: &TombstoneRecord,
-        recorded: bool,
+        batch: Option<&RecordId>,
     ) -> io::Result<Option<io::Error>> {
         let id = &record.id;
         self.retry_replace(Some(id))?;
+        #[cfg(test)]
+        self.hooks.take(&self.hooks.record_removals)?;
         let _reserve = self.reclaim_guard()?;
         let path = self.record_path(id);
-        let moved = self.root.join("tmp").join(format!("{id}.deleted"));
-        if recorded {
+        let moved = self.deleted_path(id);
+        let linked = match batch {
+            Some(batch) => match fs::hard_link(self.record_path(batch), &moved) {
+                Ok(()) => true,
+                // The batch may have finished after the caller read its id.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error),
+            },
+            None => false,
+        };
+        if !linked {
             fs::rename(&path, &moved)?;
         }
-        let result = self
-            .sync_parent(&path)
+        let result = sync_dir(&self.root.join("tmp"))
+            .and_then(|()| self.sync_parent(&path))
             .and_then(|()| ignore_missing(fs::remove_file(self.data_path(id))));
         if let Err(error) = result {
-            if recorded {
+            if linked {
+                self.clear_deleted(id)?;
+            } else {
                 fs::rename(&moved, &path)?;
                 self.sync_parent(&path)?;
+                sync_dir(&self.root.join("tmp"))?;
             }
             return Err(error);
         }
         #[cfg(test)]
         self.hooks.log(RecordOp::Remove, id);
-        let failure = self.write_tombstone(record).err();
-        if let Err(error) = ignore_missing(fs::remove_file(moved)) {
-            warn!(%error, "could not remove the old record from the temporary directory");
+        if record.keys.is_empty() {
+            return Ok(None);
         }
-        Ok(failure)
+        Ok(self
+            .write_tombstone(record)
+            .and_then(|()| self.clear_deleted(id))
+            .err())
     }
 
     fn write_tombstone(&self, record: &TombstoneRecord) -> io::Result<()> {
@@ -412,7 +449,8 @@ impl CacheDir {
     /// one, never a partial write.
     pub(crate) fn write_record(&self, id: &RecordId, text: &str) -> io::Result<()> {
         self.retry_replace(Some(id))?;
-        self.store_record(id, text)
+        self.store_record(id, text)?;
+        self.clear_deleted(id)
     }
 
     fn store_record(&self, id: &RecordId, text: &str) -> io::Result<()> {
@@ -438,7 +476,8 @@ impl CacheDir {
 
     pub(crate) fn remove_record(&self, id: &RecordId) -> io::Result<()> {
         self.retry_replace(Some(id))?;
-        self.unlink_record(id)
+        self.unlink_record(id)?;
+        self.clear_deleted(id)
     }
 
     fn unlink_record(&self, id: &RecordId) -> io::Result<()> {
@@ -486,15 +525,22 @@ impl CacheDir {
 
     #[cfg(unix)]
     fn install_move(&self, id: &RecordId, text: &str) -> io::Result<()> {
-        let tmp = self.stage(id.as_str(), text)?;
         let path = self.record_path(id);
-        let backup = tmp.with_extension("previous");
+        let backup = self.root.join("tmp").join(format!("{id}.previous"));
+        ignore_missing(fs::remove_file(&backup))?;
+        let tmp = self.stage(id.as_str(), text)?;
         let saved = match fs::hard_link(&path, &backup) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e),
+            Err(e) => {
+                let _ = fs::remove_file(tmp);
+                return Err(e);
+            }
         };
-        let installed = fs::rename(tmp, &path);
+        let installed = fs::rename(&tmp, &path);
+        if installed.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
         if installed.is_ok()
             && let Err(error) = self.sync_parent(&path)
         {
@@ -595,7 +641,8 @@ impl CacheDir {
     /// when it has no key left. Keys match as spelled.
     ///
     /// The entries of a batch record that a directory rename wrote get records
-    /// of their own, and the batch goes. An entry that has a record of its own
+    /// of their own, and the batch goes. If space runs out, the worker
+    /// resumes this step. An entry that has a record of its own
     /// with the generation the batch gives it or a newer one, or a tombstone
     /// record, is not taken from the batch.
     ///
@@ -636,19 +683,16 @@ impl CacheDir {
         }
 
         self.finish_replacements(&mut found, prefix, fold, &mut live)?;
+        let markers = self.recover_deletes(&mut found, prefix)?;
         let (batches, found): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|(_, _, record)| matches!(record, Record::Batch(_)));
         let Adopted {
             entries: adopted,
-            idle,
             replaced,
         } = adopt(&batches, &found);
-        for id in &idle {
-            ignore_missing(fs::remove_file(self.record_path(id)))?;
-        }
 
-        let mut written = Vec::new();
+        let mut pending = HashMap::new();
         for (name, id, record) in found {
             match record {
                 Record::Batch(_) => {}
@@ -682,43 +726,76 @@ impl CacheDir {
         for member in adopted {
             match self.revive(&member, prefix, fold, &mut keys) {
                 Ok(data) => {
-                    written.push((member.id.clone(), member.encode()));
+                    if let Err(error) = self.write_record(&member.id, &member.encode()) {
+                        if error.kind() != io::ErrorKind::StorageFull {
+                            return Err(error);
+                        }
+                        pending.insert(member.id.clone(), member.generation);
+                    }
                     revived(member, data, &mut exact, &mut live, &mut recovered);
                 }
                 Err(why) => self.reject(&member, &why, &mut live),
             }
         }
-        for (id, text) in written {
-            self.write_record(&id, &text)?;
-        }
-        for (name, _, _) in batches {
-            ignore_missing(fs::remove_file(self.root.join("records").join(name)))?;
+        for (name, _, record) in batches {
+            if let Record::Batch(batch) = record
+                && batch
+                    .members
+                    .iter()
+                    .any(|member| pending.get(&member.id) == Some(&member.generation))
+            {
+                recovered.batches.push(batch);
+            } else {
+                ignore_missing(fs::remove_file(self.root.join("records").join(name)))?;
+            }
         }
 
+        sync_dir(&self.root.join("records"))?;
+        let covered: HashSet<_> = recovered
+            .batches
+            .iter()
+            .flat_map(|batch| batch.members.iter().map(|member| &member.id))
+            .collect();
         for mut tombstone in tombstones {
             let held = tombstone.keys.len();
             tombstone.keys.retain(|key| !exact.contains(key));
-            if tombstone.keys.len() == held {
-                recovered.tombstones.push(tombstone);
-            } else if tombstone.keys.is_empty() {
-                self.remove_record(&tombstone.id)?;
-            } else {
-                tombstone.apart.retain(|key| !exact.contains(key));
-                self.write_record(&tombstone.id, &tombstone.encode())?;
-                recovered.tombstones.push(tombstone);
+            tombstone.apart.retain(|key| !exact.contains(key));
+            let id = &tombstone.id;
+            if tombstone.keys.is_empty() {
+                if covered.contains(id) {
+                    recovered.pending_deletes.insert(id.clone(), None);
+                } else {
+                    self.remove_record(id)?;
+                }
+                continue;
             }
+            if (markers.contains(id) || tombstone.keys.len() != held)
+                && let Err(error) = self.write_record(id, &tombstone.encode())
+            {
+                if error.kind() != io::ErrorKind::StorageFull {
+                    return Err(error);
+                }
+                recovered
+                    .pending_deletes
+                    .insert(id.clone(), Some(cache_error(error)));
+            }
+            recovered.tombstones.push(tombstone);
         }
 
-        // A move back to the base needs its record only until the old
-        // target and any tombstone at that name are gone.
-        for (entry, _) in &recovered.entries {
-            if entry.replaces.is_some() && !entry.has_work() {
+        // A record at the base still hides older moves and pending deletes.
+        let mut entries = Vec::new();
+        for (entry, data) in recovered.entries {
+            if entry.upload_id.is_some()
+                || entry.has_work()
+                || covered.contains(&entry.id)
+                || !recovered.pending_deletes.is_empty()
+            {
+                entries.push((entry, data));
+            } else {
                 self.remove_record(&entry.id)?;
             }
         }
-        recovered
-            .entries
-            .retain(|(entry, _)| entry.replaces.is_none() || entry.has_work());
+        recovered.entries = entries;
         for name in list_names(&self.root.join("data"))? {
             if name
                 .to_str()
@@ -734,8 +811,16 @@ impl CacheDir {
         self.restore_reserve();
         for (entry, data) in &recovered.entries {
             if let (Some(local), Some(data)) = (&entry.local, data) {
+                if local.len > super::parts::MAX_OBJECT_SIZE {
+                    data.claim.block();
+                    continue;
+                }
                 let file = data.file()?;
-                if let Err(error) = self.admit(&data.claim, local.len, allocated(&file)?) {
+                if let Err(error) = self.admit(
+                    &data.claim,
+                    local.len,
+                    allocated(&file, local.present.bytes())?,
+                ) {
                     if error.kind() != io::ErrorKind::StorageFull {
                         return Err(error);
                     }
@@ -744,6 +829,76 @@ impl CacheDir {
             }
         }
         Ok(recovered)
+    }
+
+    /// Replay a committed unlink before any data file can be revived.
+    /// A tombstone at the original name already includes any later edits.
+    fn recover_deletes(
+        &self,
+        found: &mut Vec<(OsString, RecordId, Record)>,
+        prefix: &str,
+    ) -> io::Result<HashSet<RecordId>> {
+        let mut markers = HashSet::new();
+        let mut claimed = HashSet::new();
+        for (_, _, record) in found.iter() {
+            if let Record::Tombstone(tomb) = record {
+                claimed.extend(tomb.keys.iter().cloned());
+            }
+        }
+        for name in list_names(&self.root.join("tmp"))? {
+            let Some(id) = deleted_id(&name) else {
+                continue;
+            };
+            if found
+                .iter()
+                .any(|(_, other, record)| *other == id && matches!(record, Record::Tombstone(_)))
+            {
+                self.clear_deleted(&id)?;
+                continue;
+            }
+            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid pending deletion");
+            let bytes = read_capped(&self.deleted_path(&id))?;
+            let mut entry = match Record::decode(&bytes).map_err(|_| invalid())? {
+                Record::Entry(entry) if entry.id == id => *entry,
+                Record::Batch(batch) => batch
+                    .members
+                    .into_iter()
+                    .find(|m| m.id == id)
+                    .ok_or_else(invalid)?,
+                _ => return Err(invalid()),
+            };
+            if let Some((_, _, Record::Entry(own))) =
+                found.iter().find(|(_, other, _)| *other == id)
+                && own.generation > entry.generation
+            {
+                entry = (**own).clone();
+            }
+            if entry.is_dir || entry.key != join_key(prefix, &entry.path) {
+                return Err(invalid());
+            }
+            let mut keys = entry.gone;
+            if (entry.remote || entry.base.is_some_and(|base| base.key == entry.key))
+                && !keys.contains(&entry.key)
+            {
+                keys.push(entry.key);
+            }
+            if !keys.iter().all(|key| key.starts_with(&dir_prefix(prefix))) {
+                return Err(invalid());
+            }
+            entry.apart.retain(|key| !claimed.contains(key));
+            keys.retain(|key| claimed.insert(key.clone()));
+            let tomb = TombstoneRecord {
+                id: id.clone(),
+                keys,
+                apart: entry.apart,
+            };
+            ignore_missing(fs::remove_file(self.data_path(&id)))?;
+            // Only write the tombstone after the live entries have claimed their keys.
+            markers.insert(id.clone());
+            found.retain(|(_, other, _)| *other != id);
+            found.push((OsString::from(id.as_str()), id, Record::Tombstone(tomb)));
+        }
+        Ok(markers)
     }
 
     /// Resolve moves before checking for duplicate names. A missing target
@@ -784,7 +939,7 @@ impl CacheDir {
                 continue;
             }
             // A damaged move must not destroy the only usable copy.
-            if let Err(why) = self.revive(entry, prefix, fold, &mut HashSet::new()) {
+            if let Err(why) = self.validate(entry, prefix) {
                 self.quarantine(name, Some(source_id), &why, live);
                 removed.insert(source_id.clone());
                 continue;
@@ -841,6 +996,34 @@ impl CacheDir {
         }
     }
 
+    // An older replacement can still own a target while a newer batch
+    // owns the data length. Only the winning record may resize the file.
+    fn validate(
+        &self,
+        entry: &EntryRecord,
+        prefix: &str,
+    ) -> Result<Option<(File, u64, u64)>, String> {
+        if entry.key != join_key(prefix, &entry.path) {
+            return Err("the key is not the path below the prefix".to_owned());
+        }
+        let Some(local) = &entry.local else {
+            return Ok(None);
+        };
+        let file = private_options()
+            .read(true)
+            .write(true)
+            .open(self.data_path(&entry.id))
+            .map_err(|e| format!("the data file cannot be opened: {e}"))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("the data file cannot be read: {e}"))?
+            .len();
+        if len < local.present.end() {
+            return Err("the data file is shorter than the ranges the record claims".to_owned());
+        }
+        Ok(Some((file, len, local.len)))
+    }
+
     /// Checks `entry` and, if it has local data, its data file, which is cut or
     /// grown to the length the record gives. Returns the data file with no
     /// descriptor open. `keys` collects the names the entries hold: their keys,
@@ -852,32 +1035,15 @@ impl CacheDir {
         fold: bool,
         keys: &mut HashSet<Slot>,
     ) -> Result<Option<DataFile>, String> {
-        if entry.key != join_key(prefix, &entry.path) {
-            return Err("the key is not the path below the prefix".to_owned());
-        }
         let name = slot(&entry.key, fold);
         if keys.contains(&name) {
             return Err("another record has the same name".to_owned());
         }
-        let data = match &entry.local {
+        let data = match self.validate(entry, prefix)? {
             None => None,
-            Some(local) => {
-                let file = private_options()
-                    .read(true)
-                    .write(true)
-                    .open(self.data_path(&entry.id))
-                    .map_err(|e| format!("the data file cannot be opened: {e}"))?;
-                let len = file
-                    .metadata()
-                    .map_err(|e| format!("the data file cannot be read: {e}"))?
-                    .len();
-                if len < local.present.end() {
-                    return Err(
-                        "the data file is shorter than the ranges the record claims".to_owned()
-                    );
-                }
-                if len != local.len {
-                    file.set_len(local.len)
+            Some((file, len, wanted)) => {
+                if len != wanted && wanted <= super::parts::MAX_OBJECT_SIZE {
+                    file.set_len(wanted)
                         .map_err(|e| format!("the data file cannot be resized: {e}"))?;
                 }
                 Some(DataFile::reserved(
@@ -973,10 +1139,6 @@ struct Adopted {
     /// The entries to bring back, with their records of their own to be
     /// written.
     entries: Vec<EntryRecord>,
-    /// The entries whose newest line has nothing left to do: such an entry is
-    /// not brought back, and its older record goes.
-    idle: Vec<RecordId>,
-    /// The ids of both. A record of one of these entries is outdated.
     replaced: HashSet<RecordId>,
 }
 
@@ -1026,21 +1188,15 @@ fn adopt(
             }
         }
     }
-    let mut replaced = HashSet::with_capacity(adopted.len());
-    let (mut entries, mut idle) = (Vec::new(), Vec::new());
-    for member in adopted {
-        replaced.insert(member.id.clone());
-        if member.has_work() {
-            entries.push(member);
-        } else {
-            idle.push(member.id);
-        }
-    }
+    // Even an idle member must outlive every older batch that lists it.
     Adopted {
-        entries,
-        idle,
-        replaced,
+        replaced: adopted.iter().map(|member| member.id.clone()).collect(),
+        entries: adopted,
     }
+}
+
+fn deleted_id(name: &OsStr) -> Option<RecordId> {
+    RecordId::parse(name.to_str()?.strip_suffix(".deleted")?)
 }
 
 fn list_names(dir: &Path) -> io::Result<Vec<OsString>> {
@@ -1159,7 +1315,7 @@ mod tests {
             upload_id: None,
             upload_key: None,
             failed: false,
-            meta_pending: false,
+            meta_pending: local.is_none(),
             marker_pending: false,
         }
     }
@@ -1214,6 +1370,38 @@ mod tests {
         }
         assert_eq!(mode(dir.data_path(&record.id)), 0o600);
         assert_eq!(mode(dir.record_path(&record.id)), 0o600);
+    }
+
+    #[test]
+    fn reclaim_uses_the_entry_record_after_the_batch_finishes() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let file = entry("doc", Some(3));
+        let batch = batch(&dir, vec![file.clone()]);
+        store(&dir, &file, Some(b"doc"));
+        dir.remove_record(&batch).unwrap();
+        let tomb = TombstoneRecord {
+            id: file.id.clone(),
+            keys: vec![file.key.clone()],
+            apart: Vec::new(),
+        };
+
+        // A failed data removal must put the entry back at its own name.
+        let data = dir.data_path(&file.id);
+        fs::remove_file(&data).unwrap();
+        fs::create_dir(&data).unwrap();
+        assert!(dir.reclaim(&tomb, Some(&batch)).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.record_path(&file.id)).unwrap(),
+            file.encode()
+        );
+        assert!(!dir.deleted_path(&file.id).exists());
+        fs::remove_dir(&data).unwrap();
+        fs::write(&data, b"doc").unwrap();
+        assert!(dir.reclaim(&tomb, Some(&batch)).unwrap().is_none());
+        assert!(!data.exists());
+        assert!(!dir.deleted_path(&file.id).exists());
+        assert_eq!(dir.recover("pre/fix", false).unwrap().tombstones, [tomb]);
     }
 
     #[cfg(unix)]
@@ -1391,6 +1579,23 @@ mod tests {
         dir.remove_record(&id).unwrap();
         dir.remove_record(&id).unwrap();
         assert!(names(&temp.path().join("records")).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_staging_cleans_up_on_failure_and_retry() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let id = new_id().unwrap();
+        let tmp = temp.path().join("tmp").join(id.as_str());
+        let backup = tmp.with_extension("previous");
+        fs::create_dir(dir.record_path(&id)).unwrap();
+        assert!(dir.install_move(&id, "move").is_err());
+        assert!(!tmp.exists());
+        fs::remove_dir(dir.record_path(&id)).unwrap();
+        fs::write(&backup, "stale").unwrap();
+        dir.install_move(&id, "move").unwrap();
+        assert!(names(&temp.path().join("tmp")).is_empty());
     }
 
     #[test]
@@ -2006,6 +2211,7 @@ mod tests {
             key: held.key.clone(),
             gone: Vec::new(),
             generation: away.generation + 1,
+            meta_pending: false,
             ..held.clone()
         };
         batch(&dir, vec![away.clone(), moved(&kept, "new/kept.txt")]);
@@ -2018,5 +2224,75 @@ mod tests {
         assert!(conflicts(temp.path()).is_empty());
         let again = dir.recover("pre/fix", false).unwrap();
         assert_eq!(keys_of(&again), keys_of(&recovered));
+    }
+
+    #[test]
+    fn recovery_retires_a_replacement_before_replaying_a_shared_delete() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let mut old = entry("doc", None);
+        old.gone.push("pre/fix/shared".into());
+        store(&dir, &old, None);
+        let mut other = entry("other", Some(3));
+        other.gone.clone_from(&old.gone);
+        store(&dir, &other, Some(b"old"));
+        let mut new = entry("doc", Some(3));
+        store(&dir, &new, Some(b"new"));
+        let target = TombstoneRecord {
+            id: old.id.clone(),
+            keys: old.gone,
+            apart: Vec::new(),
+        };
+        dir.hooks.disk_full.store(true, Ordering::SeqCst);
+        dir.hooks.record_write_skips.store(1, Ordering::SeqCst);
+        dir.hooks.record_writes.store(2, Ordering::SeqCst);
+        dir.replace(&mut new, &target).unwrap();
+        let delete = TombstoneRecord {
+            id: other.id.clone(),
+            keys: vec![other.key],
+            apart: Vec::new(),
+        };
+        assert!(dir.reclaim(&delete, None).unwrap().is_some());
+        drop(dir);
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let recovered = dir.recover("pre/fix", false).unwrap();
+        assert!(conflicts(temp.path()).is_empty());
+        assert_eq!(recovered.tombstones.len(), 2);
+        assert!(recovered.tombstones.contains(&target));
+        assert!(recovered.tombstones.contains(&delete));
+    }
+
+    fn recover_idle(own_record: bool) {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let mut idle = entry("base", None);
+        idle.meta_pending = false;
+        let older = batch(&dir, vec![entry("keep", None), moved(&idle, "stale")]);
+        idle.generation += 2;
+        if own_record {
+            store(&dir, &idle, None);
+        } else {
+            batch(&dir, vec![idle]);
+        }
+        dir.hooks.disk_full.store(true, Ordering::SeqCst);
+        dir.hooks.record_writes.store(usize::MAX, Ordering::SeqCst);
+        let recovered = dir.recover("pre/fix", false).unwrap();
+        assert!(dir.record_path(&older).exists());
+        drop(recovered);
+        drop(dir);
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let again = dir.recover("pre/fix", false).unwrap();
+        assert_eq!(keys_of(&again), ["pre/fix/keep"]);
+        assert!(conflicts(temp.path()).is_empty());
+    }
+
+    #[test]
+    fn recovery_preserves_idle_members_of_a_newer_batch() {
+        recover_idle(false);
+    }
+
+    #[test]
+    fn recovery_preserves_idle_records_over_a_pending_batch() {
+        recover_idle(true);
     }
 }

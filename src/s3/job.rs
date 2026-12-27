@@ -365,6 +365,13 @@ impl Job<'_> {
 
     async fn file(&self) -> Result<(), Halt> {
         if self.entry().state().pending_record.is_some() {
+            let key = {
+                let state = self.entry().state();
+                state.pending_variants.then(|| state.key.clone())
+            };
+            if let Some(key) = key {
+                self.settle_variants(&key).await?;
+            }
             return self.blocking(outcome::retry_record).await;
         }
         if self
@@ -499,9 +506,8 @@ impl Job<'_> {
         }
     }
 
-    /// Takes in the object the job stored at `key`, once the keys to delete
-    /// that differ from it in case only are settled. A job whose entry moved
-    /// to another key ends, but a confirmed self-copy updates its source.
+    /// Retain the confirmed object before updating deletion records. A
+    /// self-copy updates the source even if the entry moved meanwhile.
     async fn land(
         &self,
         generation: u64,
@@ -512,7 +518,7 @@ impl Job<'_> {
         #[cfg(test)]
         self.pause_or_stop(&self.shared.jobs.pause_stored).await?;
         self.remember(&key, &head);
-        self.settle_variants(&key).await?;
+        let stored = key.clone();
         let took = self
             .blocking(move |shared, entry| {
                 let took = outcome::landed(shared, entry, generation, &key, Arc::clone(&head))?;
@@ -523,20 +529,20 @@ impl Job<'_> {
             })
             .await?;
         if !took {
+            self.settle_variants(&stored).await?;
             return Err(Halt::Stopped);
+        }
+        if self.entry().state().pending_variants {
+            self.settle_variants(&stored).await?;
+            self.blocking(outcome::retry_record).await?;
         }
         Ok(())
     }
 
-    /// Settles the keys to delete that differ in case only from `key`, which
-    /// the entry has just stored, before the entry takes the object in. When
-    /// names match without regard to case there can be such keys, and a store
-    /// that ignores case holds one and `key` as one object, so deleting it
-    /// would delete the object just stored. A key that names the object at
-    /// `key` leaves the records of the keys to delete, without a delete. One
-    /// that names another object stays, and hides its own spelling only. The
-    /// job holds the slot of `key` to prevent deletion of the variants
-    /// meanwhile. The requests stop with the backend, not with the job.
+    /// A store that ignores case can return the object just written under
+    /// another spelling. Remove that spelling from the pending deletes.
+    /// Distinct objects stay queued for deletion under their exact names.
+    /// The comparison runs until the backend stops, even if the job stops.
     async fn settle_variants(&self, key: &str) -> Result<(), Halt> {
         let retry = Retry::until(&self.shared.jobs.stop);
         let found = self
@@ -1019,6 +1025,9 @@ impl Job<'_> {
     /// has new times or attributes, with the times and attributes the entry
     /// holds, and deletes the keys the directory owns to delete.
     async fn directory(&self) -> Result<(), Halt> {
+        if self.entry().state().pending_record.is_some() {
+            return self.blocking(outcome::retry_record).await;
+        }
         self.refresh().await?;
         let writes = {
             let state = self.entry().state();

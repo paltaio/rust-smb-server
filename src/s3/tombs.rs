@@ -469,9 +469,16 @@ pub(super) async fn delete(shared: Arc<Shared>, claim: Deleting) {
     }
     if let Some(local) = shared.local.clone() {
         let (shared, listed) = (Arc::clone(&shared), done.deleted.clone());
-        let dropped = spawn_blocking(move || shared.overlay.drop_tombs(&local, &listed))
-            .await
-            .unwrap_or_else(|e| Err(io::Error::other(e)));
+        let dropped = spawn_blocking(move || {
+            let tombs = shared.overlay.lock_tombs();
+            // A reclaim during the request leaves these keys for the next sweep.
+            if shared.overlay.has_pending_deletes() {
+                return Ok(());
+            }
+            shared.overlay.drop_tombs_held(&tombs, &local, &listed)
+        })
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)));
         if let Err(e) = dropped {
             warn!(error = %e, "the record of deleted keys could not be updated");
             let error = S3Error::Cache(Arc::new(e));

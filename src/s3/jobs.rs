@@ -394,6 +394,7 @@ async fn run_jobs(shared: Arc<Shared>) {
     let queue = shared.overlay.queue();
     let mut running: JoinSet<()> = JoinSet::new();
     let mut stops: HashMap<Id, (Stop, bool)> = HashMap::new();
+    let mut retry = Instant::now();
     // Listens from before the queue is read, so a push after the read ends
     // the wait below.
     let woken = queue.woken();
@@ -406,17 +407,29 @@ async fn run_jobs(shared: Arc<Shared>) {
         // One clock reading serves the claims and the wait, so a time that
         // passes between them is not missed.
         let now = Instant::now();
+        if !jobs.is_held()
+            && now >= retry
+            && shared.overlay.has_pending_deletes()
+            && let Some(cache) = shared.local.clone()
+        {
+            let overlay = Arc::clone(&shared.overlay);
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || overlay.retry_deletes(&cache)).await
+            {
+                error!(%error, "could not finish pending deletes");
+            }
+            retry = Instant::now() + job::FULL_DISK_REST;
+        }
         if may_start {
             start(&shared, &mut running, &mut stops, now);
         }
-        let due = if may_start {
-            [queue.next_due(), shared.overlay.tomb_next_due(now)]
+        let mut due = (!jobs.is_held() && shared.overlay.has_pending_deletes()).then_some(retry);
+        if may_start {
+            due = [queue.next_due(), shared.overlay.tomb_next_due(now), due]
                 .into_iter()
                 .flatten()
-                .min()
-        } else {
-            None
-        };
+                .min();
+        }
         tokio::select! {
             () = jobs.stop.stopped() => break,
             () = woken.as_mut() => woken.set(queue.woken()),
@@ -547,7 +560,7 @@ impl Shared {
                     Progress::Failed(failure) => return Err(failure),
                 }
             }
-            if !waiting {
+            if !waiting && !self.overlay.has_pending_deletes() {
                 return Ok(());
             }
             tokio::select! {

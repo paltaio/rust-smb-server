@@ -69,6 +69,7 @@ pub(super) fn fill(
             to_fill(&local.present, local.len, range),
         )
     };
+    let mut written = None;
     if let Some(data) = data
         && !pieces.is_empty()
     {
@@ -83,8 +84,8 @@ pub(super) fn fill(
                 .write_data(&file, bytes, piece.start)
                 .map_err(disk_error)
         });
-        cache.account(&held.claim, &file, len);
         result?;
+        written = Some(file);
     }
     let mut state = entry.state();
     let Some(local) = state
@@ -96,6 +97,11 @@ pub(super) fn fill(
     let grew = !pieces.is_empty();
     for piece in pieces {
         local.present.insert(piece);
+    }
+    let present = local.present.bytes();
+    drop(state);
+    if let Some(file) = written {
+        cache.account(&held.claim, &file, len, present);
     }
     Ok(grew)
 }
@@ -277,6 +283,7 @@ pub(super) fn landed(
 ) -> SmbResult<bool> {
     let _io = entry.lock_io();
     let _seal = entry.lock_seal();
+    let variants = !shared.overlay.variants(key, Some(entry)).is_empty();
     {
         let mut state = entry.state();
         state.attached()?;
@@ -294,14 +301,18 @@ pub(super) fn landed(
                 }
             }
         });
+        state.pending_variants = variants;
     }
-    update_record(shared, entry)?;
+    if !variants {
+        update_record(shared, entry)?;
+    }
     Ok(true)
 }
 
 pub(super) fn retry_record(shared: &Shared, entry: &Arc<Entry>) -> SmbResult<()> {
     let _io = entry.lock_io();
     let _seal = entry.lock_seal();
+    shared.overlay.variants_settled(entry);
     update_record(shared, entry)
 }
 
@@ -318,8 +329,17 @@ fn update_record(shared: &Shared, entry: &Arc<Entry>) -> SmbResult<()> {
     if update != RecordUpdate::Remove {
         return persist_held(shared, entry, true);
     }
+    let key = entry.state().key.clone();
+    let tombs = shared.overlay.lock_tombs();
+    shared
+        .overlay
+        .drop_tombs_held(&tombs, cache, &[key])
+        .map_err(disk_error)?;
     if let Some(id) = &id {
-        cache.remove_record(id).map_err(disk_error)?;
+        shared
+            .overlay
+            .remove_record(&tombs, cache, id)
+            .map_err(disk_error)?;
     }
     if let Some(id) = &id
         && let Err(e) = cache.remove_data(id)
@@ -351,7 +371,14 @@ fn rest(shared: &Shared, entry: &Arc<Entry>, gone: Option<Vec<String>>) -> SmbRe
     };
     if idle {
         // A batch that lists the entry must not bring back what it had.
-        drop_record(shared, cache, batch.as_ref(), id.as_ref(), recorded)?;
+        drop_record(
+            shared,
+            cache,
+            &shared.overlay.lock_tombs(),
+            batch.as_ref(),
+            id.as_ref(),
+            recorded,
+        )?;
         let mut state = entry.state();
         if let Some(gone) = gone {
             state.gone = gone;
@@ -504,6 +531,7 @@ pub(super) fn reconcile_copy(
         drop_record(
             shared,
             shared.local()?,
+            &shared.overlay.lock_tombs(),
             batch.as_ref(),
             id.as_ref(),
             recorded,
@@ -595,9 +623,16 @@ pub(super) fn conflict(
         state.attached()?;
         state.id.clone()
     };
-    let moved = id
-        .map(|id| cache.keep_conflict(&id).map_err(SmbError::Io))
-        .transpose()?;
+    let moved = if let Some(id) = id {
+        let tombs = shared.overlay.lock_tombs();
+        shared
+            .overlay
+            .before_remove(&tombs, cache, &id)
+            .map_err(disk_error)?;
+        Some(cache.keep_conflict(&id).map_err(SmbError::Io)?)
+    } else {
+        None
+    };
     {
         let mut state = entry.state();
         state.failure = Some(error);

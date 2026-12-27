@@ -668,7 +668,10 @@ mod tests {
 
         let root = scratch_dir();
         let cache = CacheDir::open(root.path(), "bucket").unwrap();
-        let id = Record::decode(CLEAN).unwrap().id().clone();
+        let Record::Entry(clean) = Record::decode(CLEAN).unwrap() else {
+            panic!("expected an entry");
+        };
+        let id = clean.id.clone();
         let path = root.path().join("records").join(id.as_str());
         std::fs::write(&path, CLEAN).unwrap();
         let recover = || {
@@ -676,7 +679,9 @@ mod tests {
             assert_eq!(recovered.entries.len(), 1);
             recovered.entries.pop().unwrap().0
         };
-        let mut record = recover();
+        assert!(cache.recover("", false).unwrap().entries.is_empty());
+        assert!(!path.exists());
+        let mut record = *clean;
         assert_eq!(record.key, "doc.txt");
         cache.write_record(&id, &record.encode()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), CLEAN);

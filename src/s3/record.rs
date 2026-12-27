@@ -943,6 +943,39 @@ mod tests {
     }
 
     #[test]
+    fn invalid_replacement_fields_are_refused() {
+        let mut file = entry();
+        let mut dir = dir_record();
+        let target = TombstoneRecord {
+            id: id(OTHER),
+            keys: vec!["old".into()],
+            apart: vec!["old".into()],
+        };
+        dir.replaces = Some(target.clone());
+        assert_eq!(fails_on(&dir.encode()), "replaces");
+        file.replaces = Some(target);
+        let text = file.encode();
+        let line = format!("replaces {OTHER}");
+        assert_eq!(
+            fails_on(&text.replace(&line, &format!("replaces {ID}"))),
+            "replaces"
+        );
+        assert_eq!(fails_on(&text.replace(&format!("{line}\n"), "")), "field");
+        assert_eq!(
+            fails_on(&text.replace("replaced-apart old", "replaced-apart other")),
+            "replaced-apart"
+        );
+        let batch = BatchRecord {
+            id: id(OTHER),
+            members: vec![file.clone()],
+        };
+        assert_eq!(fails_on(&batch.encode()), "member");
+        file.replaces.as_mut().unwrap().keys = vec![file.key.clone()];
+        file.replaces.as_mut().unwrap().apart.clear();
+        assert_eq!(fails_on(&file.encode()), "replaced-key");
+    }
+
+    #[test]
     fn a_batch_record_reads_back_as_written() {
         let mut listed = member(OTHER, "d/b%.txt");
         if let Some(base) = &mut listed.base {

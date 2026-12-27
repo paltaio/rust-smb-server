@@ -8,6 +8,7 @@ use std::ops::Range;
 pub(crate) struct RangeSet {
     /// Start to end, the end excluded.
     ranges: BTreeMap<u64, u64>,
+    bytes: u64,
 }
 
 impl RangeSet {
@@ -35,9 +36,11 @@ impl RangeSet {
             .collect();
         for next in absorbed {
             if let Some(next_end) = self.ranges.remove(&next) {
+                self.bytes -= next_end - next;
                 end = end.max(next_end);
             }
         }
+        self.bytes += end - start;
         self.ranges.insert(start, end);
     }
 
@@ -45,11 +48,14 @@ impl RangeSet {
     pub(crate) fn truncate(&mut self, len: u64) {
         let gone: Vec<u64> = self.ranges.range(len..).map(|(&start, _)| start).collect();
         for start in gone {
-            self.ranges.remove(&start);
+            if let Some(end) = self.ranges.remove(&start) {
+                self.bytes -= end - start;
+            }
         }
         if let Some((_, end)) = self.ranges.range_mut(..len).next_back()
             && *end > len
         {
+            self.bytes -= *end - len;
             *end = len;
         }
     }
@@ -62,6 +68,10 @@ impl RangeSet {
     /// One past the last byte held, 0 for an empty set.
     pub(crate) fn end(&self) -> u64 {
         self.ranges.values().next_back().copied().unwrap_or(0)
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// The ranges in order.
@@ -135,6 +145,10 @@ mod tests {
     }
 
     fn held(set: &RangeSet) -> Vec<Range<u64>> {
+        assert_eq!(
+            set.bytes(),
+            set.iter().map(|r| r.end - r.start).sum::<u64>()
+        );
         set.iter().collect()
     }
 
