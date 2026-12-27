@@ -404,17 +404,14 @@ impl Shared {
                         .failed
                         .extend(pending.drain(..).map(|key| (key, e.clone()))),
                     Ok(failures) => {
+                        let first = done.deleted.len();
                         let mut again = Vec::new();
                         for key in pending.drain(..) {
                             match failures.iter().find(|failure| failure.key == key) {
-                                None => {
-                                    self.deleted(&key);
-                                    done.deleted.push(key);
-                                }
+                                None => done.deleted.push(key),
                                 Some(failure) => {
                                     let error = S3Error::status(200, failure.code.as_deref(), None);
                                     if error.is_no_such_key() || is_marker_kept(&key, &error) {
-                                        self.deleted(&key);
                                         done.deleted.push(key);
                                     } else if error.is_transient() {
                                         again.push(key);
@@ -424,6 +421,7 @@ impl Shared {
                                 }
                             }
                         }
+                        self.cache().deleted_files(&done.deleted[first..]);
                         pending = again;
                     }
                 }

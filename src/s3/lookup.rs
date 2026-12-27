@@ -1,6 +1,5 @@
 //! What a path names in the store, and the entries of a directory.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::time::Instant;
@@ -123,17 +122,7 @@ impl Shared {
                 kind,
             },
         );
-        let mut above = dir;
-        while above.len() > self.prefix.len() {
-            cache.add_row(
-                parent_key(above),
-                Row {
-                    name: last_name(above).to_owned(),
-                    kind: RowKind::Dir,
-                },
-            );
-            above = parent_key(above);
-        }
+        cache.add_ancestors(dir, &self.prefix);
     }
 
     /// Resolves `path`, as far as the bucket and the cache tell. Fails with
@@ -672,8 +661,7 @@ impl Shared {
         retry: &Retry,
     ) -> SmbResult<()> {
         let mut distinct = Vec::new();
-        let mut names = None;
-        for row in &listing.rows {
+        for row in listing.rows() {
             let mut key = join_key(dir, &row.name);
             if row.is_dir() {
                 key.push('/');
@@ -681,16 +669,11 @@ impl Shared {
             for (variant, owner) in self.overlay.variants(&key, None) {
                 // The same listing can prove distinctness without a HEAD
                 // for each twin. Ancestor differences need a separate probe.
-                let names = names.get_or_insert_with(|| {
-                    listing
-                        .rows
-                        .iter()
-                        .map(|row| (row.name.as_str(), row.is_dir()))
-                        .collect::<HashSet<_>>()
-                });
                 let other = variant.trim_end_matches('/');
-                let both =
-                    parent_key(other) == dir && names.contains(&(last_name(other), row.is_dir()));
+                let both = parent_key(other) == dir
+                    && listing
+                        .find_exact(last_name(other))
+                        .is_some_and(|other| other.is_dir() == row.is_dir());
                 if both
                     || self
                         .one_object(&variant, &key, retry)
@@ -744,11 +727,8 @@ impl Shared {
                 break;
             }
         }
-        let rows = self.cache().keep_read(
-            read.id,
-            builder.finish().unwrap_or_default(),
-            Instant::now(),
-        );
+        let listing = builder.finish().unwrap_or_default();
+        let rows = self.cache().keep_read(read.id, listing, Instant::now());
         Ok(Listed { rows, read })
     }
 

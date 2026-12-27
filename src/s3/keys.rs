@@ -1,7 +1,7 @@
 //! Object keys, and the directory listings built from the keys of a store.
 
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::error::{SmbError, SmbResult};
@@ -114,11 +114,6 @@ impl Row {
     pub(super) fn is_dir(&self) -> bool {
         matches!(self.kind, RowKind::Dir)
     }
-
-    /// The bytes of the key the row stands for, relative to its directory.
-    fn key_bytes(&self) -> impl Iterator<Item = u8> + '_ {
-        self.name.bytes().chain(self.is_dir().then_some(b'/'))
-    }
 }
 
 /// A change the backend made to the row of a name.
@@ -131,119 +126,90 @@ pub(super) enum RowEdit {
     Take { dir: bool },
 }
 
-impl RowEdit {
-    /// The row a name has once `edits` are made to `row`, oldest first.
-    fn apply(edits: &[RowEdit], row: Option<Row>) -> Option<Row> {
-        edits.iter().fold(row, |row, edit| match edit {
-            RowEdit::Put(put) => Some(put.clone()),
-            RowEdit::Take { dir } => row.filter(|held| held.is_dir() != *dir),
-        })
-    }
-}
-
-/// All the entries of one directory.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// Both indexes order rows by the relative object key, including the
+/// trailing slash of a directory. Snapshots share the keys and rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DirListing {
-    /// In the order of the keys they stand for.
-    pub(super) rows: Vec<Row>,
+    entries: BTreeMap<Arc<str>, Arc<Row>>,
+    folded: BTreeMap<(String, Arc<str>), Arc<Row>>,
 }
 
 impl DirListing {
-    /// The listing with `row` added, in place of a row of the same name.
-    pub(super) fn with_row(&self, row: Row) -> DirListing {
-        let mut rows: Vec<Row> = self
-            .rows
-            .iter()
-            .filter(|held| held.name != row.name)
-            .cloned()
-            .collect();
-        rows.push(row);
-        rows.sort_by(by_key);
-        DirListing { rows }
+    pub(super) fn rows(&self) -> impl ExactSizeIterator<Item = &Row> {
+        self.entries.values().map(Arc::as_ref)
     }
 
-    /// The listing with each name in `edits` given the row its changes leave,
-    /// oldest first, or none.
-    pub(super) fn edited(self, mut edits: HashMap<String, Vec<RowEdit>>) -> DirListing {
-        let mut rows: Vec<Row> = Vec::with_capacity(self.rows.len());
-        for row in self.rows {
-            match edits.remove(&row.name) {
-                Some(made) => rows.extend(RowEdit::apply(&made, Some(row))),
-                None => rows.push(row),
-            }
-        }
-        rows.extend(
-            edits
-                .into_values()
-                .filter_map(|made| RowEdit::apply(&made, None)),
+    pub(super) fn put(&mut self, row: Row) {
+        let key: Arc<str> = if row.is_dir() {
+            dir_prefix(&row.name).into()
+        } else {
+            row.name.as_str().into()
+        };
+        self.remove(&row.name, !row.is_dir());
+        let row = Arc::new(row);
+        self.folded.insert(
+            (row.name.to_lowercase(), Arc::clone(&key)),
+            Arc::clone(&row),
         );
-        rows.sort_by(by_key);
-        DirListing { rows }
+        self.entries.insert(key, row);
     }
 
-    /// The listing without the directory row named `name`, or without the file
-    /// row if `dir` is not set.
-    pub(super) fn without_row(&self, name: &str, dir: bool) -> DirListing {
-        DirListing {
-            rows: self
-                .rows
-                .iter()
-                .filter(|held| held.name != name || held.is_dir() != dir)
-                .cloned()
-                .collect(),
+    pub(super) fn remove(&mut self, name: &str, dir: bool) {
+        let marker;
+        let key = if dir {
+            marker = dir_prefix(name);
+            marker.as_str()
+        } else {
+            name
+        };
+        if let Some((key, _)) = self.entries.remove_entry(key) {
+            self.folded.remove(&(name.to_lowercase(), key));
         }
     }
 
-    /// The row named exactly `name`.
     pub(super) fn find_exact(&self, name: &str) -> Option<&Row> {
-        self.rows.iter().find(|row| row.name == name)
+        self.entries
+            .get(name)
+            .or_else(|| self.entries.get(dir_prefix(name).as_str()))
+            .map(Arc::as_ref)
+    }
+
+    fn spellings(&self, name: &str) -> impl Iterator<Item = &Row> {
+        let folded = name.to_lowercase();
+        self.folded
+            .range((folded.clone(), Arc::from(""))..)
+            .take_while(move |((lower, _), _)| *lower == folded)
+            .map(|(_, row)| row.as_ref())
     }
 
     /// Whether a directory row, or a file row if `dir` is not set, has a name
     /// that differs from `name` in case only and none is named `name`.
     pub(super) fn has_other_spelling_only(&self, name: &str, dir: bool) -> bool {
-        let folded = name.to_lowercase();
-        let mut other = false;
-        for row in self.rows.iter().filter(|row| row.is_dir() == dir) {
-            if row.name == name {
-                return false;
-            }
-            other |= folds_to(&row.name, &folded);
-        }
-        other
+        self.find_exact(name).is_none_or(|row| row.is_dir() != dir)
+            && self.spellings(name).any(|row| row.is_dir() == dir)
     }
 
-    /// Whether a row has a name that differs from `name` in case only.
     pub(super) fn has_other_spelling(&self, name: &str) -> bool {
-        let folded = name.to_lowercase();
-        self.rows
-            .iter()
-            .any(|row| row.name != name && folds_to(&row.name, &folded))
+        self.spellings(name).any(|row| row.name != name)
     }
 
     /// The exact match among the wanted rows, or the first other spelling
     /// in key order.
     pub(super) fn find_folded(&self, name: &str, wanted: impl Fn(&Row) -> bool) -> Option<&Row> {
-        if let Some(row) = self.find_exact(name).filter(|row| wanted(row)) {
-            return Some(row);
-        }
-        let folded = name.to_lowercase();
-        self.rows
-            .iter()
-            .find(|row| row.name != name && folds_to(&row.name, &folded) && wanted(row))
+        self.find_exact(name).filter(|row| wanted(row)).or_else(|| {
+            self.spellings(name)
+                .find(|row| row.name != name && wanted(row))
+        })
     }
 }
 
-/// Whether `name` is `folded` once lowercased. `folded` is already lowercase.
-fn folds_to(name: &str, folded: &str) -> bool {
-    if name.is_ascii() {
-        name.len() == folded.len()
-            && name
-                .bytes()
-                .zip(folded.bytes())
-                .all(|(a, b)| a.to_ascii_lowercase() == b)
-    } else {
-        name.to_lowercase() == folded
+impl FromIterator<Row> for DirListing {
+    fn from_iter<T: IntoIterator<Item = Row>>(rows: T) -> Self {
+        let mut listing = Self::default();
+        for row in rows {
+            listing.put(row);
+        }
+        listing
     }
 }
 
@@ -314,20 +280,9 @@ impl ListingBuilder {
         if !any {
             return None;
         }
-        let dir_names: HashSet<&str> = dirs.iter().map(|row| row.name.as_str()).collect();
-        let mut rows: Vec<Row> = files
-            .into_iter()
-            .filter(|row| !dir_names.contains(row.name.as_str()))
-            .collect();
-        rows.extend(dirs);
-        rows.sort_by(by_key);
-        rows.dedup_by(|a, b| a.name == b.name && a.is_dir() == b.is_dir());
-        Some(DirListing { rows })
+        // Keep the first object when pages overlap. A prefix wins over a file.
+        Some(files.into_iter().rev().chain(dirs).collect())
     }
-}
-
-fn by_key(a: &Row, b: &Row) -> Ordering {
-    a.key_bytes().cmp(b.key_bytes())
 }
 
 #[cfg(test)]
@@ -368,8 +323,7 @@ mod tests {
 
     fn names(listing: &DirListing) -> Vec<(&str, bool)> {
         listing
-            .rows
-            .iter()
+            .rows()
             .map(|row| (row.name.as_str(), row.is_dir()))
             .collect()
     }
@@ -487,14 +441,15 @@ mod tests {
                 })
             },
         };
-        let added = base.with_row(row("a", true));
+        let mut added = base.clone();
+        added.put(row("a", true));
         assert_eq!(
             names(&added),
             [("a.txt", false), ("a", true), ("a0", false), ("b", true)]
         );
-        let replaced = added.with_row(row("b", false));
+        added.put(row("b", false));
         assert_eq!(
-            names(&replaced),
+            names(&added),
             [("a.txt", false), ("a", true), ("a0", false), ("b", false)]
         );
         assert_eq!(names(&base).len(), 3, "the original is not changed");
@@ -535,7 +490,7 @@ mod tests {
     #[test]
     fn the_marker_is_not_a_row_and_shows_that_the_directory_exists() {
         let marker = built("d/", &[page(&["d/"], &[])]).unwrap();
-        assert!(marker.rows.is_empty());
+        assert_eq!(marker.rows().len(), 0);
         assert!(built("d/", &[page(&[], &[])]).is_none());
         assert!(built("d/", &[]).is_none());
     }
@@ -571,7 +526,7 @@ mod tests {
     #[test]
     fn a_directory_of_unlistable_keys_exists_with_no_rows() {
         let junk = built("d/", &[page(&["d//x", "d/bad:name"], &["d/a//"])]).unwrap();
-        assert!(junk.rows.is_empty());
+        assert_eq!(junk.rows().len(), 0);
     }
 
     #[test]
@@ -676,7 +631,10 @@ mod tests {
     fn folding_uses_unicode_lowercase() {
         let listing = listing(
             "",
-            &[page(&["\u{c9}t\u{e9}", "stra\u{df}e", "\u{3a3}"], &[])],
+            &[page(
+                &["\u{c9}t\u{e9}", "stra\u{df}e", "\u{3a3}", "\u{39f}\u{3a3}"],
+                &[],
+            )],
         );
         let found = |name| {
             listing
@@ -686,10 +644,6 @@ mod tests {
         assert_eq!(found("\u{e9}T\u{c9}"), Some("\u{c9}t\u{e9}"));
         assert_eq!(found("STRA\u{df}E"), Some("stra\u{df}e"));
         assert_eq!(found("\u{3c3}"), Some("\u{3a3}"));
-        assert!(folds_to("ABC", "abc"));
-        assert!(!folds_to("ABC", "abd"));
-        assert!(!folds_to("AB", "abc"));
-        assert!(!folds_to("ab", "\u{e0}b"));
-        assert!(folds_to("\u{39f}\u{3a3}", "\u{3bf}\u{3c2}"));
+        assert_eq!(found("\u{3bf}\u{3c2}"), Some("\u{39f}\u{3a3}"));
     }
 }

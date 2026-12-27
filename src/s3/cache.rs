@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 use super::backend::Shared;
-use super::keys::{DirListing, FileStamp, Row, RowEdit, Slot, last_name, slot};
+use super::keys::{DirListing, FileStamp, Row, RowEdit, Slot, last_name, parent_key, slot};
 use super::object::ObjectHead;
 
 /// Most keys the cache remembers a lookup of.
@@ -98,28 +98,26 @@ impl<V> Lru<V> {
         }
     }
 
-    fn remove(&mut self, key: &str) {
-        if !self.take(key) || !self.fold {
-            return;
-        }
-        let name = slot(key, true);
-        if let Some(held) = self.spellings.get_mut(&name) {
-            held.retain(|spelling| spelling != key);
-            if held.is_empty() {
-                self.spellings.remove(&name);
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let value = self.take(key)?;
+        if self.fold {
+            let name = slot(key, true);
+            if let Some(held) = self.spellings.get_mut(&name) {
+                held.retain(|spelling| spelling != key);
+                if held.is_empty() {
+                    self.spellings.remove(&name);
+                }
             }
         }
+        Some(value)
     }
 
-    /// Takes the entry of `key` out of the entries and the order, and returns
-    /// whether there was one. The spellings still list the key.
-    fn take(&mut self, key: &str) -> bool {
-        let Some(entry) = self.entries.remove(key) else {
-            return false;
-        };
+    /// Removes the entry and its weight. The spellings still list the key.
+    fn take(&mut self, key: &str) -> Option<V> {
+        let entry = self.entries.remove(key)?;
         self.order.remove(&entry.tick);
         self.weight -= entry.weight;
-        true
+        Some(entry.value)
     }
 
     /// Drops the entries of the spellings of `key` other than `key`.
@@ -128,6 +126,13 @@ impl<V> Lru<V> {
             return;
         }
         let name = slot(key, true);
+        if self
+            .spellings
+            .get(&name)
+            .is_some_and(|held| held.len() == 1 && held[0] == key)
+        {
+            return;
+        }
         let Some(held) = self.spellings.remove(&name) else {
             return;
         };
@@ -174,7 +179,6 @@ impl<V> Lru<V> {
         }
     }
 
-    #[cfg(test)]
     fn peek(&self, key: &str) -> Option<&V> {
         self.entries.get(key).map(|entry| &entry.value)
     }
@@ -449,15 +453,37 @@ impl MetaCache {
     pub(super) fn add_row(&mut self, dir: &str, row: Row) {
         self.rows_changed(dir, Some(Change::Put(&row)));
         self.listings.remove_others(dir);
-        let Some(learned) = self.listings.get(dir) else {
+        let Some(held) = self.listings.peek(dir) else {
             return;
         };
-        let (at, listing) = (learned.at, Arc::clone(&learned.value));
-        if self.fold && listing.has_other_spelling(&row.name) {
+        if self.fold && held.value.has_other_spelling(&row.name) {
             self.listings.remove(dir);
             return;
         }
-        self.put_listing(dir, Arc::new(listing.with_row(row)), at);
+        if held.value.find_exact(&row.name) == Some(&row) {
+            return;
+        }
+        let mut learned = self
+            .listings
+            .remove(dir)
+            .expect("the listing was just checked");
+        Arc::make_mut(&mut learned.value).put(row);
+        self.put_listing(dir, learned.value, learned.at);
+    }
+
+    pub(super) fn add_ancestors(&mut self, mut dir: &str, prefix: &str) {
+        while dir.len() > prefix.len() {
+            let parent = parent_key(dir);
+            let name = last_name(dir);
+            self.add_row(
+                parent,
+                Row {
+                    name: name.to_owned(),
+                    kind: super::keys::RowKind::Dir,
+                },
+            );
+            dir = parent;
+        }
     }
 
     /// Drops what is known of the object at `key`, which the backend
@@ -466,37 +492,63 @@ impl MetaCache {
     /// listing whose row for the object is spelled in another case than `key`.
     /// The reads of that listing that are under way take in the change.
     pub(super) fn deleted_file(&mut self, key: &str, dir: &str) {
-        self.deleted_row(key, dir, false);
+        self.deleted_rows(dir, &[(key, false)]);
     }
 
     /// [`deleted_file`](Self::deleted_file) for the marker object of the
     /// directory `key`, whose key has no trailing `/` here. Only the directory
     /// row goes: a file of the same name keeps its row.
     pub(super) fn deleted_dir(&mut self, key: &str, dir: &str) {
-        self.deleted_row(key, dir, true);
+        self.deleted_rows(dir, &[(key, true)]);
     }
 
-    fn deleted_row(&mut self, key: &str, dir: &str, is_dir: bool) {
-        self.changed(key);
-        let name = last_name(key);
-        self.keys.remove_spellings_unless(key, |learned| {
-            if is_dir {
-                matches!(learned.value, Known::File(_))
-            } else {
-                matches!(learned.value, Known::Dir(_))
-            }
-        });
-        self.rows_changed(dir, Some(Change::Take(name, is_dir)));
+    pub(super) fn deleted_files(&mut self, keys: &[String]) {
+        let mut parents = BTreeMap::<&str, Vec<(&str, bool)>>::new();
+        for key in keys {
+            let (key, marker) = match key.strip_suffix('/') {
+                Some(dir) => (dir, true),
+                None => (key.as_str(), false),
+            };
+            parents
+                .entry(parent_key(key))
+                .or_default()
+                .push((key, marker));
+        }
+        for (dir, rows) in parents {
+            self.deleted_rows(dir, &rows);
+        }
+    }
+
+    fn deleted_rows(&mut self, dir: &str, rows: &[(&str, bool)]) {
+        for &(key, is_dir) in rows {
+            self.changed(key);
+            self.keys.remove_spellings_unless(key, |learned| {
+                if is_dir {
+                    matches!(learned.value, Known::File(_))
+                } else {
+                    matches!(learned.value, Known::Dir(_))
+                }
+            });
+            self.rows_changed(dir, Some(Change::Take(last_name(key), is_dir)));
+        }
         self.listings.remove_others(dir);
-        let Some(learned) = self.listings.get(dir) else {
+        let Some(mut learned) = self.listings.remove(dir) else {
             return;
         };
-        let (at, listing) = (learned.at, Arc::clone(&learned.value));
-        if self.fold && listing.has_other_spelling_only(name, is_dir) {
-            self.listings.remove(dir);
-            return;
+        for &(key, is_dir) in rows {
+            let name = last_name(key);
+            if self.fold && learned.value.has_other_spelling_only(name, is_dir) {
+                return;
+            }
+            if learned
+                .value
+                .find_exact(name)
+                .is_some_and(|row| row.is_dir() == is_dir)
+            {
+                Arc::make_mut(&mut learned.value).remove(name, is_dir);
+            }
         }
-        self.put_listing(dir, Arc::new(listing.without_row(name, is_dir)), at);
+        self.put_listing(dir, learned.value, learned.at);
     }
 
     /// Tells the reads of the listing of `dir` that are under way that the
@@ -583,7 +635,7 @@ impl MetaCache {
     }
 
     pub(super) fn put_listing(&mut self, dir: &str, listing: Arc<DirListing>, now: Instant) {
-        let weight = listing.rows.len().max(1);
+        let weight = listing.rows().len().max(1);
         self.listings.insert(
             dir,
             Learned {
@@ -599,47 +651,34 @@ impl MetaCache {
 /// changed name has another spelling in the listing or among the changes, the
 /// store may hold both as one object: the listing is returned as it was.
 fn replay(
-    listing: DirListing,
+    mut listing: DirListing,
     changes: Vec<(String, RowEdit)>,
     fold: bool,
 ) -> Result<DirListing, DirListing> {
     if changes.is_empty() {
         return Ok(listing);
     }
-    let mut edits: HashMap<String, Vec<RowEdit>> = HashMap::new();
-    for (name, edit) in changes {
-        edits.entry(name).or_default().push(edit);
-    }
-    if fold && folds_apart(&listing, &edits) {
+    if fold && folds_apart(&listing, &changes) {
         return Err(listing);
     }
-    Ok(listing.edited(edits))
+    for (name, change) in changes {
+        match change {
+            RowEdit::Put(row) => listing.put(row),
+            RowEdit::Take { dir } => listing.remove(&name, dir),
+        }
+    }
+    Ok(listing)
 }
 
 /// Whether a changed name has another spelling among the rows of `listing` or
 /// the changed names.
-fn folds_apart(listing: &DirListing, changed: &HashMap<String, Vec<RowEdit>>) -> bool {
-    let mut folded: HashMap<String, &str> = HashMap::with_capacity(changed.len());
-    for name in changed.keys() {
-        if folded.insert(name.to_lowercase(), name).is_some() {
-            return true;
-        }
-    }
-    // The rows are checked with the cache lock held: one buffer holds each
-    // ASCII name in lowercase in turn.
-    let mut lower = String::new();
-    listing.rows.iter().any(|row| {
-        let owned;
-        let key = if row.name.is_ascii() {
-            lower.clear();
-            lower.push_str(&row.name);
-            lower.make_ascii_lowercase();
-            lower.as_str()
-        } else {
-            owned = row.name.to_lowercase();
-            owned.as_str()
-        };
-        folded.get(key).is_some_and(|name| *name != row.name)
+fn folds_apart(listing: &DirListing, changed: &[(String, RowEdit)]) -> bool {
+    let mut folded = HashMap::with_capacity(changed.len());
+    changed.iter().any(|(name, _)| {
+        folded
+            .insert(name.to_lowercase(), name)
+            .is_some_and(|other| other != name)
+            || listing.has_other_spelling(name)
     })
 }
 
@@ -747,14 +786,14 @@ mod tests {
     }
 
     fn listing(rows: usize) -> Arc<DirListing> {
-        Arc::new(DirListing {
-            rows: (0..rows)
+        Arc::new(
+            (0..rows)
                 .map(|n| Row {
                     name: n.to_string(),
                     kind: RowKind::Dir,
                 })
                 .collect(),
-        })
+        )
     }
 
     fn file_row(name: &str) -> Row {
@@ -765,14 +804,12 @@ mod tests {
     }
 
     fn named(names: &[&str]) -> Arc<DirListing> {
-        Arc::new(DirListing {
-            rows: names.iter().map(|name| file_row(name)).collect(),
-        })
+        Arc::new(read_of(names))
     }
 
     fn row_names(cache: &mut MetaCache, dir: &str, now: Instant) -> Option<Vec<String>> {
         let listing = cache.listing(dir, now)?;
-        Some(listing.rows.iter().map(|row| row.name.clone()).collect())
+        Some(listing.rows().map(|row| row.name.clone()).collect())
     }
 
     fn is_file(known: Option<Known>) -> bool {
@@ -791,7 +828,7 @@ mod tests {
         };
         cache.add_row("d", row.clone());
         cache.add_row("absent", row);
-        assert_eq!(cache.listing("d", start).unwrap().rows.len(), 3);
+        assert_eq!(cache.listing("d", start).unwrap().rows().len(), 3);
         assert!(cache.listing("absent", start).is_none());
         assert!(cache.listing("d", start + ttl).is_none());
     }
@@ -1059,7 +1096,106 @@ mod tests {
     }
 
     fn rows_of(rows: Vec<Row>) -> Arc<DirListing> {
-        Arc::new(DirListing { rows })
+        Arc::new(rows.into_iter().collect())
+    }
+
+    #[test]
+    fn indexed_lookup_and_batch_delete_budget() {
+        let now = Instant::now();
+        let mut cache = MetaCache::new(Duration::from_secs(60), true);
+        let dirs = ["top/a", "top/b", "top/c", "top/d"];
+        cache.put_listing("", rows_of(vec![dir_row("top")]), now);
+        cache.put_listing(
+            "top",
+            rows_of(dirs.iter().map(|d| dir_row(last_name(d))).collect()),
+            now,
+        );
+        let root = cache.listing("", now).unwrap();
+        let top = cache.listing("top", now).unwrap();
+        for dir in dirs {
+            let mut rows = vec![file_row("DATA"), file_row("Data"), file_row("data")];
+            rows.extend((0..3997).map(|i| file_row(&format!("file{i:04}"))));
+            cache.put_listing(dir, rows_of(rows), now);
+        }
+        {
+            let listing = cache.listing(dirs[0], now).unwrap();
+            let visible = |row: &Row| row.name != "DATA";
+            assert_eq!(listing.find_folded("data", visible).unwrap().name, "data");
+            assert_eq!(listing.find_folded("DATA", visible).unwrap().name, "Data");
+            assert_eq!(listing.find_folded("DaTa", visible).unwrap().name, "Data");
+            assert_eq!(listing.find_folded("DaTa", |_| true).unwrap().name, "DATA");
+        }
+        let start = std::time::Instant::now();
+        for i in 0..4000 {
+            let listing = cache.listing(dirs[0], now).unwrap();
+            assert!(
+                listing
+                    .find_folded(&format!("FILE{i:04}x"), |_| true)
+                    .is_none()
+            );
+        }
+        let misses = start.elapsed();
+        let keys: Vec<_> = (0..250)
+            .flat_map(|i| dirs.map(|dir| format!("{dir}/file{i:04}")))
+            .collect();
+        let before = cache.listings.next_tick;
+        let start = std::time::Instant::now();
+        cache.deleted_files(&keys);
+        let deletes = start.elapsed();
+        let updates = cache.listings.next_tick - before;
+        eprintln!("4000 misses {misses:?}, 1000 deletes {deletes:?}, {updates} parent updates");
+        for dir in dirs {
+            let listing = cache.listing(dir, now).unwrap();
+            for i in 0..250 {
+                assert!(listing.find_exact(&format!("file{i:04}")).is_none());
+                assert!(
+                    listing
+                        .find_folded(&format!("FILE{i:04}"), |_| true)
+                        .is_none()
+                );
+            }
+            assert!(listing.find_exact("file0250").is_some());
+            assert_eq!(
+                listing.find_folded("FILE3996", |_| true).unwrap().name,
+                "file3996"
+            );
+        }
+        assert_eq!(cache.listings.weight, 15005);
+        let before = cache.listings.next_tick;
+        cache.add_ancestors(dirs[0], "");
+        assert_eq!(cache.listings.next_tick, before);
+        assert!(Arc::ptr_eq(&root, &cache.listing("", now).unwrap()));
+        assert!(Arc::ptr_eq(&top, &cache.listing("top", now).unwrap()));
+        #[cfg(debug_assertions)]
+        assert!(misses < Duration::from_secs(2), "{misses:?}");
+        #[cfg(not(debug_assertions))]
+        assert!(misses < Duration::from_millis(20), "{misses:?}");
+        assert_eq!(updates, dirs.len() as u64);
+    }
+
+    #[test]
+    fn a_batch_keeps_snapshots_and_replays_file_and_marker_deletes() {
+        let now = Instant::now();
+        let mut cache = MetaCache::with_limits(Duration::from_secs(30), true, 4, 4);
+        let original = rows_of(vec![file_row("A"), file_row("a"), dir_row("sub")]);
+        cache.put_listing("d", Arc::clone(&original), now);
+        cache.put_listing("e", named(&["x"]), now);
+        let read = begin(&mut cache, "f");
+        cache.deleted_files(&["d/A".into(), "f/v".into(), "d/sub/".into(), "f/sub/".into()]);
+        assert_eq!(names_of(&original), ["A", "a", "sub"]);
+        let listing = cache.listing("d", now).unwrap();
+        assert_eq!(names_of(&listing), ["a"]);
+        assert_eq!(listing.find_folded("A", |_| true).unwrap().name, "a");
+        let store = [file_row("v"), dir_row("sub"), file_row("x")]
+            .into_iter()
+            .collect();
+        assert_eq!(names_of(&cache.keep_read(read, store, now)), ["x"]);
+        assert_eq!(cache.listings.weight, 3);
+        cache.add_row("d", file_row("b"));
+        cache.add_row("d", file_row("c"));
+        assert_eq!(cache.listings.weight, 4);
+        assert!(cache.listing("e", now).is_none());
+        assert_eq!(names_of(&listing), ["a"]);
     }
 
     #[test]
@@ -1137,12 +1273,9 @@ mod tests {
         let mut cache = MetaCache::new(Duration::from_secs(30), fold);
         let read = begin(&mut cache, "");
         change(&mut cache);
-        let listing = DirListing {
-            rows: vec![dir_row("d"), file_row("x")],
-        };
+        let listing = [dir_row("d"), file_row("x")].into_iter().collect();
         let kept = cache.keep_read(read, listing, Instant::now());
-        kept.rows
-            .iter()
+        kept.rows()
             .map(|row| (row.name.clone(), row.is_dir()))
             .collect()
     }
@@ -1248,13 +1381,11 @@ mod tests {
     }
 
     fn names_of(listing: &DirListing) -> Vec<&str> {
-        listing.rows.iter().map(|row| row.name.as_str()).collect()
+        listing.rows().map(|row| row.name.as_str()).collect()
     }
 
     fn read_of(names: &[&str]) -> DirListing {
-        DirListing {
-            rows: names.iter().map(|name| file_row(name)).collect(),
-        }
+        names.iter().map(|name| file_row(name)).collect()
     }
 
     fn sized_row(name: &str, size: u64) -> Row {
@@ -1277,7 +1408,7 @@ mod tests {
         cache.deleted_file("other/y", "other");
         assert!(!cache.read_changed(read));
         let listing = cache.keep_read(read, read_of(&["a", "b"]), now);
-        assert_eq!(listing.rows.len(), 2);
+        assert_eq!(listing.rows().len(), 2);
         assert_eq!(
             row_names(&mut cache, "d", now),
             Some(vec!["a".to_owned(), "b".to_owned()])
@@ -1309,12 +1440,13 @@ mod tests {
         let mut cache = MetaCache::new(Duration::from_secs(30), false);
         let read = begin(&mut cache, "d");
         cache.add_row("d", sized_row("a", 9));
-        let held = DirListing {
-            rows: vec![sized_row("a", 1), sized_row("b", 1)],
-        };
+        let held = [sized_row("a", 1), sized_row("b", 1)].into_iter().collect();
         let listing = cache.keep_read(read, held, now);
-        assert_eq!(listing.rows, [sized_row("a", 9), sized_row("b", 1)]);
-        assert_eq!(cache.listing("d", now).unwrap().rows, listing.rows);
+        assert_eq!(
+            listing.rows().cloned().collect::<Vec<_>>(),
+            [sized_row("a", 9), sized_row("b", 1)]
+        );
+        assert_eq!(cache.listing("d", now).unwrap(), listing);
     }
 
     #[test]
@@ -1360,7 +1492,10 @@ mod tests {
         cache.deleted_file("d/c", "d");
         cache.add_row("d", sized_row("c", 5));
         let listing = cache.keep_read(read, read_of(&["b", "c"]), now);
-        assert_eq!(listing.rows, [file_row("b"), sized_row("c", 5)]);
+        assert_eq!(
+            listing.rows().cloned().collect::<Vec<_>>(),
+            [file_row("b"), sized_row("c", 5)]
+        );
     }
 
     #[test]
@@ -1460,7 +1595,7 @@ mod tests {
             cache.add_row("d", file_row(&format!("n{n}")));
         }
         let listing = cache.keep_read(read, read_of(&["a"]), now);
-        assert_eq!(listing.rows.len(), MAX_READ_CHANGES + 1);
+        assert_eq!(listing.rows().len(), MAX_READ_CHANGES + 1);
         assert!(cache.listing("d", now).is_some());
     }
 
@@ -1539,7 +1674,7 @@ mod tests {
             }
             let listed = read_cache.keep_read(read, read_of(&base), now);
             let held = held_cache.listing("d", now).unwrap();
-            assert_eq!(listed.rows, held.rows, "fold {fold}");
+            assert_eq!(listed, held, "fold {fold}");
             assert_eq!(names_of(&listed), ["a", "b", "c", "d", "g"]);
         }
     }
@@ -1553,7 +1688,11 @@ mod tests {
             cache.add_row("d", file_row("file.txt"));
             let listing = cache.keep_read(read, read_of(&["File.txt"]), now);
             assert_eq!(cache.listing("d", now).is_some(), !fold, "fold {fold}");
-            assert_eq!(listing.rows.len(), if fold { 1 } else { 2 }, "fold {fold}");
+            assert_eq!(
+                listing.rows().len(),
+                if fold { 1 } else { 2 },
+                "fold {fold}"
+            );
         }
     }
 
@@ -1585,10 +1724,10 @@ mod tests {
         }
     }
 
-    fn changed_names(names: &[&str]) -> HashMap<String, Vec<RowEdit>> {
+    fn changed_names(names: &[&str]) -> Vec<(String, RowEdit)> {
         names
             .iter()
-            .map(|name| ((*name).to_owned(), vec![RowEdit::Put(file_row(name))]))
+            .map(|name| ((*name).to_owned(), RowEdit::Put(file_row(name))))
             .collect()
     }
 

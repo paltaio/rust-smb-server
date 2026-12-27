@@ -1944,13 +1944,18 @@ impl Overlay {
     /// Whether the overlay hides each of `rows`, the rows of the store in the
     /// directory `dir`: a file whose key is to be deleted, or a directory that
     /// is gone.
-    pub(super) fn hidden(&self, dir: &str, rows: &[Row]) -> Vec<bool> {
+    pub(super) fn hidden<'a>(
+        &self,
+        dir: &str,
+        mut rows: impl ExactSizeIterator<Item = &'a Row>,
+    ) -> Vec<bool> {
         let marker = dir_prefix(dir);
         let mut hidden = Vec::with_capacity(rows.len());
-        for chunk in rows.chunks(HIDDEN_CHUNK) {
+        while rows.len() > 0 {
+            let chunk = rows.by_ref().take(HIDDEN_CHUNK);
             let index = self.lock();
             if index.has_hidden_below(&marker) {
-                hidden.extend(chunk.iter().map(|row| {
+                hidden.extend(chunk.map(|row| {
                     let key = join_key(dir, &row.name);
                     match row.kind {
                         RowKind::File(_) => index.hides(&key),
@@ -1958,7 +1963,7 @@ impl Overlay {
                     }
                 }));
             } else {
-                hidden.resize(hidden.len() + chunk.len(), false);
+                hidden.resize(hidden.len() + chunk.count(), false);
             }
         }
         hidden
@@ -3255,8 +3260,8 @@ mod tests {
             row("d", true),
             row("e", true),
         ];
-        assert_eq!(overlay.hidden("p", &rows), [true, false, true, false]);
-        assert_eq!(overlay.hidden("r", &rows), [false; 4]);
+        assert_eq!(overlay.hidden("p", rows.iter()), [true, false, true, false]);
+        assert_eq!(overlay.hidden("r", rows.iter()), [false; 4]);
     }
 
     #[test]
@@ -3269,7 +3274,7 @@ mod tests {
         let rows: Vec<Row> = (0..3 * HIDDEN_CHUNK)
             .map(|n| row(&format!("f{n:05}"), false))
             .collect();
-        let hidden = overlay.hidden("p", &rows);
+        let hidden = overlay.hidden("p", rows.iter());
         let at: Vec<usize> = (0..hidden.len()).filter(|n| hidden[*n]).collect();
         assert_eq!(at, gone);
     }

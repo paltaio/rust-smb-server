@@ -475,8 +475,7 @@ impl S3Backend {
             .listing(dir, tokio::time::Instant::now())?;
         Some(
             listing
-                .rows
-                .iter()
+                .rows()
                 .map(|row| (row.name.clone(), row.is_dir()))
                 .collect(),
         )

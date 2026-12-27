@@ -91,7 +91,7 @@ pub(super) async fn list_entries(
         let below = shared.overlay.below(&dir.key);
         #[cfg(test)]
         super::jobs::pause(&shared.jobs.pause_below).await;
-        let hidden = shared.overlay.hidden(&dir.key, &listed.rows.rows);
+        let hidden = shared.overlay.hidden(&dir.key, listed.rows.rows());
         let direct: Vec<Direct> = below
             .direct
             .iter()
@@ -113,8 +113,7 @@ pub(super) async fn list_entries(
         attempt += 1;
     };
     let rows: Vec<&Row> = listing
-        .rows
-        .iter()
+        .rows()
         .zip(&hidden)
         .filter(|(_, hidden)| !**hidden)
         .map(|(row, _)| row)
