@@ -13,8 +13,8 @@ use super::cache::Known;
 use super::client::{ListRequest, MAX_LISTED};
 use super::error::S3Error;
 use super::keys::{
-    DirListing, ListingBuilder, MAX_KEY_LEN, Row, RowKind, child_key, dir_prefix, last_name,
-    parent_key, path_key,
+    DirListing, ListingBuilder, MAX_KEY_LEN, Row, RowKind, child_key, dir_prefix, join_key,
+    last_name, parent_key, path_key,
 };
 use super::meta;
 use super::object::ObjectHead;
@@ -127,14 +127,7 @@ impl Shared {
     /// object. An object whose key is to be deleted does not resolve, and a
     /// directory that only entries of the overlay below it imply does.
     pub(super) async fn lookup(&self, path: &SmbPath, retry: &Retry) -> SmbResult<Found> {
-        if self
-            .overlay
-            .dead_above(&path_key(&self.prefix, path.components())?)
-        {
-            return Err(SmbError::PathNotFound);
-        }
         match self.resolve(path, retry).await {
-            Ok(found) => self.visible(found),
             Err(e @ (SmbError::NotFound | SmbError::PathNotFound)) => {
                 let key = path_key(&self.prefix, path.components())?;
                 if let Some(found) = self.implied(&key) {
@@ -153,7 +146,7 @@ impl Shared {
                     });
                 Err(if in_overlay { SmbError::NotFound } else { e })
             }
-            Err(e) => Err(e),
+            result => result,
         }
     }
 
@@ -232,24 +225,12 @@ impl Shared {
     /// `found`, unless the overlay has the key of the object to delete. An
     /// object that entries of the overlay are below is the directory they
     /// imply. A directory whose marker key is to be deleted is not there.
-    fn visible(&self, found: Found) -> SmbResult<Found> {
-        let file = match &found {
-            Found::File(file) => file,
-            Found::Dir(dir) => {
-                return if self.overlay.dir_dead(&dir.key) {
-                    Err(SmbError::NotFound)
-                } else {
-                    Ok(found)
-                };
-            }
-        };
-        if let Some(dir) = self.implied(&file.key) {
-            return Ok(dir);
+    fn visible(&self, found: Found) -> Option<Found> {
+        match &found {
+            Found::Dir(dir) => (!self.overlay.dir_dead(&dir.key)).then_some(found),
+            Found::File(file) if self.overlay.tombstoned(&file.key) => None,
+            Found::File(file) => self.implied(&file.key).or(Some(found)),
         }
-        if self.overlay.tombstoned(&file.key) {
-            return Err(SmbError::NotFound);
-        }
-        Ok(found)
     }
 
     async fn resolve(&self, path: &SmbPath, retry: &Retry) -> SmbResult<Found> {
@@ -258,6 +239,13 @@ impl Shared {
             return Ok(Found::Dir(self.root()));
         };
         let dir = path_key(&self.prefix, parents)?;
+        if self.overlay.dead_above(&child_key(&dir, name)?) {
+            return if self.case_insensitive {
+                self.lookup_folded(parents, name, retry).await
+            } else {
+                Err(SmbError::PathNotFound)
+            };
+        }
         if let Some(found) = self.exact(&dir, name, retry).await? {
             return Ok(found);
         }
@@ -300,11 +288,10 @@ impl Shared {
             Err(SmbError::NotFound)
         };
         match found {
-            Ok(found) => self.visible(found),
             Err(SmbError::NotFound) => self
                 .implied(&child_key(&dir.key, name)?)
                 .ok_or(SmbError::NotFound),
-            Err(e) => Err(e),
+            result => result,
         }
     }
 
@@ -333,7 +320,9 @@ impl Shared {
         let mut dir = self.prefix.clone();
         for component in parents {
             let listing = self.listing(&dir, retry).await?;
-            let Some(row) = listing.find_folded(component, true) else {
+            let Some(row) = listing.find_folded(component, |row| {
+                row.is_dir() && !self.overlay.dir_dead(&join_key(&dir, &row.name))
+            }) else {
                 return Err(SmbError::PathNotFound);
             };
             dir = child_key(&dir, &row.name)?;
@@ -345,12 +334,23 @@ impl Shared {
     /// case.
     async fn fold_in(&self, dir: &str, name: &str, retry: &Retry) -> SmbResult<Found> {
         let listing = self.listing(dir, retry).await?;
-        let Some(row) = listing.find_folded(name, false) else {
+        let Some(row) =
+            listing.find_folded(name, |row| self.row_visible(&join_key(dir, &row.name), row))
+        else {
             return Err(SmbError::NotFound);
         };
         let key = child_key(dir, &row.name)?;
         let known = self.known_from_row(&key, row, retry).await?;
-        found(key, &row.name, known).ok_or(SmbError::NotFound)
+        found(key, &row.name, known)
+            .and_then(|found| self.visible(found))
+            .ok_or(SmbError::NotFound)
+    }
+
+    fn row_visible(&self, key: &str, row: &Row) -> bool {
+        match row.kind {
+            RowKind::Dir => !self.overlay.dir_dead(key),
+            RowKind::File(_) => !self.overlay.tombstoned(key),
+        }
     }
 
     /// The entry of `dir` named exactly `name`, from what is cached, or else
@@ -371,12 +371,27 @@ impl Shared {
         let known = match (known, parent) {
             (Some(known), _) => known,
             (None, Some(listing)) => match listing.find_exact(name) {
-                Some(row) => self.known_from_row(&key, row, retry).await?,
-                None => Known::Missing,
+                Some(row) if self.row_visible(&key, row) => {
+                    self.known_from_row(&key, row, retry).await?
+                }
+                // A lookup past a pending delete may have cached this listing
+                // before another client added a sibling.
+                None if self.case_insensitive && self.overlay.has_hidden_below(dir) => {
+                    self.known_from_store(&key, retry).await?
+                }
+                _ => Known::Missing,
             },
-            (None, None) => self.known_from_store(&key, retry).await?,
+            (None, None) => {
+                // The parent listing can still name a live row of the other kind.
+                if self.case_insensitive
+                    && (self.overlay.tombstoned(&key) || self.overlay.dir_dead(&key))
+                {
+                    return Ok(None);
+                }
+                self.known_from_store(&key, retry).await?
+            }
         };
-        Ok(found(key, name, known))
+        Ok(found(key, name, known).and_then(|found| self.visible(found)))
     }
 
     /// What the store has at `key`: a HEAD of the key and a listing of the

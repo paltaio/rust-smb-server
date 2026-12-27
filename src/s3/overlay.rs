@@ -243,18 +243,27 @@ impl Index {
 
     /// Whether an entry is at the directory `key` or below it. A file at the
     /// name is not at the directory.
-    fn has_entry_at_or_below(&self, key: &str) -> bool {
-        if self.at(&self.slot(key)).any(|entry| entry.is_dir()) {
+    fn has_entry_at_or_below(&self, key: &str, marker: &str) -> bool {
+        // A child of a replacement directory cannot revive the old spelling.
+        let exact = self.apart.contains(marker);
+        let at = if exact {
+            self.exact(key).is_some_and(|entry| entry.is_dir())
+        } else {
+            self.at(&self.slot(key)).any(|entry| entry.is_dir())
+        };
+        if at {
             return true;
         }
-        let below = self.slot(&dir_prefix(key));
-        self.entries_under(&below).next().is_some()
+        let below = self.slot(marker);
+        self.keyed_under(&below)
+            .any(|(held, _)| !exact || held.starts_with(marker))
     }
 
     /// Whether the directory `key` is gone: its marker key is to be deleted
     /// and no entry is at the directory or below it.
     fn dir_dead(&self, key: &str) -> bool {
-        self.hides(&dir_prefix(key)) && !self.has_entry_at_or_below(key)
+        let marker = dir_prefix(key);
+        self.hides(&marker) && !self.has_entry_at_or_below(key, &marker)
     }
 
     /// Whether a directory above the name `key` is gone.
@@ -303,12 +312,16 @@ impl Index {
         })
     }
 
-    /// All entries below a directory, including every spelling in each slot.
-    fn entries_under(&self, prefix: &Slot) -> impl Iterator<Item = &Arc<Entry>> {
+    /// All entries below a directory with the exact key of each spelling.
+    fn keyed_under(&self, prefix: &Slot) -> impl Iterator<Item = (&str, &Arc<Entry>)> {
         self.entries
             .range((prefix.clone(), String::new())..)
             .take_while(move |((slot, _), _)| slot.starts_with(prefix))
-            .map(|(_, entry)| entry)
+            .map(|((_, key), entry)| (key.as_str(), entry))
+    }
+
+    fn entries_under(&self, prefix: &Slot) -> impl Iterator<Item = &Arc<Entry>> {
+        self.keyed_under(prefix).map(|(_, entry)| entry)
     }
 
     fn count_under(&self, prefix: &Slot, limit: usize) -> usize {
@@ -1867,6 +1880,10 @@ impl Overlay {
     /// Whether two names are one name.
     fn same(&self, a: &str, b: &str) -> bool {
         self.slot(a) == self.slot(b)
+    }
+
+    pub(super) fn has_hidden_below(&self, dir: &str) -> bool {
+        self.lock().has_hidden_below(&dir_prefix(dir))
     }
 
     /// How many keys below the directory prefix `prefix` are to be deleted.

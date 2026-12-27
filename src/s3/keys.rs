@@ -221,19 +221,16 @@ impl DirListing {
             .any(|row| row.name != name && folds_to(&row.name, &folded))
     }
 
-    /// The row named `name`, or else the first row in key order whose name
-    /// folds to the same lowercase text. With `dirs_only`, only directories
-    /// count.
-    pub(super) fn find_folded(&self, name: &str, dirs_only: bool) -> Option<&Row> {
-        let wanted = |row: &&Row| !dirs_only || row.is_dir();
-        if let Some(row) = self.find_exact(name).filter(wanted) {
+    /// The exact match among the wanted rows, or the first other spelling
+    /// in key order.
+    pub(super) fn find_folded(&self, name: &str, wanted: impl Fn(&Row) -> bool) -> Option<&Row> {
+        if let Some(row) = self.find_exact(name).filter(|row| wanted(row)) {
             return Some(row);
         }
         let folded = name.to_lowercase();
         self.rows
             .iter()
-            .filter(wanted)
-            .find(|row| folds_to(&row.name, &folded))
+            .find(|row| row.name != name && folds_to(&row.name, &folded) && wanted(row))
     }
 }
 
@@ -627,31 +624,50 @@ mod tests {
         let listing = listing("", &[page(&["File", "file", "FILE"], &[])]);
         assert_eq!(listing.find_exact("file").unwrap().name, "file");
         assert!(listing.find_exact("fIle").is_none());
-        assert_eq!(listing.find_folded("file", false).unwrap().name, "file");
-        assert_eq!(listing.find_folded("FILE", false).unwrap().name, "FILE");
+        assert_eq!(listing.find_folded("file", |_| true).unwrap().name, "file");
+        assert_eq!(listing.find_folded("FILE", |_| true).unwrap().name, "FILE");
     }
 
     #[test]
     fn a_folded_name_takes_the_first_match_in_key_order() {
         // Uppercase letters sort before lowercase ones.
         let listing = listing("", &[page(&["readme", "README", "Readme"], &[])]);
-        assert_eq!(listing.find_folded("rEaDmE", false).unwrap().name, "README");
-        assert!(listing.find_folded("readm", false).is_none());
-        assert!(listing.find_folded("readmee", false).is_none());
+        assert_eq!(
+            listing.find_folded("rEaDmE", |_| true).unwrap().name,
+            "README"
+        );
+        let visible = |row: &Row| row.name != "README";
+        for name in ["README", "rEaDmE"] {
+            assert_eq!(listing.find_folded(name, visible).unwrap().name, "Readme");
+        }
+        assert!(listing.find_folded("readm", |_| true).is_none());
+        assert!(listing.find_folded("readmee", |_| true).is_none());
     }
 
     #[test]
     fn a_folded_name_can_be_limited_to_directories() {
         let listing = listing("", &[page(&["Data", "DATA"], &["data/", "dAtA/"])]);
-        assert_eq!(listing.find_folded("DaTa", true).unwrap().name, "dAtA");
-        assert_eq!(listing.find_folded("DaTa", false).unwrap().name, "DATA");
-        assert_eq!(listing.find_folded("Data", true).unwrap().name, "dAtA");
-        assert_eq!(listing.find_folded("data", true).unwrap().name, "data");
+        assert_eq!(
+            listing.find_folded("DaTa", Row::is_dir).unwrap().name,
+            "dAtA"
+        );
+        assert_eq!(listing.find_folded("DaTa", |_| true).unwrap().name, "DATA");
+        assert_eq!(
+            listing.find_folded("Data", Row::is_dir).unwrap().name,
+            "dAtA"
+        );
+        assert_eq!(
+            listing.find_folded("data", Row::is_dir).unwrap().name,
+            "data"
+        );
         let files_first = self::listing("", &[page(&["Cfg"], &["cfg/"])]);
-        assert_eq!(files_first.find_folded("CFG", true).unwrap().name, "cfg");
+        assert_eq!(
+            files_first.find_folded("CFG", Row::is_dir).unwrap().name,
+            "cfg"
+        );
         assert!(
             self::listing("", &[page(&["Cfg"], &[])])
-                .find_folded("cfg", true)
+                .find_folded("cfg", Row::is_dir)
                 .is_none()
         );
     }
@@ -664,7 +680,7 @@ mod tests {
         );
         let found = |name| {
             listing
-                .find_folded(name, false)
+                .find_folded(name, |_| true)
                 .map(|row| row.name.as_str())
         };
         assert_eq!(found("\u{e9}T\u{c9}"), Some("\u{c9}t\u{e9}"));

@@ -7,6 +7,7 @@ mod faults;
 pub(super) mod fixture;
 mod gateway;
 mod listings;
+mod lookup;
 mod lookups;
 mod moves;
 mod overlay;
