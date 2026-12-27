@@ -904,6 +904,7 @@ impl Entry {
         };
         Ok(EntryRecord {
             id,
+            replaces: None,
             is_dir: state.is_dir(),
             path,
             key: state.key.clone(),

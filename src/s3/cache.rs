@@ -663,7 +663,7 @@ mod tests {
     fn v0122_record_upgrade_and_byte_exact_compat() {
         use crate::s3::cachedir::CacheDir;
         use crate::s3::entry::Own;
-        use crate::s3::record::{Record, SelfCopy, frozen::CLEAN};
+        use crate::s3::record::{Record, RecordId, SelfCopy, TombstoneRecord, frozen::CLEAN};
         use crate::tests::util::scratch_dir;
 
         let root = scratch_dir();
@@ -680,6 +680,22 @@ mod tests {
         assert_eq!(record.key, "doc.txt");
         cache.write_record(&id, &record.encode()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), CLEAN);
+
+        record.replaces = Some(TombstoneRecord {
+            id: RecordId::from_bytes(&[7; 16]),
+            keys: vec!["old name".into()],
+            apart: vec!["old name".into()],
+        });
+        let encoded = record.encode();
+        cache.write_record(&id, &encoded).unwrap();
+        let Record::Entry(mut loaded) = Record::decode(&std::fs::read(&path).unwrap()).unwrap()
+        else {
+            panic!("expected an entry");
+        };
+        assert_eq!(*loaded, record);
+        loaded.replaces = None;
+        assert_eq!(loaded.encode().as_bytes(), CLEAN);
+        record.replaces = None;
 
         record.gone = vec!["Doc.txt".into(), "old name".into()];
         record.apart = vec!["old name".into()];

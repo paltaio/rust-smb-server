@@ -1486,7 +1486,145 @@ async fn a_rename_keeps_the_record_id_and_names_the_old_key_in_it() {
 }
 
 #[tokio::test]
-async fn a_replacing_rename_turns_the_record_of_the_replaced_entry_into_a_tombstone_first() {
+async fn failed_or_crashed_replace_preserves_flushed_target() {
+    for stored in [false, true] {
+        for crash in [false, true] {
+            let mut rig = Rig::writable_with(held).await;
+            if stored {
+                put(rig.store(), "src", b"source").await;
+            }
+            for (name, data) in [("dst", b"target"), ("src", b"source")] {
+                if stored && name == "src" {
+                    continue;
+                }
+                let file = rig.smb.create(name, create_file()).await.unwrap();
+                fill(&mut rig.smb, file.id, data).await;
+                assert_eq!(rig.smb.flush(file.id).await, 0);
+                rig.smb.close(file.id).await;
+            }
+            let before = all_records(&rig);
+            let target = before.iter().find(|r| entry_of(r).key == "dst").unwrap();
+            let id = target.id().as_str();
+            let record = rig.cache_dir().join("records").join(id);
+            let data = rig.cache_dir().join("data").join(id);
+            let hooks = rig.backend.hooks();
+            #[cfg(unix)]
+            if !crash {
+                hooks.fail_rename_sync.store(true, SeqCst);
+                let failed = rig.backend.rename(&path("src"), &path("dst"), true).await;
+                assert!(matches!(failed, Err(SmbError::Io(_))));
+                assert_eq!(all_records(&rig), before);
+                assert_eq!(left(&rig, "tmp"), 0);
+            }
+            if crash {
+                // Leave the disk at the first unlink after the move commits.
+                hooks.record_removals.store(usize::MAX, SeqCst);
+            } else {
+                hooks.disk_full.store(true, SeqCst);
+                hooks.record_writes.store(usize::MAX, SeqCst);
+            }
+            let result = rig.backend.rename(&path("src"), &path("dst"), true).await;
+            if crash {
+                result.unwrap();
+                let disk = all_records(&rig);
+                assert_eq!(disk.len(), 2);
+                let moved = entry_of(disk.iter().find(|r| r.id() != target.id()).unwrap());
+                assert_eq!(moved.key, "dst");
+                assert_eq!(&moved.replaces.as_ref().unwrap().id, target.id());
+            } else {
+                assert!(matches!(result, Err(SmbError::DiskFull)), "{result:?}");
+                assert_eq!(all_records(&rig), before, "both records must survive");
+                assert_eq!(rig.smb.contents("dst", 10).await, b"target");
+                assert_eq!(rig.smb.contents("src", 10).await, b"source");
+            }
+            assert_eq!(std::fs::read(&record).unwrap(), target.encode().as_bytes());
+            assert_eq!(std::fs::read(&data).unwrap(), b"target");
+            let mut rig = rig.restart_with(held).await;
+            let expected = if crash { b"source" } else { b"target" };
+            assert_eq!(rig.smb.contents("dst", 10).await, expected);
+            if crash {
+                assert!(!record.exists() && !data.exists());
+                assert!(!exists(&mut rig, "src").await);
+            } else {
+                assert_eq!(rig.smb.contents("src", 10).await, b"source");
+            }
+            rig.backend.hold_uploads(false);
+            sync(&rig.backend).await.unwrap();
+            assert_eq!(remote(&rig, "dst").await.unwrap(), expected);
+            assert_eq!(
+                remote(&rig, "src").await,
+                (!crash).then(|| b"source".to_vec())
+            );
+            for dir in ["records", "data", "conflicts"] {
+                assert_eq!(left(&rig, dir), 0, "{dir}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_file_back_at_its_base_leaves_no_move_to_replay() {
+    for crash in [false, true] {
+        let mut rig = Rig::writable_with(held).await;
+        put(rig.store(), "doc", b"original").await;
+        let (doc, backup) = (path("doc"), path("backup"));
+        rig.backend.rename(&doc, &backup, false).await.unwrap();
+        make(&mut rig, "doc", b"temporary").await;
+        let before = all_records(&rig);
+        assert_eq!(before.len(), 2);
+        rig.backend.hooks().record_writes.store(1, SeqCst);
+        assert!(rig.backend.rename(&backup, &doc, true).await.is_err());
+        assert_eq!(all_records(&rig), before);
+        if crash {
+            rig.backend
+                .hooks()
+                .record_removals
+                .store(usize::MAX, SeqCst);
+        }
+        rig.backend.rename(&backup, &doc, true).await.unwrap();
+        assert_eq!(left(&rig, "records"), if crash { 2 } else { 0 });
+        let mut rig = rig.restart_with(uploading).await;
+        sync(&rig.backend).await.unwrap();
+        assert_eq!(rig.smb.contents("doc", 20).await, b"original");
+        assert_eq!(remote(&rig, "backup").await, None);
+        assert_eq!(left(&rig, "records"), 0);
+        assert_eq!(left(&rig, "data"), 0);
+        assert_eq!(left(&rig, "conflicts"), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_finishes_a_failed_tombstone_write_before_the_move_record_goes() {
+    for restart in [false, true] {
+        let mut rig = Rig::writable_with(held).await;
+        put(rig.store(), "old", b"old").await;
+        rig.backend
+            .rename(&path("old"), &path("dst"), false)
+            .await
+            .unwrap();
+        make(&mut rig, "src", b"new").await;
+        rig.backend.hooks().record_write_skips.store(1, SeqCst);
+        rig.backend.hooks().record_writes.store(1, SeqCst);
+        rig.backend
+            .rename(&path("src"), &path("dst"), true)
+            .await
+            .unwrap();
+        assert_eq!(rig.backend.hooks().record_writes.load(SeqCst), 0);
+        assert!(all_records(&rig).iter().all(|r| entry_of(r).key == "dst"));
+        if restart {
+            rig = rig.restart_with(held).await;
+        }
+        rig.backend.hold_uploads(false);
+        sync(&rig.backend).await.unwrap();
+        assert_eq!(remote(&rig, "dst").await.unwrap(), b"new");
+        assert_eq!(remote(&rig, "old").await, None);
+        assert_eq!(left(&rig, "records"), 0);
+        assert_eq!(left(&rig, "conflicts"), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_replacing_rename_leaves_a_tombstone_for_the_targets_old_keys() {
     let rig = Rig::writable_with(held).await;
     put(rig.store(), "from.txt", b"from").await;
     put(rig.store(), "to.txt", b"to").await;
@@ -1590,7 +1728,7 @@ async fn a_delete_of_an_old_key_the_store_refuses_fails_the_entry_and_sync() {
 }
 
 #[tokio::test]
-async fn a_rename_whose_second_record_cannot_be_written_changes_nothing() {
+async fn a_rename_whose_transition_cannot_be_written_changes_nothing() {
     let mut rig = Rig::writable_with(held).await;
     put(rig.store(), "old.txt", b"old").await;
     put(rig.store(), "from.txt", b"from").await;
@@ -1601,8 +1739,6 @@ async fn a_rename_whose_second_record_cannot_be_written_changes_nothing() {
     let before = all_records(&rig);
     assert_eq!(before.len(), 1);
 
-    // The replaced entry's record is written first; the moved entry's fails.
-    rig.backend.hooks().record_write_skips.store(1, SeqCst);
     rig.backend.hooks().record_writes.store(1, SeqCst);
     let failed = rig
         .backend
@@ -1612,12 +1748,7 @@ async fn a_rename_whose_second_record_cannot_be_written_changes_nothing() {
     assert!(failed.is_err());
     assert_eq!(rig.smb.contents("from.txt", 10).await, b"from");
     assert_eq!(rig.smb.contents("to.txt", 10).await, b"old");
-    let after = all_records(&rig);
-    assert_eq!(after.len(), 1, "the replaced entry has its record again");
-    let mut restored = entry_of(&after[0]).clone();
-    assert!(restored.generation > entry_of(&before[0]).generation);
-    restored.generation = entry_of(&before[0]).generation;
-    assert_eq!(&restored, entry_of(&before[0]));
+    assert_eq!(all_records(&rig), before);
     rig.backend.hold_uploads(false);
     sync(&rig.backend).await.unwrap();
     assert_eq!(remote(&rig, "to.txt").await.unwrap(), b"old");

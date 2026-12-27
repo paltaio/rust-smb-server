@@ -19,13 +19,11 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-#[cfg(test)]
-use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use crate::backend::VolumeInfo;
 
@@ -39,6 +37,9 @@ const SUBDIRS: [&str; 4] = ["data", "records", "conflicts", "tmp"];
 /// A cache directory this process holds the lock of.
 pub(crate) struct CacheDir {
     root: PathBuf,
+    /// A committed move whose target could not be retired. Replacing
+    /// renames hold the tombstone lock, so only one can reach this point.
+    pending: Mutex<Option<(RecordId, TombstoneRecord)>>,
     /// Holds the lock until the backend is gone, and names the volume of the
     /// directory.
     lock: File,
@@ -212,6 +213,7 @@ impl CacheDir {
         }
         let dir = CacheDir {
             root: root.to_owned(),
+            pending: Mutex::new(None),
             lock,
             #[cfg(test)]
             hooks: Hooks::default(),
@@ -251,6 +253,12 @@ impl CacheDir {
     /// Writes `text` to `tmp/<name>`, syncs it, and moves it to `target`. On
     /// Unix hosts it then syncs the directory of `target`.
     fn write_file(&self, name: &str, target: PathBuf, text: &str) -> io::Result<()> {
+        let tmp = self.stage(name, text)?;
+        fs::rename(tmp, &target)?;
+        self.sync_parent(&target)
+    }
+
+    fn stage(&self, name: &str, text: &str) -> io::Result<PathBuf> {
         let tmp = self.root.join("tmp").join(name);
         let mut file = private_options()
             .write(true)
@@ -259,8 +267,10 @@ impl CacheDir {
             .open(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, &target)?;
+        Ok(tmp)
+    }
+
+    fn sync_parent(&self, target: &Path) -> io::Result<()> {
         #[cfg(all(test, unix))]
         crate::tests::faulty::check_fsync(&self.hooks.fail_rename_sync)?;
         match target.parent() {
@@ -332,6 +342,18 @@ impl CacheDir {
     /// disk. On failure the file holds either the previous record or the new
     /// one, never a partial write.
     pub(crate) fn write_record(&self, id: &RecordId, text: &str) -> io::Result<()> {
+        self.retry_replace(Some(id))?;
+        self.store_record(id, text)
+    }
+
+    fn store_record(&self, id: &RecordId, text: &str) -> io::Result<()> {
+        let tmp = self.stage_record(id, text)?;
+        let path = self.record_path(id);
+        fs::rename(tmp, &path)?;
+        self.sync_parent(&path)
+    }
+
+    fn stage_record(&self, id: &RecordId, text: &str) -> io::Result<PathBuf> {
         #[cfg(test)]
         {
             let skipped = self.hooks.record_write_skips.fetch_update(
@@ -344,10 +366,15 @@ impl CacheDir {
             }
             self.hooks.log(RecordOp::Write, id);
         }
-        self.write_file(id.as_str(), self.record_path(id), text)
+        self.stage(id.as_str(), text)
     }
 
     pub(crate) fn remove_record(&self, id: &RecordId) -> io::Result<()> {
+        self.retry_replace(Some(id))?;
+        self.unlink_record(id)
+    }
+
+    fn unlink_record(&self, id: &RecordId) -> io::Result<()> {
         #[cfg(test)]
         {
             self.hooks.take(&self.hooks.record_removals)?;
@@ -355,6 +382,87 @@ impl CacheDir {
         }
         ignore_missing(fs::remove_file(self.record_path(id)))?;
         sync_dir(&self.root.join("records"))
+    }
+
+    /// Commit the new name before touching the old target. Once committed,
+    /// cleanup can be retried, but the rename cannot be rolled back.
+    pub(super) fn replace(
+        &self,
+        entry: &mut EntryRecord,
+        target: &TombstoneRecord,
+    ) -> io::Result<()> {
+        self.retry_replace(None)?;
+        entry.replaces = Some(target.clone());
+        let text = entry.encode();
+        if text.len() as u64 > MAX_RECORD_LEN {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.commit_move(&entry.id, &text)?;
+        if let Err(e) = self.retire(target) {
+            warn!(error = %e, "the replaced record could not be retired");
+            *self.pending.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((entry.id.clone(), target.clone()));
+        }
+        Ok(())
+    }
+
+    /// A directory sync can fail after rename has installed the transition.
+    /// Keep the previous inode until that sync succeeds, even on a full disk.
+    #[cfg(unix)]
+    fn commit_move(&self, id: &RecordId, text: &str) -> io::Result<()> {
+        let tmp = self.stage_record(id, text)?;
+        let path = self.record_path(id);
+        let backup = tmp.with_extension("previous");
+        let saved = match fs::hard_link(&path, &backup) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let installed = fs::rename(tmp, &path);
+        if installed.is_ok()
+            && let Err(error) = self.sync_parent(&path)
+        {
+            if saved {
+                fs::rename(backup, &path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+            self.sync_parent(&path)?;
+            return Err(error);
+        }
+        if saved && let Err(error) = fs::remove_file(backup) {
+            warn!(%error, "the previous record could not be removed from the temporary directory");
+        }
+        installed
+    }
+
+    #[cfg(not(unix))]
+    fn commit_move(&self, id: &RecordId, text: &str) -> io::Result<()> {
+        self.store_record(id, text)
+    }
+
+    /// Neither record can change while recovery still needs the transition.
+    fn retry_replace(&self, id: Option<&RecordId>) -> io::Result<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((source, target)) = pending.as_ref()
+            && id.is_none_or(|id| id == source || id == &target.id)
+        {
+            self.retire(target)?;
+            *pending = None;
+        }
+        Ok(())
+    }
+
+    fn retire(&self, target: &TombstoneRecord) -> io::Result<()> {
+        if target.keys.is_empty() {
+            self.unlink_record(&target.id)?;
+        } else {
+            self.store_record(&target.id, &target.encode())?;
+        }
+        if let Err(e) = self.remove_data(&target.id) {
+            warn!(error = %e, "the replaced data file could not be removed");
+        }
+        Ok(())
     }
 
     /// Moves the data file of entry `id` to `target`. A file that is not
@@ -370,6 +478,7 @@ impl CacheDir {
     /// there is left out. If the data file cannot be moved, both stay where
     /// they are.
     pub(crate) fn keep_conflict(&self, id: &RecordId) -> io::Result<RecordId> {
+        self.retry_replace(Some(id))?;
         let fresh = new_id()?;
         let conflicts = self.root.join("conflicts");
         self.move_data(id, &conflicts.join(format!("{fresh}.data")))?;
@@ -449,6 +558,7 @@ impl CacheDir {
             }
         }
 
+        self.finish_replacements(&mut found, prefix, fold, &mut live)?;
         let (batches, found): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|(_, _, record)| matches!(record, Record::Batch(_)));
@@ -522,6 +632,16 @@ impl CacheDir {
             }
         }
 
+        // A move back to the base needs its record only until the old
+        // target and any tombstone at that name are gone.
+        for (entry, _) in &recovered.entries {
+            if entry.replaces.is_some() && !entry.has_work() {
+                self.remove_record(&entry.id)?;
+            }
+        }
+        recovered
+            .entries
+            .retain(|(entry, _)| entry.replaces.is_none() || entry.has_work());
         for name in list_names(&self.root.join("data"))? {
             if name
                 .to_str()
@@ -535,6 +655,60 @@ impl CacheDir {
         sync_dir(&self.root.join("records"))?;
         sync_dir(&self.root.join("conflicts"))?;
         Ok(recovered)
+    }
+
+    /// Resolve moves before checking for duplicate names. A missing target
+    /// or a tombstone means cleanup already ran. Its keys may have changed
+    /// since then, so never replay the original deletion list over it.
+    fn finish_replacements(
+        &self,
+        found: &mut Vec<(OsString, RecordId, Record)>,
+        prefix: &str,
+        fold: bool,
+        live: &mut HashSet<RecordId>,
+    ) -> io::Result<()> {
+        let mut targets = HashMap::new();
+        for (at, (_, _, record)) in found.iter().enumerate() {
+            if let Record::Entry(entry) = record
+                && let Some(target) = &entry.replaces
+            {
+                targets.insert(target.id.clone(), at);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut removed = HashSet::new();
+        for at in 0..found.len() {
+            let (_, id, record) = &found[at];
+            let Some(&source) = targets.get(id) else {
+                continue;
+            };
+            let (name, source_id, moved) = &found[source];
+            let (Record::Entry(old), Record::Entry(entry)) = (record, moved) else {
+                continue;
+            };
+            let Some(target) = &entry.replaces else {
+                continue;
+            };
+            if old.is_dir || slot(&old.key, fold) != slot(&entry.key, fold) {
+                continue;
+            }
+            // A damaged move must not destroy the only usable copy.
+            if let Err(why) = self.revive(entry, prefix, fold, &mut HashSet::new()) {
+                self.quarantine(name, Some(source_id), &why, live);
+                removed.insert(source_id.clone());
+                continue;
+            }
+            self.retire(target)?;
+            if target.keys.is_empty() {
+                removed.insert(id.clone());
+            } else {
+                found[at].2 = Record::Tombstone(target.clone());
+            }
+        }
+        found.retain(|(_, id, _)| !removed.contains(id));
+        Ok(())
     }
 
     /// Moves an entry that a batch record held, and that cannot be used, to
@@ -864,6 +1038,7 @@ mod tests {
     fn entry(path: &str, local: Option<u64>) -> EntryRecord {
         EntryRecord {
             id: new_id().unwrap(),
+            replaces: None,
             is_dir: false,
             path: path.to_owned(),
             key: join_key("pre/fix", path),
@@ -1193,6 +1368,26 @@ mod tests {
         let moved = conflicts(temp.path());
         assert_eq!(moved.len(), 5, "{moved:?}");
         assert!(moved.iter().all(|n| n.ends_with(".record")), "{moved:?}");
+    }
+
+    #[test]
+    fn a_damaged_replacement_leaves_the_flushed_target_in_place() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let old = entry("doc", Some(3));
+        store(&dir, &old, Some(b"old"));
+        let mut moved = entry("doc", Some(3));
+        moved.replaces = Some(TombstoneRecord {
+            id: old.id.clone(),
+            keys: Vec::new(),
+            apart: Vec::new(),
+        });
+        store(&dir, &moved, Some(b"x"));
+        let recovered = dir.recover("pre/fix", false).unwrap();
+        assert_eq!(recovered.entries.len(), 1);
+        assert_eq!(recovered.entries[0].0, old);
+        assert_eq!(fs::read(dir.data_path(&old.id)).unwrap(), b"old");
+        assert_eq!(conflicts(temp.path()).len(), 2);
     }
 
     #[test]

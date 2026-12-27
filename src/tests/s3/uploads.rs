@@ -204,6 +204,7 @@ fn write_pending_dir(cache: &std::path::Path, id: u8, path: &str) {
     let id = RecordId::from_bytes(&[id; 16]);
     let record = EntryRecord {
         id: id.clone(),
+        replaces: None,
         is_dir: true,
         path: path.to_owned(),
         key: path.to_owned(),

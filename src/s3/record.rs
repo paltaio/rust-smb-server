@@ -77,7 +77,7 @@ impl fmt::Display for RecordId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TombstoneRecord {
     pub(crate) id: RecordId,
-    /// At least one key.
+    /// Empty only while a rename still has to remove the replaced record.
     pub(crate) keys: Vec<String>,
     /// Keys that hide only their exact spelling.
     pub(crate) apart: Vec<String>,
@@ -121,6 +121,8 @@ pub(crate) struct LocalRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntryRecord {
     pub(crate) id: RecordId,
+    /// The record this move supersedes and the keys it leaves to delete.
+    pub(crate) replaces: Option<TombstoneRecord>,
     pub(crate) is_dir: bool,
     /// The path below the share root, with `/` between the names.
     pub(crate) path: String,
@@ -326,6 +328,15 @@ impl EntryRecord {
     fn encode_into(&self, out: &mut String) {
         line(out, "kind", "entry");
         line(out, "id", self.id.as_str());
+        if let Some(target) = &self.replaces {
+            line(out, "replaces", target.id.as_str());
+            for key in &target.keys {
+                line(out, "replaced-key", &escape_path(key));
+            }
+            for key in &target.apart {
+                line(out, "replaced-apart", &escape_path(key));
+            }
+        }
         line(out, "type", if self.is_dir { "dir" } else { "file" });
         line(out, "path", &escape_path(&self.path));
         line(out, "key", &escape_path(&self.key));
@@ -417,7 +428,24 @@ impl EntryRecord {
         if !valid_key(&key) {
             return Err(Malformed("key"));
         }
-        let (gone, apart) = keys(fields, "gone")?;
+        let (gone, apart) = keys(fields, "gone", "apart")?;
+        let replaces = match fields.take("replaces")? {
+            None => None,
+            Some(text) => {
+                let target = RecordId::parse(text)
+                    .filter(|target| !is_dir && *target != id)
+                    .ok_or(Malformed("replaces"))?;
+                let (keys, apart) = keys(fields, "replaced-key", "replaced-apart")?;
+                if keys.contains(&key) {
+                    return Err(Malformed("replaced-key"));
+                }
+                Some(TombstoneRecord {
+                    id: target,
+                    keys,
+                    apart,
+                })
+            }
+        };
         let remote = fields.flag("remote")?;
 
         let local = match fields.take("local")? {
@@ -500,6 +528,7 @@ impl EntryRecord {
         }
         Ok(EntryRecord {
             id,
+            replaces,
             is_dir,
             path,
             key,
@@ -592,7 +621,7 @@ impl BatchRecord {
             let Ok(Record::Entry(member)) = Record::decode(text.as_bytes()) else {
                 return Err(Malformed("member"));
             };
-            if !seen.insert(member.id.clone()) {
+            if member.replaces.is_some() || !seen.insert(member.id.clone()) {
                 return Err(Malformed("member"));
             }
             members.push(*member);
@@ -623,7 +652,7 @@ impl TombstoneRecord {
 
     fn decode(fields: &mut Fields<'_>) -> Result<TombstoneRecord, Malformed> {
         let id = fields.id()?;
-        let (keys, apart) = keys(fields, "key")?;
+        let (keys, apart) = keys(fields, "key", "apart")?;
         if keys.is_empty() {
             return Err(Malformed("key"));
         }
@@ -635,6 +664,7 @@ impl TombstoneRecord {
 fn keys(
     fields: &mut Fields<'_>,
     name: &'static str,
+    apart_name: &'static str,
 ) -> Result<(Vec<String>, Vec<String>), Malformed> {
     let mut seen = HashSet::new();
     let mut keys = Vec::new();
@@ -648,10 +678,10 @@ fn keys(
         keys.push(key);
     }
     let mut apart = Vec::new();
-    for text in fields.all("apart") {
+    for text in fields.all(apart_name) {
         let key = unescape(text)
             .filter(|key| seen.remove(key))
-            .ok_or(Malformed("apart"))?;
+            .ok_or(Malformed(apart_name))?;
         apart.push(key);
     }
     Ok((keys, apart))
@@ -830,6 +860,7 @@ mod tests {
     fn entry() -> EntryRecord {
         EntryRecord {
             id: id(ID),
+            replaces: None,
             is_dir: false,
             path: "dir one/f+ile%1.txt".into(),
             key: "pre/dir one/f+ile%1.txt".into(),
@@ -871,6 +902,7 @@ mod tests {
     fn an_entry_without_optional_fields_reads_back_as_written() {
         let record = EntryRecord {
             id: id(OTHER),
+            replaces: None,
             is_dir: true,
             path: "d".into(),
             key: "d".into(),
@@ -1065,6 +1097,7 @@ mod tests {
     fn an_entry_record_looks_like_this() {
         let record = EntryRecord {
             id: id(ID),
+            replaces: None,
             is_dir: false,
             path: "docs/a b.txt".into(),
             key: "docs/a b.txt".into(),

@@ -2887,9 +2887,8 @@ async fn a_rename_that_fails_after_it_replaced_a_batch_member_puts_the_member_ba
     reached.notified().await;
     assert_eq!(batch_members(&rig), ["e", "e/a.txt", "e/b.txt"]);
 
-    // The tombstone record of the replaced e/b.txt is written, and the record
-    // of f.txt at its new name is not.
-    rig.backend.hooks().record_write_skips.store(1, SeqCst);
+    // The member has its own record and has left the batch when the move fails.
+    rig.backend.hooks().record_write_skips.store(2, SeqCst);
     rig.backend.hooks().record_writes.store(1, SeqCst);
     assert!(matches!(
         rig.backend
@@ -2920,8 +2919,8 @@ async fn a_rename_that_fails_after_it_replaced_a_batch_member_puts_the_member_ba
 
 /// Moves `d`, which holds `d/a.txt` and the file `d/new.txt` that was never
 /// recorded, to `e`, and holds the move at its batch. Then the rename of
-/// `f.txt` over `e/new.txt` fails: the batch record is written without
-/// `e/new.txt` first, and the record of `f.txt` and the next `failing - 1`
+/// `f.txt` over `e/new.txt` fails. The member gets its own record and leaves
+/// the batch. The record of `f.txt` and the next `failing - 1`
 /// record writes fail. Returns the rig, what resumes the move, the id of the
 /// batch record and the id of `e/new.txt`.
 async fn failed_replace_of_an_unrecorded_member(
@@ -2954,7 +2953,7 @@ async fn failed_replace_of_an_unrecorded_member(
     let ids = (batch.id.clone(), member.id.clone());
 
     rig.backend.hooks().record_ops.lock().unwrap().clear();
-    rig.backend.hooks().record_write_skips.store(1, SeqCst);
+    rig.backend.hooks().record_write_skips.store(2, SeqCst);
     rig.backend.hooks().record_writes.store(failing, SeqCst);
     let failed = rig
         .backend
@@ -2966,18 +2965,17 @@ async fn failed_replace_of_an_unrecorded_member(
 }
 
 #[tokio::test]
-async fn a_failed_rename_puts_the_replaced_member_back_in_the_batch_before_its_record_goes() {
+async fn a_replaced_member_gets_its_own_record_before_leaving_the_batch() {
     let (rig, resume, batch, member) = failed_replace_of_an_unrecorded_member(1).await;
     let ops = record_ops(&rig);
-    let last_batch_write = ops
-        .iter()
-        .rposition(|op| *op == (RecordOp::Write, batch.clone()))
-        .expect("the batch record is written");
-    let first_removal = ops
-        .iter()
-        .position(|op| *op == (RecordOp::Remove, member.clone()))
-        .expect("the record of the member is dealt with");
-    assert!(last_batch_write < first_removal, "{ops:?}");
+    assert_eq!(
+        ops,
+        [
+            (RecordOp::Write, member),
+            (RecordOp::Write, batch.clone()),
+            (RecordOp::Write, batch),
+        ]
+    );
     assert_eq!(batch_members(&rig), ["e", "e/a.txt", "e/new.txt"]);
 
     resume.notify_one();
@@ -3170,9 +3168,6 @@ async fn failed_replace_of_a_file_at_a_key_to_delete() {
     assert_eq!(rig.backend.hooks().record_removals.load(SeqCst), 0);
     assert_eq!(tombstoned(&rig), ["to.txt"], "the key is still to delete");
 
-    // The tombstone record that takes the id of the replaced file is
-    // written, and the record of from.txt at its new name is not.
-    rig.backend.hooks().record_write_skips.store(1, SeqCst);
     rig.backend.hooks().record_writes.store(1, SeqCst);
     let failed = rig
         .backend
