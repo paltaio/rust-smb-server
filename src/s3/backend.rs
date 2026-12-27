@@ -213,7 +213,7 @@ pub(super) struct Shared {
     pub(super) head_concurrency: usize,
     /// The time of the share root and of directories without a marker.
     pub(super) built: SystemTime,
-    pub(super) cache: Mutex<MetaCache>,
+    pub(super) cache: Arc<Mutex<MetaCache>>,
     /// The size of the requests that read file data.
     pub(super) read_chunk: u64,
     /// The most objects a renamed directory may hold.

@@ -307,7 +307,7 @@ impl Shared {
             }
         };
         if let Some(known) = known {
-            read.publish(known);
+            read.publish(key, known);
         }
         head
     }

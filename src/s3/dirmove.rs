@@ -14,7 +14,7 @@ use crate::error::{SmbError, SmbResult};
 use crate::path::is_valid_component;
 
 use super::backend::Shared;
-use super::cache::Known;
+use super::cache::{KeyRead, Known};
 use super::cachedir::{CacheDir, new_id};
 use super::change::{persist_held, recount_source};
 use super::client::ListRequest;
@@ -287,14 +287,21 @@ impl Shared {
         source: Held,
         to: String,
         retry: &Retry,
+        missing: Option<KeyRead>,
     ) -> SmbResult<()> {
         let (shared, retry) = (Arc::clone(self), retry.clone());
-        tokio::spawn(async move { shared.move_dir(source, &to, &retry).await })
+        tokio::spawn(async move { shared.move_dir(source, &to, &retry, missing).await })
             .await
             .map_err(|e| SmbError::Io(io::Error::other(e)))?
     }
 
-    async fn move_dir(self: &Arc<Self>, source: Held, to: &str, retry: &Retry) -> SmbResult<()> {
+    async fn move_dir(
+        self: &Arc<Self>,
+        source: Held,
+        to: &str,
+        retry: &Retry,
+        missing: Option<KeyRead>,
+    ) -> SmbResult<()> {
         let from = source.entry.state().key.clone();
         if from == to {
             return Ok(());
@@ -303,6 +310,7 @@ impl Shared {
         if slot(to, fold).starts_with(&slot(&dir_prefix(&from), fold)) {
             return Err(SmbError::InvalidParameter);
         }
+        let missing = missing.map(Arc::new);
         let mut subtree = self.overlay.hold_below(&from)?;
         self.await_deletes(&subtree, retry).await?;
         for _ in 0..ATTEMPTS {
@@ -319,8 +327,17 @@ impl Shared {
             };
             let (shared, held, entries) = (Arc::clone(self), source.another(), subtree.entries());
             let (name, target) = (from.clone(), to.to_owned());
+            let missing = missing.clone();
             let moved = spawn_blocking(move || {
-                commit_dir(&shared, &held, &entries, &name, &target, &listed)
+                commit_dir(
+                    &shared,
+                    &held,
+                    &entries,
+                    &name,
+                    &target,
+                    &listed,
+                    missing.as_deref(),
+                )
             })
             .await
             .map_err(|e| SmbError::Io(io::Error::other(e)))??;
@@ -766,6 +783,7 @@ fn commit_dir(
     from: &str,
     to: &str,
     listed: &Listed,
+    missing: Option<&KeyRead>,
 ) -> SmbResult<Option<Committed>> {
     let cache = shared.local()?;
     let root = &held.entry;
@@ -789,7 +807,7 @@ fn commit_dir(
         .cloned()
         .collect();
     let tombs = shared.overlay.lock_tombs();
-    let reserved = shared.overlay.reserve(to, root, None)?;
+    let reserved = shared.overlay.reserve(to, root, None, missing)?;
     #[cfg(test)]
     super::jobs::pause_blocking(&shared.jobs.pause_reserved);
 

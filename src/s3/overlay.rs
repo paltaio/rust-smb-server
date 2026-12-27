@@ -18,6 +18,7 @@ use tracing::error;
 
 use crate::error::{SmbError, SmbResult};
 
+use super::cache::KeyRead;
 use super::cachedir::CacheDir;
 use super::client::MAX_DELETE_KEYS;
 use super::dirmove::{Batch, Left};
@@ -1737,20 +1738,29 @@ impl Overlay {
         Ok(Some(self.held(entry)))
     }
 
+    #[cfg(test)]
+    fn insert_new(self: &Arc<Self>, entry: Arc<Entry>) -> SmbResult<Held> {
+        self.insert_if_unchanged(entry, || false)
+    }
+
     /// Puts `entry` in the overlay with a hold on it. Looking and putting are
     /// one step, so two creates of one name never both succeed. A key to delete
     /// from the bucket may be there still, so the entry's key may exist.
     ///
     /// # Errors
     ///
-    /// Fails with `Exists` if an entry for the name is there or a rename has
-    /// reserved it, with `Sharing` below a directory that is being renamed,
-    /// and with `PathNotFound` below a directory that is gone.
-    pub(super) fn insert_new(self: &Arc<Self>, entry: Arc<Entry>) -> SmbResult<Held> {
+    /// Fails with `Exists` if the name changed since lookup, is held or is
+    /// reserved, with `Sharing` below a directory that is being renamed, and
+    /// with `PathNotFound` below a directory that is gone.
+    pub(super) fn insert_if_unchanged(
+        self: &Arc<Self>,
+        entry: Arc<Entry>,
+        changed: impl FnOnce() -> bool,
+    ) -> SmbResult<Held> {
         let key = entry.state().key.clone();
         let slot = self.slot(&key);
         let mut index = self.lock();
-        if index.at(&slot).next().is_some() || index.reserved.contains(&slot) {
+        if changed() || index.at(&slot).next().is_some() || index.reserved.contains(&slot) {
             return Err(SmbError::Exists);
         }
         if index.below(&index.moving, &key) {
@@ -2056,14 +2066,16 @@ impl Overlay {
     ///
     /// # Errors
     ///
-    /// Fails with `Exists` if another entry holds the name or another rename
-    /// has reserved it, with `Sharing` below a directory that is being
-    /// renamed, and with `PathNotFound` below a directory that is gone.
+    /// Fails with `Exists` if a missing target changed since lookup, another
+    /// entry holds the name or another rename has reserved it, with `Sharing`
+    /// below a directory being renamed, and with `PathNotFound` below one
+    /// that is gone.
     pub(super) fn reserve(
         &self,
         to: &str,
         entry: &Arc<Entry>,
         replaced: Option<&Arc<Entry>>,
+        missing: Option<&KeyRead>,
     ) -> SmbResult<Reservation<'_>> {
         let mut index = self.lock();
         let name = index.slot(to);
@@ -2073,7 +2085,10 @@ impl Overlay {
         if index.dead_above(to) {
             return Err(SmbError::PathNotFound);
         }
-        if index.taken(to, entry, replaced) || !index.reserved.insert(name.clone()) {
+        if missing.is_some_and(KeyRead::changed)
+            || index.taken(to, entry, replaced)
+            || !index.reserved.insert(name.clone())
+        {
             return Err(SmbError::Exists);
         }
         Ok(Reservation {
@@ -3251,7 +3266,7 @@ mod tests {
         let ahead = Arc::new(ReadAhead::new());
         let renamed = plain("f");
         let _renamed = overlay.insert_new(Arc::clone(&renamed)).unwrap();
-        let reservation = overlay.reserve("T", &renamed, None).unwrap();
+        let reservation = overlay.reserve("T", &renamed, None, None).unwrap();
         assert!(overlay.take_found(found_file("t"), &ahead, None).is_err());
         assert_eq!(overlay.len(), 1);
         drop(reservation);
@@ -4383,15 +4398,27 @@ mod tests {
         let replaced = plain("T");
         let _a = overlay.insert_new(Arc::clone(&renamed)).unwrap();
         let _t = overlay.insert_new(Arc::clone(&replaced)).unwrap();
-        assert!(overlay.reserve("t", &renamed, None).is_err(), "t is held");
-        let reservation = overlay.reserve("t", &renamed, Some(&replaced)).unwrap();
-        assert!(overlay.reserve("T", &renamed, Some(&replaced)).is_err());
+        assert!(
+            overlay.reserve("t", &renamed, None, None).is_err(),
+            "t is held"
+        );
+        let reservation = overlay
+            .reserve("t", &renamed, Some(&replaced), None)
+            .unwrap();
+        assert!(
+            overlay
+                .reserve("T", &renamed, Some(&replaced), None)
+                .is_err()
+        );
         assert!(overlay.insert_new(plain("free")).is_ok());
         overlay.lock().vacate("T", &replaced);
         assert!(overlay.insert_new(plain("t")).is_err(), "reserved");
         drop(reservation);
         assert!(overlay.insert_new(plain("t")).is_ok());
-        assert!(overlay.reserve("a", &renamed, None).is_ok(), "its own name");
+        assert!(
+            overlay.reserve("a", &renamed, None, None).is_ok(),
+            "its own name"
+        );
     }
 
     #[test]
@@ -4679,7 +4706,7 @@ mod tests {
             Err(SmbError::PathNotFound)
         ));
         assert!(matches!(
-            overlay.reserve("d/f", &plain("x"), None),
+            overlay.reserve("d/f", &plain("x"), None, None),
             Err(SmbError::PathNotFound)
         ));
         let ahead = Arc::new(ReadAhead::new());
@@ -4719,7 +4746,7 @@ mod tests {
         let renamed = plain("x");
         let _x = overlay.insert_new(Arc::clone(&renamed)).unwrap();
         assert!(matches!(
-            overlay.reserve("D/h", &renamed, None),
+            overlay.reserve("D/h", &renamed, None, None),
             Err(SmbError::Sharing)
         ));
         assert!(
@@ -4772,7 +4799,7 @@ mod tests {
         let renamed = plain("m");
         let _m = overlay.insert_new(Arc::clone(&renamed)).unwrap();
         assert!(matches!(
-            overlay.reserve("e/y", &renamed, None),
+            overlay.reserve("e/y", &renamed, None, None),
             Err(SmbError::Sharing)
         ));
         assert!(matches!(
@@ -4780,7 +4807,7 @@ mod tests {
             Err(SmbError::Sharing)
         ));
         assert!(
-            overlay.reserve("e", &renamed, None).is_ok(),
+            overlay.reserve("e", &renamed, None, None).is_ok(),
             "the name of the directory itself is not below it"
         );
 

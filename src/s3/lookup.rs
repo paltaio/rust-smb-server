@@ -9,7 +9,7 @@ use crate::error::{SmbError, SmbResult};
 use crate::path::{SmbPath, is_valid_component};
 
 use super::backend::Shared;
-use super::cache::Known;
+use super::cache::{KeyRead, Known};
 use super::client::{ListRequest, MAX_LISTED};
 use super::error::S3Error;
 use super::keys::{
@@ -40,6 +40,12 @@ pub(super) struct FileRef {
     /// The name as the store spells it.
     pub(super) name: String,
     pub(super) head: Arc<ObjectHead>,
+}
+
+/// A miss stays registered until the caller claims the name or gives it up.
+pub(super) enum Located {
+    Present(Held),
+    Missing(KeyRead),
 }
 
 /// What a name resolves to.
@@ -153,16 +159,28 @@ impl Shared {
     /// A hold on the entry of the overlay that `path` names: one that holds
     /// changes, else one for what the bucket has there.
     pub(super) async fn locate(self: &Arc<Self>, path: &SmbPath, retry: &Retry) -> SmbResult<Held> {
+        match self.locate_name(path, retry).await? {
+            Located::Present(held) => Ok(held),
+            Located::Missing(_) => Err(SmbError::NotFound),
+        }
+    }
+
+    pub(super) async fn locate_name(
+        self: &Arc<Self>,
+        path: &SmbPath,
+        retry: &Retry,
+    ) -> SmbResult<Located> {
         let key = path_key(&self.prefix, path.components())?;
         for _ in 0..super::retry::FOREGROUND_ATTEMPTS {
             let read = self.read_key(&key);
             let observed = match self.overlay.begin_lookup(&key) {
-                Lookup::Pending(held) => return Ok(held),
+                Lookup::Pending(held) => return Ok(Located::Present(held)),
                 Lookup::Store(observed) => observed,
             };
             let mut found = match self.lookup(path, retry).await {
                 Ok(found) => found,
                 Err(SmbError::NotFound | SmbError::PathNotFound) if read.changed() => continue,
+                Err(SmbError::NotFound) => return Ok(Located::Missing(read)),
                 Err(e) => return Err(e),
             };
             // Some stores answer HEAD for any spelling of one object.
@@ -180,11 +198,14 @@ impl Shared {
             }
             #[cfg(test)]
             super::jobs::pause(&self.jobs.pause_found).await;
-            if let Some(held) = self
+            match self
                 .overlay
-                .try_take_found(found, &self.ahead, observed, || read.changed())?
+                .try_take_found(found, &self.ahead, observed, || read.changed())
             {
-                return Ok(held);
+                Ok(Some(held)) => return Ok(Located::Present(held)),
+                Ok(None) => continue,
+                Err(SmbError::NotFound) => return Ok(Located::Missing(read)),
+                Err(e) => return Err(e),
             }
         }
         Err(SmbError::Sharing)
@@ -417,7 +438,7 @@ impl Shared {
                 None => Known::Missing,
             },
         };
-        read.publish(known.clone());
+        read.publish(key, known.clone());
         Ok(known)
     }
 
@@ -442,7 +463,7 @@ impl Shared {
                 }
             }
         };
-        read.publish(known.clone());
+        read.publish(key, known.clone());
         Ok(known)
     }
 

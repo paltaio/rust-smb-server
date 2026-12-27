@@ -12,10 +12,12 @@ use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
 
 use super::backend::Shared;
+use super::cache::KeyRead;
 use super::data::disk_error;
 use super::dirmove::Left;
 use super::entry::{Entry, Sealed, State};
 use super::keys::{RowKind, child_key, dir_prefix, last_name, path_below, slot};
+use super::lookup::Located;
 use super::overlay::{Held, Moving};
 use super::record::RecordId;
 use super::retry::Retry;
@@ -56,30 +58,31 @@ impl Shared {
             if slot(&key, fold) == slot(&held_key, fold) {
                 self.refuse_case_duplicate(&parent.key, &held_key, &key, &retry)
                     .await?;
-                return self.rename_dir(source, key, &retry).await;
+                return self.rename_dir(source, key, &retry, None).await;
             }
         }
         let mut attempts = 0;
         loop {
-            let target = match self.locate(to, &retry).await {
-                Ok(target) => Some(target),
-                Err(SmbError::NotFound) => None,
-                Err(e) => return Err(e),
-            };
-            let target = match target {
-                Some(target) if Arc::ptr_eq(&target.entry, &source.entry) => None,
-                Some(_) if !replace => return Err(SmbError::Exists),
-                Some(target) if target.entry.is_dir() => return Err(SmbError::AccessDenied),
-                Some(_) if source.entry.is_dir() => return Err(SmbError::AccessDenied),
-                other => other,
+            let (target, missing) = match self.locate_name(to, &retry).await? {
+                Located::Missing(read) => (None, Some(read)),
+                Located::Present(target) if Arc::ptr_eq(&target.entry, &source.entry) => {
+                    (None, None)
+                }
+                Located::Present(_) if !replace => return Err(SmbError::Exists),
+                Located::Present(target) if target.entry.is_dir() || source.entry.is_dir() => {
+                    return Err(SmbError::AccessDenied);
+                }
+                Located::Present(target) => (Some(target), None),
             };
             if source.entry.is_dir() {
-                return self.rename_dir(source, key, &retry).await;
+                return self.rename_dir(source, key, &retry, missing).await;
             }
             let (shared, moving, key) = (Arc::clone(self), source.another(), key.clone());
-            let done = spawn_blocking(move || rename_file(&shared, &moving, &key, target))
-                .await
-                .map_err(|e| SmbError::Io(io::Error::other(e)))?;
+            let done = spawn_blocking(move || {
+                rename_file(&shared, &moving, &key, target, missing.as_ref())
+            })
+            .await
+            .map_err(|e| SmbError::Io(io::Error::other(e)))?;
             // A name that another change took since the lookup is looked up
             // again, to be replaced.
             attempts += 1;
@@ -168,7 +171,13 @@ struct Replaced<'a> {
 /// Moves the entry of `source` to `to`, in this order: the record of the
 /// entry `replaced`, which becomes a tombstone record of its keys to delete
 /// or goes; the record of the moved entry, with its new key; the overlay.
-fn rename_file(shared: &Shared, source: &Held, to: &str, replaced: Option<Held>) -> SmbResult<()> {
+fn rename_file(
+    shared: &Shared,
+    source: &Held,
+    to: &str,
+    replaced: Option<Held>,
+    missing: Option<&KeyRead>,
+) -> SmbResult<()> {
     let cache = shared.local()?;
     let entry = &source.entry;
     let other = replaced.as_ref().map(|held| &held.entry);
@@ -184,7 +193,7 @@ fn rename_file(shared: &Shared, source: &Held, to: &str, replaced: Option<Held>)
         gone_after(&state.gone, &state.key, state.in_bucket(), to)
     };
     let tombs = shared.overlay.lock_tombs();
-    let _reserved = shared.overlay.reserve(to, entry, other)?;
+    let _reserved = shared.overlay.reserve(to, entry, other, missing)?;
     #[cfg(test)]
     super::jobs::pause_blocking(&shared.jobs.pause_reserved);
 

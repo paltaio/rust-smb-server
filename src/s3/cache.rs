@@ -2,8 +2,8 @@
 //! entries of directories.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
@@ -268,23 +268,21 @@ struct Changes {
     epoch: Arc<AtomicU64>,
 }
 
-pub(super) struct KeyRead<'a> {
-    shared: &'a Shared,
-    key: &'a str,
+pub(super) struct KeyRead {
+    cache: Arc<Mutex<MetaCache>>,
     name: Slot,
     epoch: Arc<AtomicU64>,
     start: u64,
 }
 
 impl Shared {
-    pub(super) fn read_key<'a>(&'a self, key: &'a str) -> KeyRead<'a> {
+    pub(super) fn read_key(&self, key: &str) -> KeyRead {
         let name = slot(key, self.case_insensitive);
         let mut cache = self.cache();
         let changes = cache.changes.entry(name.clone()).or_default();
         changes.readers += 1;
         KeyRead {
-            shared: self,
-            key,
+            cache: Arc::clone(&self.cache),
             name,
             epoch: Arc::clone(&changes.epoch),
             start: changes.epoch.load(Ordering::Acquire),
@@ -299,22 +297,23 @@ impl super::backend::S3Backend {
     }
 }
 
-impl KeyRead<'_> {
+impl KeyRead {
     pub(super) fn changed(&self) -> bool {
         self.epoch.load(Ordering::Acquire) != self.start
     }
 
-    pub(super) fn publish(&self, known: Known) {
-        let mut cache = self.shared.cache();
+    pub(super) fn publish(&self, key: &str, known: Known) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        debug_assert_eq!(self.name, slot(key, cache.fold));
         if !self.changed() {
-            cache.put_known(self.key, known, Instant::now());
+            cache.put_known(key, known, Instant::now());
         }
     }
 }
 
-impl Drop for KeyRead<'_> {
+impl Drop for KeyRead {
     fn drop(&mut self) {
-        let mut cache = self.shared.cache();
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(changes) = cache.changes.get_mut(&self.name) {
             changes.readers -= 1;
             if changes.readers == 0 {

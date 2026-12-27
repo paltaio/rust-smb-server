@@ -12,6 +12,7 @@ use crate::path::SmbPath;
 use crate::utils::now_filetime;
 
 use super::backend::{Shared, changes};
+use super::cache::KeyRead;
 use super::cachedir::new_id;
 use super::change;
 use super::data::disk_error;
@@ -19,6 +20,7 @@ use super::entry::Entry;
 use super::error::S3Error;
 use super::handle::S3Handle;
 use super::keys::{child_key, dir_prefix};
+use super::lookup::Located;
 use super::meta;
 use super::overlay::{Fence, Held, Writes};
 use super::retry::Retry;
@@ -43,14 +45,14 @@ impl Shared {
         }
         let retry = self.retry();
         for _ in 0..ATTEMPTS {
-            match self.locate(path, &retry).await {
-                Ok(held) => return self.open_existing(held, opts).await,
-                Err(SmbError::NotFound) if creates(opts.intent) && !self.read_only => {
-                    if let Some(opened) = self.create(path, opts, &retry).await? {
+            match self.locate_name(path, &retry).await? {
+                Located::Present(held) => return self.open_existing(held, opts).await,
+                Located::Missing(read) if creates(opts.intent) && !self.read_only => {
+                    if let Some(opened) = self.create(path, opts, &retry, read).await? {
                         return Ok(opened);
                     }
                 }
-                Err(e) => return Err(e),
+                Located::Missing(_) => return Err(SmbError::NotFound),
             }
         }
         Err(SmbError::Sharing)
@@ -98,6 +100,7 @@ impl Shared {
         path: &SmbPath,
         opts: OpenOptions,
         retry: &Retry,
+        read: KeyRead,
     ) -> SmbResult<Option<Opened>> {
         let parent = self.parent_dir(path, retry).await?;
         let name = path.file_name().ok_or(SmbError::NameInvalid)?;
@@ -106,9 +109,9 @@ impl Shared {
         super::jobs::pause(&self.jobs.pause_create).await;
         let now = now_filetime();
         let held = if opts.directory {
-            self.create_dir(key, now, retry).await?
+            self.create_dir(key, now, retry, read).await?
         } else {
-            self.create_file(key, now).await?
+            self.create_file(key, now, read).await?
         };
         let Some(held) = held else {
             return Ok(None);
@@ -120,13 +123,19 @@ impl Shared {
     /// Makes the file `key`: its data file and its entry. The work runs on
     /// a thread of its own, so an open that is dropped does not leave a data
     /// file without an entry.
-    async fn create_file(self: &Arc<Self>, key: String, now: u64) -> SmbResult<Option<Held>> {
+    async fn create_file(
+        self: &Arc<Self>,
+        key: String,
+        now: u64,
+        read: KeyRead,
+    ) -> SmbResult<Option<Held>> {
         let local = Arc::clone(self.local.as_ref().ok_or(SmbError::AccessDenied)?);
         let overlay = Arc::clone(&self.overlay);
         let id = new_id().map_err(SmbError::Io)?;
         spawn_blocking(move || {
             let data = local.create_data(&id, 0).map_err(disk_error)?;
-            let held = overlay.insert_new(Entry::created_file(key, id.clone(), now, data));
+            let entry = Entry::created_file(key, id.clone(), now, data);
+            let held = overlay.insert_if_unchanged(entry, || read.changed());
             if held.is_err() {
                 let _ = local.remove_data(&id);
             }
@@ -144,8 +153,11 @@ impl Shared {
         key: String,
         now: u64,
         retry: &Retry,
+        read: KeyRead,
     ) -> SmbResult<Option<Held>> {
-        let Some(held) = created(self.overlay.insert_new(Entry::created_dir(key, now)))? else {
+        let entry = Entry::created_dir(key, now);
+        let made = self.overlay.insert_if_unchanged(entry, || read.changed());
+        let Some(held) = created(made)? else {
             return Ok(None);
         };
         let task = tokio::spawn({
