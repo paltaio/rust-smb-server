@@ -725,6 +725,41 @@ async fn the_file_that_rested_longest_is_stored_first() {
 }
 
 #[tokio::test]
+async fn refreshed_etag_aborted_complete_preserves_local_data() {
+    let mut rig = Rig::writable_with(held).await;
+    let key = "changed.bin";
+    let size = 5 * MIB + 1000;
+    let first = put(rig.store(), key, pattern(1, size)).await;
+    let file = rig.smb.create(key, open_rw()).await.unwrap();
+    let mut expected = pattern(2, size).to_vec();
+    let refreshed = put(rig.store(), key, &expected).await;
+    assert_ne!(first, refreshed);
+    assert_eq!(rig.smb.read(file.id, 0, 16).await.unwrap(), expected[..16]);
+    assert_eq!(rig.smb.write(file.id, 0, b"local").await, Ok(5));
+    expected[..5].copy_from_slice(b"local");
+    rig.smb.close(file.id).await;
+
+    rig.proxy
+        .inject(is_complete, Fault::Reply(Reply::error(503, "SlowDown")), 1);
+    rig.proxy.inject(
+        is_complete,
+        Fault::Reply(Reply::error(404, "NoSuchUpload")),
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    let result = sync(&rig.backend).await;
+    assert_eq!(rig.proxy.count(is_complete), 2);
+    assert_eq!(stored(&rig, key).await.1.etag, refreshed);
+    assert_eq!(result.unwrap_err().code(), Some("NoSuchUpload"));
+    let kept = records(&rig);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].key, key);
+    assert_eq!(kept[0].local.as_ref().unwrap().len, size as u64);
+    assert_eq!(left(&rig, "data"), 1);
+    assert_eq!(sha(&rig.smb.contents(key, 60_000).await), sha(&expected));
+}
+
+#[tokio::test]
 async fn a_complete_whose_answer_is_lost_is_confirmed_by_a_lookup_of_the_object() {
     let mut rig = Rig::writable_with(uploading).await;
     put(rig.store(), "old.bin", &pattern(1, 13 * MIB)).await;

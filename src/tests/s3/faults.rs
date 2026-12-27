@@ -893,6 +893,26 @@ async fn a_retried_complete_fails_when_the_key_still_has_its_old_object() {
 }
 
 #[tokio::test]
+async fn a_retried_complete_rejects_an_unrelated_object_of_the_same_size() {
+    let (bucket, proxy) = through_a_proxy().await;
+    let (id, parts, size) = pending_upload(&bucket, KEY).await;
+    put(&bucket.client, KEY, pattern(1, size as usize)).await;
+    proxy.inject(completes, Fault::Reply(Reply::error(503, "SlowDown")), 1);
+    proxy.inject(
+        completes,
+        Fault::Reply(Reply::error(404, "NoSuchUpload")),
+        1,
+    );
+    let client = bucket.client_at(proxy.addr, fast_retries);
+    let error = client
+        .complete_multipart_upload(KEY, &id, &parts, size, None, foreground())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("NoSuchUpload"));
+    assert_eq!(proxy.count(completes), 2);
+}
+
+#[tokio::test]
 async fn a_retried_complete_succeeds_when_the_key_has_a_new_object() {
     let (bucket, proxy) = through_a_proxy().await;
     let (id, parts, size) = pending_upload(&bucket, KEY).await;

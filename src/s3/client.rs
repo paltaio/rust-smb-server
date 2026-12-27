@@ -585,12 +585,9 @@ impl S3Client {
     /// Returns the ETag of the object.
     ///
     /// When an attempt fails and a later one answers `NoSuchUpload`, the
-    /// store may have completed the upload before the answer got lost. The
-    /// call then succeeds if the object is there with `expected_size` bytes
-    /// and an ETag other than `replaced_etag`, the ETag the key had before
-    /// the upload (`None` for a key that did not exist). It fails with
-    /// `NoSuchUpload` if the object is not there or is not that one, and with
-    /// the error of the lookup if that fails for another reason.
+    /// store may have completed the upload before the answer got lost.
+    /// Accept the object only if its size and multipart ETag match the
+    /// uploaded parts and its ETag differs from the previous one.
     pub(crate) async fn complete_multipart_upload(
         &self,
         key: &str,
@@ -631,7 +628,8 @@ impl S3Client {
                     return match self.head_object(key, retry).await {
                         Ok(head)
                             if head.size == expected_size
-                                && replaced.as_deref() != Some(head.etag.as_str()) =>
+                                && replaced.as_deref() != Some(head.etag.as_str())
+                                && multipart_etag(parts).as_deref() == Some(head.etag.as_str()) =>
                         {
                             Ok(head.etag)
                         }
@@ -825,6 +823,20 @@ fn check_key(key: &str) -> Result<(), S3Error> {
         return Err(S3Error::InvalidArgument("the key is empty"));
     }
     Ok(())
+}
+
+/// The multipart ETag is the MD5 of the binary part digests followed by
+/// the part count. Stores with opaque part ETags cannot confirm a lost reply.
+fn multipart_etag(parts: &[CompletedPart]) -> Option<String> {
+    let mut digest = Md5::new();
+    for part in parts {
+        let hex = part.etag.strip_prefix('"')?.strip_suffix('"')?;
+        if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        digest.update(u128::from_str_radix(hex, 16).ok()?.to_be_bytes());
+    }
+    Some(format!("\"{:x}-{}\"", digest.finalize(), parts.len()))
 }
 
 fn check_part_number(part_number: u32) -> Result<String, S3Error> {

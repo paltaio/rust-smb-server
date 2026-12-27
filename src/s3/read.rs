@@ -68,6 +68,9 @@ impl Entry {
             return;
         }
         if let Some(base) = state.base.take() {
+            if state.key == key {
+                state.prior = Some(head.etag.clone()).filter(|etag| !etag.is_empty());
+            }
             // The new pin is taken before the old one ends, so a version
             // that stays is never unpinned and the chunks other reads have
             // in flight for it are still kept.
@@ -414,6 +417,28 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::s3::entry::State;
+
+    #[test]
+    fn a_read_refresh_updates_only_the_etag_of_the_target_key() {
+        let ahead = Arc::new(ReadAhead::new());
+        let mut state = State::new("file".to_owned(), false);
+        state.base = Some(Base::at("file"));
+        state.prior = Some("\"e\"".to_owned());
+        let entry = Entry::from_state(state);
+        let refresh = |etag: &str| {
+            let mut head = Base::at("file").head;
+            Arc::make_mut(&mut head).etag = etag.to_owned();
+            entry.follow_head(&ahead, "file", head);
+        };
+        refresh("\"new\"");
+        assert_eq!(entry.state().prior.as_deref(), Some("\"new\""));
+        refresh("");
+        assert_eq!(entry.state().prior, None);
+        entry.state().key = "moved".to_owned();
+        refresh("\"source\"");
+        assert_eq!(entry.state().prior, None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_waiter_stops_at_its_own_deadline() {
