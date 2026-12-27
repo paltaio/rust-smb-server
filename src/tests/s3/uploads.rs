@@ -656,6 +656,89 @@ async fn requests_the_store_fails_are_tried_again() {
 }
 
 #[tokio::test]
+async fn permanent_part_failure_aborts_sibling_retries() {
+    let mut rig = Rig::writable_with(|b| held(b).upload_concurrency(2)).await;
+    let first = |seen: &Seen| is_part_put(seen) && param(seen, "partNumber") == "1";
+    let second = |seen: &Seen| is_part_put(seen) && param(seen, "partNumber") == "2";
+    let deny = Arc::new(Notify::new());
+    rig.proxy.inject(
+        first,
+        Fault::HoldReply(deny.clone(), Reply::error(403, "AccessDenied")),
+        1,
+    );
+    rig.proxy.inject(
+        second,
+        Fault::Reply(Reply::error(503, "SlowDown")),
+        usize::MAX,
+    );
+    let file = rig.smb.create("denied.bin", create_file()).await.unwrap();
+    assert_eq!(rig.smb.write(file.id, PART, b"x").await, Ok(1));
+    rig.smb.close(file.id).await;
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 1, first).await;
+    wait_for_requests(&rig.proxy, 2, second).await;
+    let id = last_part_upload_id(&rig.proxy);
+
+    deny.notify_one();
+    let error = tokio::time::timeout(Duration::from_secs(2), rig.backend.sync())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "sync stalled after AccessDenied, part 2 attempts: {}, aborts: {}",
+                rig.proxy.count(second),
+                rig.proxy.count(is_abort)
+            )
+        })
+        .unwrap_err();
+    assert_eq!(error.http_status(), Some(403));
+    assert_eq!(error.code(), Some("AccessDenied"));
+    let failures = rig.backend.failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, "denied.bin");
+    assert_eq!(failures[0].1.http_status(), Some(403));
+    assert_eq!(failures[0].1.code(), Some("AccessDenied"));
+    assert_eq!(
+        rig.proxy
+            .count(|s| is_abort(s) && param(s, "uploadId") == id),
+        1
+    );
+    let attempts = rig.proxy.count(second);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.proxy.count(second), attempts);
+}
+
+#[tokio::test]
+async fn a_stalled_abort_keeps_the_upload_id_and_reports_the_part_error() {
+    let mut rig = Rig::writable_with(|b| held(b).upload_concurrency(1)).await;
+    rig.proxy.inject(
+        is_part_put,
+        Fault::Reply(Reply::error(403, "AccessDenied")),
+        1,
+    );
+    rig.proxy.inject(is_abort, Fault::Stall, 1);
+    let file = rig.smb.create("retry.bin", create_file()).await.unwrap();
+    assert_eq!(rig.smb.write(file.id, PART, b"x").await, Ok(1));
+    rig.smb.close(file.id).await;
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 1, is_abort).await;
+    let id = last_part_upload_id(&rig.proxy);
+    let error = tokio::time::timeout(Duration::from_secs(2), rig.backend.sync())
+        .await
+        .expect("a stalled abort delayed the part error")
+        .unwrap_err();
+    assert_eq!(error.code(), Some("AccessDenied"));
+
+    let rig = rig.restart_with(uploading).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(
+        rig.proxy
+            .count(|s| is_abort(s) && param(s, "uploadId") == id),
+        2
+    );
+    assert_eq!(stored(&rig, "retry.bin").await.0[PART as usize], b'x');
+}
+
+#[tokio::test]
 async fn uploads_run_the_upload_concurrency_at_a_time_and_parts_too() {
     let mut rig = Rig::writable_with(|b| held(b).upload_concurrency(2)).await;
     let gate = Arc::new(Notify::new());

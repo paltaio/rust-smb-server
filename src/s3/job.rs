@@ -501,9 +501,8 @@ impl Job<'_> {
     /// would delete the object just stored. A key that names the object at
     /// `key` leaves the records of the keys to delete, without a delete. One
     /// that names another object stays, and hides its own spelling only. The
-    /// job's note that it writes the slot of `key` keeps the variants from
-    /// being deleted meanwhile. The requests stop with the backend, not with
-    /// the job.
+    /// job holds the slot of `key` to prevent deletion of the variants
+    /// meanwhile. The requests stop with the backend, not with the job.
     async fn settle_variants(&self, key: &str) -> Result<(), Halt> {
         let retry = Retry::until(&self.shared.jobs.stop);
         let found = self
@@ -531,7 +530,7 @@ impl Job<'_> {
             }
         };
         if let Some(upload) = stale {
-            self.abort(&upload.key, &upload.id).await;
+            self.abort(&upload.key, &upload.id, false).await;
         }
     }
 
@@ -792,6 +791,7 @@ impl Job<'_> {
             Ok(()) => self.send_parts(&id, len, part_size, part).await,
             Err(halt) => Err(halt),
         };
+        let part_failed = matches!(sent, Err(Halt::Failed(_)));
         let done = match sent {
             Ok(parts) => client
                 .complete_multipart_upload(key, &id, &parts, len, prior, self.retry())
@@ -800,14 +800,14 @@ impl Job<'_> {
             Err(halt) => Err(halt),
         };
         if done.is_err() {
-            self.abort(key, &id).await;
+            self.abort(key, &id, part_failed).await;
         }
         done
     }
 
-    /// Sends the parts, up to the upload concurrency of them at once. After
-    /// the first failure or stop no part starts, and the ones in flight
-    /// finish.
+    /// Sends up to the upload concurrency in parallel. A stop lets requests
+    /// in flight finish. A failed part cancels the others, which could keep
+    /// retrying indefinitely.
     async fn send_parts(
         &self,
         id: &str,
@@ -838,10 +838,13 @@ impl Job<'_> {
                 }
             }
         }
-        while let Some(joined) = sending.join_next().await {
+        while failure.is_none()
+            && let Some(joined) = sending.join_next().await
+        {
             note(joined, &mut sent, &mut failure);
         }
         if let Some(failure) = failure {
+            sending.shutdown().await;
             return Err(self.halt(failure));
         }
         if sent.len() as u64 != len.div_ceil(part_size) {
@@ -851,18 +854,20 @@ impl Job<'_> {
         Ok(sent)
     }
 
-    /// Aborts the multipart upload `id` of `key`. The abort is not tied to the
-    /// stop of the job: it tries until the store takes it or the backend
-    /// ends, which leaves the id in the record of the entry for the next
-    /// backend.
-    async fn abort(&self, key: &str, id: &str) {
+    /// An abort can outlive a stopped job. After a permanent part failure,
+    /// bound the wait before reporting the error. An unconfirmed abort
+    /// leaves the upload id in the record for the next backend.
+    async fn abort(&self, key: &str, id: &str, part_failed: bool) {
         let retry = Retry::until(&self.shared.jobs.stop);
-        match self
-            .shared
-            .client
-            .abort_multipart_upload(key, id, retry)
-            .await
-        {
+        let abort = self.shared.client.abort_multipart_upload(key, id, retry);
+        let result = if part_failed {
+            tokio::time::timeout(Duration::from_secs(1), abort)
+                .await
+                .unwrap_or(Err(S3Error::TimedOut))
+        } else {
+            abort.await
+        };
+        match result {
             Ok(()) => {
                 let cleared = self
                     .blocking(|shared, entry| outcome::note_upload(shared, entry, None))
@@ -1005,6 +1010,9 @@ fn note(
 ) {
     match joined {
         Ok(Ok(part)) => sent.push(part),
+        // A stop leaves the part count short. Keep any error from a request
+        // that was still in flight when the job stopped.
+        Ok(Err(S3Error::Stopped)) => {}
         Ok(Err(e)) => {
             failure.get_or_insert(e);
         }
