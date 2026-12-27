@@ -55,6 +55,8 @@ pub struct S3BackendBuilder {
     /// Keeps the worker from starting jobs until a test lets it.
     #[cfg(test)]
     held_uploads: bool,
+    #[cfg(test)]
+    pub(crate) cache_volume: Option<crate::VolumeInfo>,
 }
 
 impl fmt::Debug for S3BackendBuilder {
@@ -110,6 +112,8 @@ impl S3Backend {
             max_dir_rename_objects: DEFAULT_MAX_DIR_RENAME_OBJECTS,
             #[cfg(test)]
             held_uploads: false,
+            #[cfg(test)]
+            cache_volume: None,
         }
     }
 }
@@ -343,6 +347,10 @@ impl S3BackendBuilder {
                 let opened = tokio::task::spawn_blocking(move || CacheDir::open(&dir, &who))
                     .await
                     .map_err(|e| cache_error(io::Error::other(e)))??;
+                #[cfg(test)]
+                {
+                    *opened.hooks.volume.lock().unwrap() = self.cache_volume;
+                }
                 Some(Arc::new(opened))
             }
         };

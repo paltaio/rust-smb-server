@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! lock          held while a backend uses the directory
+//! reserve       blocks for journal writes on a full volume
 //! identity      the endpoint, bucket, prefix and case setting the directory
 //!               belongs to
 //! data/<id>     the local data of an entry
@@ -12,6 +13,10 @@
 //! ```
 //!
 //! An id is 128 random bits as 32 hexadecimal digits.
+
+mod space;
+
+pub(super) use space::{Reservation, allocated};
 
 use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +42,7 @@ const SUBDIRS: [&str; 4] = ["data", "records", "conflicts", "tmp"];
 /// A cache directory this process holds the lock of.
 pub(crate) struct CacheDir {
     root: PathBuf,
+    space: space::Space,
     /// A committed move whose target could not be retired. Replacing
     /// renames hold the tombstone lock, so only one can reach this point.
     pending: Mutex<Option<(RecordId, TombstoneRecord)>>,
@@ -55,6 +61,7 @@ pub(crate) struct Hooks {
     pub(crate) refreshed: tokio::sync::Notify,
     pub(crate) creating_data: Mutex<Option<super::jobs::Gates>>,
     pub(crate) volume: Mutex<Option<VolumeInfo>>,
+    pub(crate) denials: AtomicUsize,
     #[cfg(unix)]
     pub(crate) fail_rename_sync: AtomicBool,
     pub(crate) record_writes: AtomicUsize,
@@ -213,6 +220,7 @@ impl CacheDir {
         }
         let dir = CacheDir {
             root: root.to_owned(),
+            space: space::Space::default(),
             pending: Mutex::new(None),
             lock,
             #[cfg(test)]
@@ -265,8 +273,14 @@ impl CacheDir {
             .create(true)
             .truncate(true)
             .open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
+        if let Err(error) = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = fs::remove_file(tmp);
+            return Err(error);
+        }
         Ok(tmp)
     }
 
@@ -301,15 +315,70 @@ impl CacheDir {
     /// Makes the data file of entry `id`, `len` bytes of holes. It holds the
     /// descriptor it was made with.
     pub(crate) fn create_data(&self, id: &RecordId, len: u64) -> io::Result<DataFile> {
+        self.create_for(id, len, len)
+    }
+
+    pub(super) fn create_for(&self, id: &RecordId, len: u64, end: u64) -> io::Result<DataFile> {
+        let claim = self.reservation();
+        if end != 0 {
+            self.admit(&claim, end, 0)?;
+        }
         let path = self.data_path(id);
         #[cfg(test)]
         super::jobs::pause_blocking(&self.hooks.creating_data);
         let file = data::create(&path, len)?;
-        Ok(DataFile::new(path, Some(file)))
+        Ok(DataFile::reserved(path, Some(file), claim))
     }
 
     pub(crate) fn remove_data(&self, id: &RecordId) -> io::Result<()> {
-        ignore_missing(fs::remove_file(self.data_path(id)))
+        ignore_missing(fs::remove_file(self.data_path(id)))?;
+        self.restore_reserve();
+        Ok(())
+    }
+
+    /// A full volume can leave no block for a tombstone. Retire the record
+    /// durably before removing the data it describes. Until then a failed
+    /// unlink must leave the old file usable.
+    pub(super) fn reclaim(
+        &self,
+        record: &TombstoneRecord,
+        recorded: bool,
+    ) -> io::Result<Option<io::Error>> {
+        let id = &record.id;
+        self.retry_replace(Some(id))?;
+        let _reserve = self.reclaim_guard()?;
+        let path = self.record_path(id);
+        let moved = self.root.join("tmp").join(format!("{id}.deleted"));
+        if recorded {
+            fs::rename(&path, &moved)?;
+        }
+        let result = self
+            .sync_parent(&path)
+            .and_then(|()| ignore_missing(fs::remove_file(self.data_path(id))));
+        if let Err(error) = result {
+            if recorded {
+                fs::rename(&moved, &path)?;
+                self.sync_parent(&path)?;
+            }
+            return Err(error);
+        }
+        #[cfg(test)]
+        self.hooks.log(RecordOp::Remove, id);
+        let failure = self.write_tombstone(record).err();
+        if let Err(error) = ignore_missing(fs::remove_file(moved)) {
+            warn!(%error, "could not remove the old record from the temporary directory");
+        }
+        Ok(failure)
+    }
+
+    fn write_tombstone(&self, record: &TombstoneRecord) -> io::Result<()> {
+        #[cfg(test)]
+        self.before_record(&record.id)?;
+        self.write_file(
+            record.id.as_str(),
+            self.record_path(&record.id),
+            &record.encode(),
+        )
     }
 
     /// Writes all of `bytes` at `offset` of a data file.
@@ -347,26 +416,24 @@ impl CacheDir {
     }
 
     fn store_record(&self, id: &RecordId, text: &str) -> io::Result<()> {
-        let tmp = self.stage_record(id, text)?;
-        let path = self.record_path(id);
-        fs::rename(tmp, &path)?;
-        self.sync_parent(&path)
+        #[cfg(test)]
+        self.before_record(id)?;
+        self.journal(text.len(), || {
+            self.write_file(id.as_str(), self.record_path(id), text)
+        })
     }
 
-    fn stage_record(&self, id: &RecordId, text: &str) -> io::Result<PathBuf> {
-        #[cfg(test)]
-        {
-            let skipped = self.hooks.record_write_skips.fetch_update(
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-                |n| n.checked_sub(1),
-            );
-            if skipped.is_err() {
-                self.hooks.take(&self.hooks.record_writes)?;
-            }
-            self.hooks.log(RecordOp::Write, id);
+    #[cfg(test)]
+    fn before_record(&self, id: &RecordId) -> io::Result<()> {
+        let skipped =
+            self.hooks
+                .record_write_skips
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if skipped.is_err() {
+            self.hooks.take(&self.hooks.record_writes)?;
         }
-        self.stage(id.as_str(), text)
+        self.hooks.log(RecordOp::Write, id);
+        Ok(())
     }
 
     pub(crate) fn remove_record(&self, id: &RecordId) -> io::Result<()> {
@@ -381,7 +448,9 @@ impl CacheDir {
             self.hooks.log(RecordOp::Remove, id);
         }
         ignore_missing(fs::remove_file(self.record_path(id)))?;
-        sync_dir(&self.root.join("records"))
+        sync_dir(&self.root.join("records"))?;
+        self.restore_reserve();
+        Ok(())
     }
 
     /// Commit the new name before touching the old target. Once committed,
@@ -410,7 +479,14 @@ impl CacheDir {
     /// Keep the previous inode until that sync succeeds, even on a full disk.
     #[cfg(unix)]
     fn commit_move(&self, id: &RecordId, text: &str) -> io::Result<()> {
-        let tmp = self.stage_record(id, text)?;
+        #[cfg(test)]
+        self.before_record(id)?;
+        self.journal(text.len(), || self.install_move(id, text))
+    }
+
+    #[cfg(unix)]
+    fn install_move(&self, id: &RecordId, text: &str) -> io::Result<()> {
+        let tmp = self.stage(id.as_str(), text)?;
         let path = self.record_path(id);
         let backup = tmp.with_extension("previous");
         let saved = match fs::hard_link(&path, &backup) {
@@ -529,6 +605,7 @@ impl CacheDir {
     /// written, rewritten or removed, or an unused data file cannot be
     /// deleted.
     pub(crate) fn recover(&self, prefix: &str, fold: bool) -> io::Result<Recovered> {
+        self.prepare_reserve();
         let mut names = list_names(&self.root.join("records"))?;
         names.sort();
         let inside = dir_prefix(prefix);
@@ -654,6 +731,18 @@ impl CacheDir {
         }
         sync_dir(&self.root.join("records"))?;
         sync_dir(&self.root.join("conflicts"))?;
+        self.restore_reserve();
+        for (entry, data) in &recovered.entries {
+            if let (Some(local), Some(data)) = (&entry.local, data) {
+                let file = data.file()?;
+                if let Err(error) = self.admit(&data.claim, local.len, allocated(&file)?) {
+                    if error.kind() != io::ErrorKind::StorageFull {
+                        return Err(error);
+                    }
+                    data.claim.block();
+                }
+            }
+        }
         Ok(recovered)
     }
 
@@ -791,7 +880,11 @@ impl CacheDir {
                     file.set_len(local.len)
                         .map_err(|e| format!("the data file cannot be resized: {e}"))?;
                 }
-                Some(DataFile::new(self.data_path(&entry.id), None))
+                Some(DataFile::reserved(
+                    self.data_path(&entry.id),
+                    None,
+                    self.reservation(),
+                ))
             }
         };
         keys.insert(name);

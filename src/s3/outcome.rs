@@ -57,7 +57,7 @@ pub(super) fn fill(
 ) -> SmbResult<bool> {
     let cache = shared.local()?;
     let _io = entry.lock_io();
-    let (held, pieces) = {
+    let (held, len, pieces) = {
         let state = entry.state();
         state.attached()?;
         let Some(local) = state.local() else {
@@ -65,6 +65,7 @@ pub(super) fn fill(
         };
         (
             Arc::clone(&local.file),
+            local.len,
             to_fill(&local.present, local.len, range),
         )
     };
@@ -72,7 +73,7 @@ pub(super) fn fill(
         && !pieces.is_empty()
     {
         let file = held.file().map_err(disk_error)?;
-        for piece in &pieces {
+        let result = pieces.iter().try_for_each(|piece| {
             let from = usize::try_from(piece.start - range.start)
                 .map_err(|_| SmbError::InvalidParameter)?;
             let to =
@@ -80,8 +81,10 @@ pub(super) fn fill(
             let bytes = data.get(from..to).ok_or(SmbError::InvalidParameter)?;
             cache
                 .write_data(&file, bytes, piece.start)
-                .map_err(disk_error)?;
-        }
+                .map_err(disk_error)
+        });
+        cache.account(&held.claim, &file, len);
+        result?;
     }
     let mut state = entry.state();
     let Some(local) = state
@@ -249,7 +252,7 @@ fn release_key(shared: &Shared, owners: &[Arc<Entry>], key: &str) -> SmbResult<(
 pub(super) fn local_copy(shared: &Shared, entry: &Entry) -> SmbResult<()> {
     let cache = shared.local()?;
     let _io = entry.lock_io();
-    ensure_local(cache, entry, None)?;
+    ensure_local(cache, entry, None, 0)?;
     Ok(())
 }
 
@@ -306,6 +309,7 @@ pub(super) fn landed(
     if !keeps_keys {
         entry.state().settled();
     }
+    cache.restore_reserve();
     recount_source(shared, entry);
     Ok(true)
 }

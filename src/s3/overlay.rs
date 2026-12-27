@@ -24,7 +24,7 @@ use super::client::MAX_DELETE_KEYS;
 use super::dirmove::{Batch, Left};
 use super::entry::{Counted, Entry, Progress, Sealed, State};
 use super::error::S3Error;
-use super::keys::{Row, RowKind, Slot, dir_prefix, join_key, parent_key, slot};
+use super::keys::{Row, RowKind, Slot, dir_prefix, join_key, parent_key, path_below, slot};
 use super::lookup::Found;
 use super::object::ObjectHead;
 use super::queue::Queue;
@@ -41,6 +41,8 @@ struct Tomb {
     due: Instant,
     /// Numbers the keys in the order they became keys to delete.
     seq: u64,
+    /// The data was reclaimed but the tombstone could not be written.
+    journal_error: Option<S3Error>,
     /// Why the key could not be deleted.
     failure: Option<S3Error>,
     /// A job waits for the key to go: it needs no pause in the deletes.
@@ -951,6 +953,7 @@ impl Index {
                 seq,
                 failure: None,
                 urgent: false,
+                journal_error: None,
             },
         );
     }
@@ -1562,7 +1565,7 @@ impl Overlay {
         let mut index = self.lock();
         let mut state = entry.state();
         let key = state.key.clone();
-        state.detached = true;
+        state.detach();
         index.recount(entry, &mut state, false);
         drop(state);
         index.vacate(&key, entry);
@@ -1593,7 +1596,7 @@ impl Overlay {
     /// the names. `prefix` is the key of the share root.
     pub(super) fn failures(&self, prefix: &str) -> Vec<(String, S3Error)> {
         let index = self.lock();
-        index
+        let mut failures: Vec<_> = index
             .entries
             .values()
             .filter_map(|entry| {
@@ -1601,9 +1604,16 @@ impl Overlay {
                 state
                     .failure
                     .clone()
+                    .or_else(|| state.space_error())
                     .map(|failure| (state.path(prefix), failure))
             })
-            .collect()
+            .collect();
+        failures.extend(index.tombs.iter().filter_map(|(key, tomb)| {
+            let error = tomb.journal_error.clone()?;
+            Some((path_below(prefix, key), error))
+        }));
+        failures.sort_by(|a, b| a.0.cmp(&b.0));
+        failures
     }
 
     fn lock(&self) -> Locked<'_> {
@@ -2044,7 +2054,7 @@ impl Overlay {
         }
         let mut state = entry.state();
         let key = state.key.clone();
-        state.detached = true;
+        state.detach();
         index.recount(entry, &mut state, false);
         drop(state);
         index.vacate(&key, entry);
@@ -2055,6 +2065,24 @@ impl Overlay {
     pub(super) fn unlinked(&self, entry: &Arc<Entry>, keys: &[String], id: &RecordId) {
         let mut index = self.lock();
         self.drop_entry(&mut index, entry, keys, id);
+        drop(index);
+        self.touch();
+    }
+
+    pub(super) fn unrecorded_delete(
+        &self,
+        entry: &Arc<Entry>,
+        record: &TombstoneRecord,
+        error: io::Error,
+    ) {
+        let mut index = self.lock();
+        self.drop_entry(&mut index, entry, &record.keys, &record.id);
+        let error = S3Error::Cache(Arc::new(error));
+        for key in &record.keys {
+            if let Some(tomb) = index.tombs.get_mut(key) {
+                tomb.journal_error = Some(error.clone());
+            }
+        }
         drop(index);
         self.touch();
     }

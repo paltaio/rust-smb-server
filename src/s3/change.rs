@@ -20,8 +20,8 @@ use crate::utils::now_filetime;
 
 use super::backend::Shared;
 use super::cache::Known;
-use super::cachedir::CacheDir;
-use super::data::disk_error;
+use super::cachedir::{CacheDir, allocated};
+use super::data::{DataFile, disk_error};
 use super::entry::{Base, Entry, Local, Own, Sealed, State};
 use super::error::S3Error;
 use super::keys::{RowKind, dir_prefix};
@@ -125,9 +125,10 @@ fn write_data(shared: &Shared, entry: &Entry, offset: u64, data: &[u8]) -> SmbRe
     let cache = shared.local()?;
     let _io = entry.lock_io();
     let _change = shared.overlay.first_change(entry)?;
-    let file = ensure_local(cache, entry, None)?;
     let end = offset + data.len() as u64;
-    if let Err(e) = cache.write_data(&file, data, offset) {
+    let mut local = ensure_local(cache, entry, None, end)?;
+    let file = &local.file;
+    if let Err(e) = cache.write_data(file, data, offset) {
         // Part of the bytes may be in the file. The next flush has to sync
         // them, and a file the write made longer is cut back.
         let mut state = entry.state();
@@ -139,6 +140,7 @@ fn write_data(shared: &Shared, entry: &Entry, offset: u64, data: &[u8]) -> SmbRe
         }
         return Err(disk_error(e));
     }
+    local.len = local.len.max(end);
     let now = now_filetime();
     commit(cache, entry, None, |state| {
         if let Some(local) = state.local_mut() {
@@ -152,14 +154,30 @@ fn write_data(shared: &Shared, entry: &Entry, offset: u64, data: &[u8]) -> SmbRe
     })
 }
 
+/// The io lock stays held until the final size and allocation are known,
+/// including when a write fails after allocating some of its blocks.
+pub(super) struct LocalFile<'a> {
+    cache: &'a CacheDir,
+    data: Arc<DataFile>,
+    file: Arc<File>,
+    len: u64,
+}
+
+impl Drop for LocalFile<'_> {
+    fn drop(&mut self) {
+        self.cache.account(&self.data.claim, &self.file, self.len);
+    }
+}
+
 /// The data file of the entry, made if the entry has none: `len` bytes long
 /// with none of them present, or as long as the entry. The caller holds the
 /// `io` lock.
-pub(super) fn ensure_local(
-    cache: &CacheDir,
+pub(super) fn ensure_local<'a>(
+    cache: &'a CacheDir,
     entry: &Entry,
     len: Option<u64>,
-) -> SmbResult<Arc<File>> {
+    end: u64,
+) -> SmbResult<LocalFile<'a>> {
     let (id, len) = {
         let mut state = entry.state();
         if entry.is_dir() {
@@ -168,13 +186,33 @@ pub(super) fn ensure_local(
         state.attached()?;
         if let Some(local) = state.local() {
             let data = Arc::clone(&local.file);
+            let size = local.len;
             drop(state);
-            return data.file().map_err(disk_error);
+            let file = data.file().map_err(disk_error)?;
+            if end > size || (data.claim.blocked() && len.is_none()) {
+                cache
+                    .admit(
+                        &data.claim,
+                        end.max(size),
+                        allocated(&file).map_err(disk_error)?,
+                    )
+                    .map_err(disk_error)?;
+            }
+            return Ok(LocalFile {
+                cache,
+                data,
+                file,
+                len: size,
+            });
         }
         let len = len.unwrap_or_else(|| state.size());
         (state.id().map_err(SmbError::Io)?, len)
     };
-    let data = Arc::new(cache.create_data(&id, len).map_err(disk_error)?);
+    let data = Arc::new(
+        cache
+            .create_for(&id, len, end.max(len))
+            .map_err(disk_error)?,
+    );
     let file = data.file().map_err(disk_error)?;
     let mut state = entry.state();
     if let Err(e) = state.attached() {
@@ -183,11 +221,16 @@ pub(super) fn ensure_local(
         return Err(e);
     }
     state.set_local(Local {
-        file: data,
+        file: Arc::clone(&data),
         len,
         present: RangeSet::new(),
     });
-    Ok(file)
+    Ok(LocalFile {
+        cache,
+        data,
+        file,
+        len,
+    })
 }
 
 /// Sets the length of the file to `len`. Bytes added read as zeros.
@@ -222,11 +265,13 @@ fn set_len(shared: &Shared, entry: &Arc<Entry>, new_len: u64, force: bool) -> Sm
     let now = now_filetime();
     let _change = shared.overlay.first_change(entry)?;
     // The bytes that stay are those of the base.
-    let file = ensure_local(cache, entry, Some(new_len.min(old_len)))?;
+    let mut held = ensure_local(cache, entry, Some(new_len.min(old_len)), new_len)?;
+    let file = &held.file;
 
     if new_len >= old_len {
         if new_len > old_len {
             file.set_len(new_len).map_err(disk_error)?;
+            held.len = new_len;
         }
         return commit(cache, entry, None, |state| {
             if let Some(local) = state.local_mut().filter(|_| new_len > old_len) {
@@ -273,6 +318,12 @@ fn set_len(shared: &Shared, entry: &Arc<Entry>, new_len: u64, force: bool) -> Sm
         replaced = Some(record);
     }
     file.set_len(new_len).map_err(disk_error)?;
+    held.len = new_len;
+    if held.data.claim.blocked() {
+        let _ = cache.admit(&held.data.claim, new_len, allocated(file).unwrap_or(0));
+    }
+    drop(held);
+    cache.restore_reserve();
     commit_record(shared, entry, replaced.as_ref(), None, |state| {
         if let Some(local) = state.local_mut() {
             local.len = new_len;

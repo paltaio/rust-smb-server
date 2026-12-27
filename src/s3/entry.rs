@@ -316,6 +316,19 @@ impl State {
         }
     }
 
+    pub(super) fn space_error(&self) -> Option<S3Error> {
+        self.local()
+            .filter(|local| local.file.claim.blocked())
+            .map(|_| S3Error::cache(SmbError::DiskFull))
+    }
+
+    pub(super) fn detach(&mut self) {
+        self.detached = true;
+        if let Some(local) = self.local() {
+            local.file.claim.release();
+        }
+    }
+
     /// The newest record of the local data on disk.
     pub(super) fn sealed(&self) -> Option<Sealed> {
         match &self.body {
@@ -604,7 +617,9 @@ impl State {
     /// Drops what the bucket has now: the local data and the times.
     pub(super) fn stored(&mut self) {
         if let Body::File { local, sealed, .. } = &mut self.body {
-            *local = None;
+            if let Some(data) = local.take() {
+                data.file.claim.release();
+            }
             *sealed = None;
         }
         self.own = None;
@@ -857,6 +872,9 @@ impl Entry {
         let state = self.state();
         if let Some(failure) = &state.failure {
             return Progress::Failed(failure.clone());
+        }
+        if let Some(error) = state.space_error() {
+            return Progress::Failed(error);
         }
         if state.detached || !state.pending() {
             return Progress::Done;

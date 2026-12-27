@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::SmbError;
 
+use super::cachedir::Reservation;
+
 /// The data file of an entry. A use opens the file by its path and lets go of
 /// the descriptor when it is done. While a handle is open on the entry, the
 /// descriptor of the first use stays open for the ones that follow: the
@@ -14,6 +16,7 @@ use crate::error::SmbError;
 /// the entry is deleted or its data file is made again meanwhile.
 pub(crate) struct DataFile {
     path: PathBuf,
+    pub(super) claim: Reservation,
     cache: Mutex<Cache>,
 }
 
@@ -28,9 +31,15 @@ impl DataFile {
     /// The data file at `path`, with `file`, a descriptor open on it, if the
     /// caller has one. That descriptor stays open until
     /// [`release`](Self::release).
+    #[cfg(test)]
     pub(super) fn new(path: PathBuf, file: Option<File>) -> Self {
+        Self::reserved(path, file, Reservation::default())
+    }
+
+    pub(super) fn reserved(path: PathBuf, file: Option<File>, claim: Reservation) -> Self {
         DataFile {
             path,
+            claim,
             cache: Mutex::new(Cache {
                 kept: false,
                 file: file.map(Arc::new),

@@ -200,11 +200,27 @@ fn unlink_entry(shared: &Shared, held: &Held) -> SmbResult<()> {
         )
     };
     let record = shared.overlay.tomb_record(&id, entry, None);
-    leave_batch(shared, cache, batch.as_ref(), &record, recorded)?;
-    if let Err(e) = cache.remove_data(&id) {
-        warn!(error = %e, "a data file that is no longer needed could not be removed");
+    match leave_batch(shared, cache, batch.as_ref(), &record, recorded) {
+        Ok(_) => {
+            if let Err(e) = cache.remove_data(&id) {
+                warn!(error = %e, "a data file that is no longer needed could not be removed");
+            }
+            shared.overlay.unlinked(entry, &record.keys, &id);
+        }
+        Err(SmbError::DiskFull)
+            if !record.keys.is_empty() && batch.is_none() && entry.state().local().is_some() =>
+        {
+            let failure = cache.reclaim(&record, recorded).map_err(disk_error)?;
+            if let Some(error) = failure {
+                warn!(%error, "the pending delete is only in memory");
+                shared.overlay.unrecorded_delete(entry, &record, error);
+            } else {
+                shared.overlay.unlinked(entry, &record.keys, &id);
+            }
+        }
+        Err(error) => return Err(error),
     }
-    shared.overlay.unlinked(entry, &record.keys, &id);
+    cache.restore_reserve();
     drop(tombs);
     supersede(shared, &record.keys);
     Ok(())

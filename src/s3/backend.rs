@@ -299,6 +299,8 @@ impl S3Backend {
     /// failed for good, or whose changes moved to the `conflicts` directory of
     /// the cache directory because the object changed or is gone in the
     /// bucket, or with the error of an object the store refuses to delete.
+    /// A recovered file that needs more disk space than the cache has returns
+    /// a cache error until there is room for it.
     /// Fails with [`S3Error::Stopped`] if the background worker has ended.
     pub async fn sync(&self) -> Result<(), S3Error> {
         self.shared.sync().await
@@ -309,7 +311,11 @@ impl S3Backend {
     /// `/` between its names and no `/` before the first. A renamed file is on
     /// the list with its new path.
     ///
-    /// A file or directory on the list keeps what the backend holds for it,
+    /// The list also includes recovered files waiting for disk space and
+    /// pending deletes whose tombstone could not be saved. The worker retries
+    /// these while the backend runs.
+    ///
+    /// A file or directory whose upload failed for good keeps its local data,
     /// which clients still see. It gets no other upload until the next backend
     /// is built on the cache directory, which tries it again. A file that
     /// moved to the `conflicts` directory is not on the list. Nor is the
@@ -394,6 +400,10 @@ impl S3Backend {
     /// one, or a request deletes one.
     pub(crate) fn key_in_use(&self, key: &str) -> bool {
         self.shared.overlay.in_use(key)
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.shared.local.as_ref().unwrap().reserved()
     }
 
     /// What tests make the cache directory do.

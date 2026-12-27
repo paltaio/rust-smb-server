@@ -1,5 +1,6 @@
 //! Tests that need an S3 endpoint, served by a local Versity Gateway.
 
+mod cache;
 mod client;
 mod closes;
 mod dirmove;
