@@ -63,6 +63,7 @@ pub(super) struct Base {
     /// The head came from a listing: it has the size, ETag and time of the
     /// object and none of its metadata.
     pub(super) bare: bool,
+    pub(super) self_copy: Option<Own>,
     /// Keeps the chunks read of the object while the entry exists.
     _pin: Option<Pin>,
 }
@@ -83,6 +84,7 @@ impl Base {
             key,
             head,
             bare: false,
+            self_copy: None,
             _pin: pin,
         }
     }
@@ -785,7 +787,10 @@ impl Entry {
         state.may_exist = record.remote;
         state.base = record.base.map(|base| {
             let make = if base.bare { Base::listed } else { Base::new };
-            make(ahead, base.key, Arc::new(base.head), !record.is_dir)
+            Base {
+                self_copy: base.self_copy,
+                ..make(ahead, base.key, Arc::new(base.head), !record.is_dir)
+            }
         });
         match &mut state.body {
             Body::File {
@@ -887,6 +892,7 @@ impl Entry {
                 key: base.key.clone(),
                 head: (*base.head).clone(),
                 bare: base.bare,
+                self_copy: base.self_copy,
             }),
             remote: state.may_exist,
             local,

@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::path::is_valid_component;
 
 use super::encode::uri_encode;
+use super::entry::Own;
 use super::keys::MAX_KEY_LEN;
 use super::object::{Metadata, ObjectHead};
 use super::ranges::RangeSet;
@@ -97,6 +98,8 @@ pub(crate) struct BaseRecord {
     pub(crate) head: ObjectHead,
     /// The head came from a listing and has no user metadata.
     pub(crate) bare: bool,
+    /// Times and attributes sent in a copy of this base onto itself.
+    pub(super) self_copy: Option<Own>,
 }
 
 /// The local data of an entry.
@@ -344,6 +347,17 @@ impl EntryRecord {
             if base.bare {
                 line(out, "base-bare", "1");
             }
+            if let Some(own) = base.self_copy {
+                let [created, accessed, written, changed] = own.times;
+                line(
+                    out,
+                    "base-copy",
+                    &format!(
+                        "{created} {accessed} {written} {changed} {:x}",
+                        own.attributes
+                    ),
+                );
+            }
             line(out, "base-etag", &escape(&base.head.etag));
             line(out, "base-size", &base.head.size.to_string());
             line(
@@ -443,8 +457,18 @@ impl EntryRecord {
                     Some(_) => return Err(Malformed("base-bare")),
                 },
                 head: decode_head(fields)?,
+                self_copy: fields
+                    .take("base-copy")?
+                    .map(|value| copy_intent(value).ok_or(Malformed("base-copy")))
+                    .transpose()?,
             }),
         };
+        if let Some(base) = &base
+            && base.self_copy.is_some()
+            && (is_dir || base.bare || !meta_pending)
+        {
+            return Err(Malformed("base-copy"));
+        }
         Ok(EntryRecord {
             id,
             is_dir,
@@ -464,6 +488,14 @@ impl EntryRecord {
             marker_pending,
         })
     }
+}
+
+fn copy_intent(value: &str) -> Option<Own> {
+    let (ticks, attributes) = value.rsplit_once(' ')?;
+    Some(Own {
+        times: times(ticks)?,
+        attributes: hex_u32(attributes)?,
+    })
 }
 
 fn decode_head(fields: &mut Fields<'_>) -> Result<ObjectHead, Malformed> {
@@ -722,7 +754,7 @@ fn time_from_nanos(nanos: i128) -> Option<SystemTime> {
 }
 
 #[cfg(test)]
-mod frozen;
+pub(super) mod frozen;
 
 #[cfg(test)]
 mod tests {
@@ -763,6 +795,7 @@ mod tests {
                 key: "pre/old name.txt".into(),
                 head: head(),
                 bare: false,
+                self_copy: None,
             }),
             remote: true,
             local: Some(LocalRecord {
@@ -1256,6 +1289,20 @@ mod tests {
             let end = at + text[at..].find('\n').unwrap() + 1;
             let twice = format!("{}{}{}", &text[..end], &text[at..end], &text[end..]);
             assert_eq!(fails_on(&twice), field, "repeated {field}");
+        }
+    }
+
+    #[test]
+    fn a_self_copy_requires_one_set_of_times_and_attributes_and_a_full_base() {
+        let text = entry().encode();
+        for fields in [
+            "base-copy 1 2 3 4",
+            "base-copy 1 2 3 4 -1",
+            "base-copy 1 2 3 4 21\nbase-copy 1 2 3 4 21",
+            "base-bare 1\nbase-copy 1 2 3 4 21",
+        ] {
+            let bad = text.replace("end\n", &format!("{fields}\nend\n"));
+            assert_eq!(fails_on(&bad), "base-copy");
         }
     }
 

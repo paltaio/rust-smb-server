@@ -362,6 +362,7 @@ impl Job<'_> {
     async fn file(&self) -> Result<(), Halt> {
         self.abort_stale().await;
         self.refresh().await?;
+        self.reconcile_copy().await?;
         if self.run.cycle && self.entry().state().local().is_none() {
             self.blocking(|shared, entry| outcome::local_copy(shared, entry))
                 .await?;

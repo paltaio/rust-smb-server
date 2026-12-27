@@ -2,7 +2,7 @@
 
 use super::Record;
 
-const CLEAN: &[u8] = b"smb-s3-record 1
+pub(in crate::s3) const CLEAN: &[u8] = b"smb-s3-record 1
 kind entry
 id 0123456789abcdef0123456789abcdef
 type file

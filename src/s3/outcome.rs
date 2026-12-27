@@ -19,7 +19,7 @@ use super::change::{
     ensure_local, persist, persist_held, persist_with, record_held, recount_source,
 };
 use super::data::disk_error;
-use super::entry::{Body, Entry, Landing, Upload};
+use super::entry::{Base, Body, Entry, Landing, Upload};
 use super::error::S3Error;
 use super::object::ObjectHead;
 use super::ranges::RangeSet;
@@ -386,8 +386,75 @@ pub(super) fn dropped(shared: &Shared, entry: &Arc<Entry>, generation: u64) -> S
         if state.generation != generation {
             return Ok(());
         }
+        if let Some(base) = &mut state.base {
+            base.self_copy = None;
+        }
         state.own = None;
         state.uploaded = generation;
+    }
+    rest(shared, entry, None)
+}
+
+/// A write during CopyObject changes the times in the entry. Keep the
+/// ones the request sends with the base until its ETag is known.
+pub(super) fn note_self_copy(
+    shared: &Shared,
+    entry: &Arc<Entry>,
+    generation: u64,
+    head: &Arc<ObjectHead>,
+) -> SmbResult<bool> {
+    let _io = entry.lock_io();
+    let _seal = entry.lock_seal();
+    {
+        let mut state = entry.state();
+        state.attached()?;
+        let own = state.own;
+        if state.generation != generation {
+            return Ok(false);
+        }
+        let Some(base) = state.base.as_mut().filter(|b| Arc::ptr_eq(&b.head, head)) else {
+            return Ok(false);
+        };
+        base.self_copy = own;
+    }
+    if let Err(error) = record_held(shared, entry) {
+        if let Some(base) = &mut entry.state().base {
+            base.self_copy = None;
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// Adopt the copy at its original key even if the file has since moved.
+pub(super) fn reconcile_copy(
+    shared: &Shared,
+    entry: &Arc<Entry>,
+    key: String,
+    before: &Arc<ObjectHead>,
+    found: Arc<ObjectHead>,
+    committed: bool,
+) -> SmbResult<()> {
+    let _io = entry.lock_io();
+    let _seal = entry.lock_seal();
+    {
+        let mut state = entry.state();
+        state.attached()?;
+        let Some(base) = state
+            .base
+            .as_ref()
+            .filter(|base| base.key == key && Arc::ptr_eq(&base.head, before))
+        else {
+            return Ok(());
+        };
+        if state.key == key {
+            if committed && state.local().is_none() && state.own == base.self_copy {
+                state.own = None;
+                state.uploaded = state.generation;
+            }
+            state.prior = Some(found.etag.clone()).filter(|etag| !etag.is_empty());
+        }
+        state.base = Some(Base::new(&shared.ahead, key, found, true));
     }
     rest(shared, entry, None)
 }

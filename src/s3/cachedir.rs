@@ -866,6 +866,7 @@ mod tests {
             base: Some(BaseRecord {
                 key: join_key("pre/fix", path),
                 bare: false,
+                self_copy: None,
                 head: ObjectHead {
                     size: 3,
                     etag: "\"e\"".to_owned(),

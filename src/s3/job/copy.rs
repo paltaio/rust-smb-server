@@ -89,7 +89,47 @@ impl Job<'_> {
             .map_err(|e| self.halt(e))
     }
 
-    /// One CopyObject request. `None` when the change was dropped.
+    /// A lost reply can leave the base with a new ETag. Only accept it
+    /// at the original key with the length and metadata the copy sent.
+    pub(super) async fn reconcile_copy(&self) -> Result<bool, Halt> {
+        let (key, head, own) = {
+            let state = self.entry().state();
+            let Some(base) = &state.base else {
+                return Ok(false);
+            };
+            let Some(own) = base.self_copy else {
+                return Ok(false);
+            };
+            (base.key.clone(), Arc::clone(&base.head), own)
+        };
+        let found = match self.shared.client.head_object(&key, self.retry()).await {
+            Ok(found) => Arc::new(found),
+            Err(e) if e.is_no_such_key() => return Err(Halt::Conflict(e)),
+            Err(e) => return Err(self.halt(e)),
+        };
+        self.check()?;
+        let mut expected = head.metadata.clone();
+        expected
+            .user
+            .extend(meta::stored_metadata(own.times, own.attributes));
+        let committed = !found.etag.is_empty() && found.metadata == expected;
+        let unchanged = found.etag == head.etag && found.metadata == head.metadata;
+        if found.size != head.size || !(committed || unchanged) {
+            return Err(Halt::Conflict(S3Error::status(
+                412,
+                Some("PreconditionFailed"),
+                None,
+            )));
+        }
+        self.remember(&key, &found);
+        self.blocking(move |shared, entry| {
+            outcome::reconcile_copy(shared, entry, key, &head, found, committed)
+        })
+        .await?;
+        Ok(committed)
+    }
+
+    /// One CopyObject request. `None` when the change was dropped or reconciled.
     async fn copy_whole(&self, job: &CopyJob) -> Result<Option<Arc<ObjectHead>>, Halt> {
         let folded = self.folded(job).await?;
         if let Some(head) = folded.as_ref().filter(|_| !job.replace) {
@@ -104,7 +144,19 @@ impl Job<'_> {
         } else {
             &job.from
         };
-        let how = if job.replace {
+        let how = if from == &job.key && job.replace {
+            let head = Arc::clone(&job.head);
+            let generation = job.generation;
+            let noted = self
+                .blocking(move |shared, entry| {
+                    outcome::note_self_copy(shared, entry, generation, &head)
+                })
+                .await?;
+            if !noted {
+                return Err(Halt::Again);
+            }
+            CopyMetadata::SelfCopy(&job.metadata, &job.head.etag)
+        } else if job.replace {
             CopyMetadata::Replace(&job.metadata)
         } else {
             CopyMetadata::Copy {
@@ -119,6 +171,13 @@ impl Job<'_> {
         match sent {
             Ok(done) => Ok(Some(Self::copied(job, &done.etag, done.last_modified))),
             Err(e) if e.is_no_such_key() => Err(Halt::Conflict(e)),
+            Err(e) if from == &job.key && e.is_precondition_failed() => {
+                if self.reconcile_copy().await? {
+                    Ok(None)
+                } else {
+                    Err(Halt::Conflict(e))
+                }
+            }
             Err(e)
                 if from == &job.key
                     && matches!(e.http_status(), Some(400 | 501))

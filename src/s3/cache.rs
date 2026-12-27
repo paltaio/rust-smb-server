@@ -551,6 +551,42 @@ fn seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+#[test]
+fn v0122_record_upgrade_and_byte_exact_compat() {
+    use super::cachedir::CacheDir;
+    use super::entry::Own;
+    use super::record::{Record, frozen::CLEAN};
+    use crate::tests::util::scratch_dir;
+
+    let root = scratch_dir();
+    let cache = CacheDir::open(root.path(), "bucket").unwrap();
+    let id = Record::decode(CLEAN).unwrap().id().clone();
+    let path = root.path().join("records").join(id.as_str());
+    std::fs::write(&path, CLEAN).unwrap();
+    let recover = || {
+        let mut recovered = cache.recover("", false).unwrap();
+        assert_eq!(recovered.entries.len(), 1);
+        recovered.entries.pop().unwrap().0
+    };
+    let mut record = recover();
+    assert_eq!(record.key, "doc.txt");
+    cache.write_record(&id, &record.encode()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), CLEAN);
+
+    record.meta_pending = true;
+    record.base.as_mut().unwrap().self_copy = Some(Own {
+        times: [10, 20, 30, 40],
+        attributes: 0x2a,
+    });
+    cache.write_record(&id, &record.encode()).unwrap();
+    let mut loaded = recover();
+    assert_eq!(loaded, record);
+    loaded.base.as_mut().unwrap().self_copy = None;
+    loaded.meta_pending = false;
+    cache.write_record(&id, &loaded.encode()).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), CLEAN);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

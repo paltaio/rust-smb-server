@@ -43,6 +43,7 @@ const MAX_PART_NUMBER: u32 = 10_000;
 
 const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 const COPY_SOURCE: HeaderName = HeaderName::from_static("x-amz-copy-source");
+const COPY_SOURCE_IF_MATCH: HeaderName = HeaderName::from_static("x-amz-copy-source-if-match");
 const COPY_SOURCE_RANGE: HeaderName = HeaderName::from_static("x-amz-copy-source-range");
 const METADATA_DIRECTIVE: HeaderName = HeaderName::from_static("x-amz-metadata-directive");
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-amz-request-id");
@@ -327,6 +328,8 @@ pub(crate) enum CopyMetadata<'a> {
     Copy { storage_class: Option<&'a str> },
     /// Exactly this metadata.
     Replace(&'a Metadata),
+    /// Replace metadata only on the source version that the entry opened.
+    SelfCopy(&'a Metadata, &'a str),
 }
 
 /// A client for one bucket. Clones share the connection pool.
@@ -494,6 +497,12 @@ impl S3Client {
             .object_call(Method::PUT, key, &[])?
             .header(COPY_SOURCE, &self.inner.target.copy_source(source))?;
         let call = match metadata {
+            CopyMetadata::SelfCopy(_, etag) if !etag.is_empty() => {
+                call.header(COPY_SOURCE_IF_MATCH, etag)?
+            }
+            _ => call,
+        };
+        let call = match metadata {
             CopyMetadata::Copy { storage_class } => {
                 let call = call.header(METADATA_DIRECTIVE, "COPY")?;
                 match storage_class {
@@ -501,7 +510,7 @@ impl S3Client {
                     None => call,
                 }
             }
-            CopyMetadata::Replace(metadata) => call
+            CopyMetadata::Replace(metadata) | CopyMetadata::SelfCopy(metadata, _) => call
                 .header(METADATA_DIRECTIVE, "REPLACE")?
                 .metadata(metadata)?,
         };

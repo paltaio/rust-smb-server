@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
 use super::fixture::{MIB, foreground, is_missing, pattern, put, range};
-use super::moves::{crash, make, path};
+use super::moves::{crash, is_copy, make, path};
 use super::proxy::{Fault, Proxy, Reply, Seen};
 use super::share::{
     FILE_OVERWRITE_IF, Rig, Smb, filetime, is_data_read, listing_reply, names, run_bounded,
@@ -23,6 +23,7 @@ use crate::proto::messages::FileId;
 use crate::s3::encode::{hex, uri_encode};
 use crate::s3::object::{Metadata, ObjectHead};
 use crate::s3::record::{EntryRecord, Record, RecordId};
+use crate::s3::xml::CompletedPart;
 use crate::{OpenOptions, S3Backend, S3BackendBuilder, S3Error, ShareBackend, SmbPath};
 
 /// How long a changed file rests before the backend stores it.
@@ -555,6 +556,136 @@ async fn fill_conflict(outside: impl AsyncFnOnce(&Rig)) -> (Rig, S3Error) {
     assert_eq!(rig.proxy.count(is_put_of(&rig.bucket.name, "base.bin")), 0);
     assert!(sync(&rig.backend).await.is_ok(), "the entry is gone");
     (rig, error)
+}
+
+#[tokio::test]
+async fn a_self_copy_waits_for_its_record() {
+    let mut rig = Rig::writable_with(held).await;
+    put(rig.store(), "time.bin", b"original").await;
+    let file = rig.smb.create("time.bin", open_rw()).await.unwrap();
+    assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+    rig.smb.close(file.id).await;
+
+    rig.backend.hooks().record_writes.store(1, SeqCst);
+    rig.backend.hold_uploads(false);
+    assert!(matches!(sync(&rig.backend).await, Err(S3Error::Cache(_))));
+    assert_eq!(rig.proxy.count(is_copy), 0);
+
+    let rig = rig.restart_with(uploading).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(rig.proxy.count(is_copy), 1);
+    let (_, head) = stored(&rig, "time.bin").await;
+    assert_eq!(head.metadata.user["mtime"], "1500000000.000000000");
+    assert_eq!(left(&rig, "records"), 0);
+}
+
+#[tokio::test]
+async fn a_self_copy_retry_checks_the_source_version() {
+    let mut rig = Rig::writable_with(held).await;
+    let key = "time.bin";
+    let etag = put(rig.store(), key, b"original").await;
+    let file = rig.smb.create(key, open_rw()).await.unwrap();
+    assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+    rig.smb.close(file.id).await;
+    rig.proxy.inject(is_copy, Fault::DropAnswer, 1);
+    rig.proxy.inject(
+        is_copy,
+        Fault::Reply(Reply::error(412, "PreconditionFailed")),
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(rig.proxy.count(is_copy), 2);
+    for copy in rig.proxy.seen().into_iter().filter(is_copy) {
+        assert_eq!(
+            copy.header("x-amz-copy-source-if-match"),
+            Some(etag.as_str())
+        );
+    }
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(left(&rig, "conflicts"), 0);
+}
+
+#[tokio::test]
+async fn lost_self_copy_reply_with_new_etag_reconciles() {
+    let key = "time.bin";
+    for (restart, overwrite) in [(false, false), (true, false), (true, true)] {
+        let mut rig = Rig::writable_with(held).await;
+        let store = rig.store();
+        let id = store
+            .create_multipart_upload(key, &Metadata::default(), foreground())
+            .await
+            .unwrap();
+        let etag = store
+            .upload_part(key, &id, 1, Bytes::from_static(b"original"), foreground())
+            .await
+            .unwrap();
+        let parts = [CompletedPart { number: 1, etag }];
+        let before = store
+            .complete_multipart_upload(key, &id, &parts, 8, None, foreground())
+            .await
+            .unwrap();
+
+        let file = rig.smb.create(key, open_rw()).await.unwrap();
+        assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+        let gate = Arc::new(Notify::new());
+        rig.proxy.inject(is_copy, Fault::DropAnswer, 1);
+        rig.proxy.inject(
+            is_copy,
+            Fault::HoldReply(Arc::clone(&gate), Reply::error(503, "SlowDown")),
+            1,
+        );
+        rig.backend.hold_uploads(false);
+        wait_for_requests(&rig.proxy, 2, is_copy).await;
+        rig.backend.hold_uploads(true);
+        let (bytes, copied) = stored(&rig, key).await;
+        assert_eq!(bytes, b"original");
+        assert_eq!(copied.metadata.user["mtime"], "1500000000.000000000");
+        // Versity keeps the multipart ETag on a self-copy. Store the same
+        // bytes and metadata as one part to exercise a change of ETag.
+        let after = rig
+            .store()
+            .put_object(key, Bytes::from(bytes), &copied.metadata, foreground())
+            .await
+            .unwrap();
+        assert_ne!(before, after);
+
+        assert_eq!(rig.smb.write(file.id, 2, b"X").await, Ok(1));
+        assert_eq!(rig.smb.flush(file.id).await, 0);
+        rig.smb.close(file.id).await;
+        gate.notify_one();
+        if overwrite {
+            let mut metadata = copied.metadata;
+            metadata.user.insert("owner".into(), "outside".into());
+            rig.store()
+                .put_object(
+                    key,
+                    Bytes::from_static(b"external"),
+                    &metadata,
+                    foreground(),
+                )
+                .await
+                .unwrap();
+        }
+        if restart {
+            rig = rig.restart_with(held).await;
+        }
+        let (result, ()) = tokio::join!(
+            biased;
+            sync(&rig.backend),
+            async { rig.backend.hold_uploads(false) }
+        );
+        if overwrite {
+            assert_eq!(result.unwrap_err().http_status(), Some(412));
+            assert_eq!(stored(&rig, key).await.0, b"external");
+            assert_eq!(left(&rig, "conflicts"), 2);
+        } else {
+            result.unwrap();
+            assert_eq!(stored(&rig, key).await.0, b"orXginal");
+            assert_eq!(left(&rig, "conflicts"), 0);
+        }
+        assert_eq!(left(&rig, "records"), 0);
+    }
 }
 
 #[tokio::test]
