@@ -19,7 +19,7 @@ use super::meta;
 use super::object::ObjectHead;
 use super::ranges::RangeSet;
 use super::readahead::{Pin, ReadAhead, Version};
-use super::record::{BaseRecord, EntryRecord, LocalRecord, RecordId, copy_source};
+use super::record::{BaseRecord, EntryRecord, LocalRecord, RecordId, SelfCopy, copy_source};
 use super::retry::Stop;
 
 /// The local data of a file: a sparse file with the bytes written into it
@@ -63,7 +63,7 @@ pub(super) struct Base {
     /// The head came from a listing: it has the size, ETag and time of the
     /// object and none of its metadata.
     pub(super) bare: bool,
-    pub(super) self_copy: Option<Own>,
+    pub(super) self_copy: Option<SelfCopy>,
     /// Keeps the chunks read of the object while the entry exists.
     _pin: Option<Pin>,
 }
@@ -435,12 +435,21 @@ impl State {
 
     /// Notes that `record` is the last record written for the entry.
     pub(super) fn set_recorded(&mut self, record: &EntryRecord) {
+        if let Some(base) = &mut self.base
+            && base.self_copy.is_some()
+            && record
+                .local
+                .as_ref()
+                .is_some_and(|local| local.present.covers(local.len))
+        {
+            base.self_copy = None;
+        }
         self.recorded = true;
         self.recorded_source = record.source().map(str::to_owned);
     }
 
     /// Whether the local data holds every byte of the file.
-    fn covers(&self) -> bool {
+    pub(super) fn covers(&self) -> bool {
         self.local()
             .is_some_and(|local| local.present.covers(local.len))
     }
@@ -706,6 +715,12 @@ impl Entry {
         self.io.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A lookup can skip refreshing a busy entry. The first write holds
+    /// this lock while creating its data file from the original base size.
+    pub(super) fn try_lock_io(&self) -> Option<MutexGuard<'_, ()>> {
+        self.io.try_lock().ok()
+    }
+
     /// Waits for the turn to write the record.
     pub(super) fn lock_seal(&self) -> MutexGuard<'_, ()> {
         self.seal.lock().unwrap_or_else(PoisonError::into_inner)
@@ -892,7 +907,7 @@ impl Entry {
                 key: base.key.clone(),
                 head: (*base.head).clone(),
                 bare: base.bare,
-                self_copy: base.self_copy,
+                self_copy: base.self_copy.clone().filter(|_| !state.covers()),
             }),
             remote: state.may_exist,
             local,

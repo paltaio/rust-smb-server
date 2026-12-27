@@ -180,7 +180,14 @@ async fn signs_every_request_with_the_hash_of_its_body() {
         etag: "\"p\"".into(),
     }];
     client
-        .complete_multipart_upload(KEY, &id, &parts, 4, None, foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (4, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap();
     client
@@ -456,7 +463,7 @@ async fn writes_the_requests_of_a_multipart_upload() {
         },
     ];
     let etag = client
-        .complete_multipart_upload(KEY, &id, &parts, 20, None, foreground())
+        .complete_multipart_upload(KEY, &id, &parts, (20, &metadata()), None, foreground())
         .await
         .unwrap();
     assert_eq!(etag, "\"done-2\"");

@@ -850,7 +850,7 @@ fn commit_dir(
 fn announce(shared: &Shared, from: &str, to: &str, root: &Arc<Entry>) {
     {
         let mut cache = shared.cache();
-        cache.put_known(to, Known::Dir(None), tokio::time::Instant::now());
+        cache.stored(to, Known::Dir(None));
         cache.add_row(
             parent_key(to),
             Row {

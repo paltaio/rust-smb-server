@@ -759,7 +759,14 @@ async fn a_complete_that_answers_200_with_an_error_document_is_an_error() {
     );
     let client = bucket.client_at(proxy.addr, fast_retries);
     let error = client
-        .complete_multipart_upload(KEY, &id, &parts, size, None, foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("AccessDenied"), "{error:?}");
@@ -787,7 +794,14 @@ async fn a_retried_complete_succeeds_when_the_object_is_already_there() {
     lost_answer_then_no_such_upload(&proxy);
     let client = bucket.client_at(proxy.addr, fast_retries);
     let etag = client
-        .complete_multipart_upload(KEY, &id, &parts, size, None, foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap();
     let head = bucket.client.head_object(KEY, foreground()).await.unwrap();
@@ -808,7 +822,14 @@ async fn a_retried_complete_reports_a_failed_look_at_the_object() {
     );
     let client = bucket.client_at(proxy.addr, fast_retries);
     let error = client
-        .complete_multipart_upload(KEY, &id, &parts, size, None, foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.http_status(), Some(403), "{error:?}");
@@ -840,7 +861,14 @@ async fn a_retried_complete_that_is_stopped_stays_stopped() {
     );
     let client = bucket.client_at(proxy.addr, fast_retries);
     let error = client
-        .complete_multipart_upload(KEY, &id, &parts, size, None, Retry::until(&stop))
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            Retry::until(&stop),
+        )
         .await
         .unwrap_err();
     assert!(error.is_stopped(), "{error:?}");
@@ -855,7 +883,14 @@ async fn a_retried_complete_fails_when_the_object_has_another_size() {
     lost_answer_then_no_such_upload(&proxy);
     let client = bucket.client_at(proxy.addr, fast_retries);
     let error = client
-        .complete_multipart_upload(KEY, &id, &parts, size + 1, None, foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size + 1, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("NoSuchUpload"), "{error:?}");
@@ -880,7 +915,7 @@ async fn a_retried_complete_fails_when_the_key_still_has_its_old_object() {
             KEY,
             &id,
             &parts,
-            size,
+            (size, &Metadata::default()),
             Some(old_etag.trim_matches('"')),
             foreground(),
         )
@@ -905,7 +940,14 @@ async fn a_retried_complete_rejects_an_unrelated_object_of_the_same_size() {
     );
     let client = bucket.client_at(proxy.addr, fast_retries);
     let error = client
-        .complete_multipart_upload(KEY, &id, &parts, size, None, foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("NoSuchUpload"));
@@ -920,7 +962,14 @@ async fn a_retried_complete_succeeds_when_the_key_has_a_new_object() {
     lost_answer_then_no_such_upload(&proxy);
     let client = bucket.client_at(proxy.addr, fast_retries);
     let etag = client
-        .complete_multipart_upload(KEY, &id, &parts, size, Some(&old_etag), foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            Some(&old_etag),
+            foreground(),
+        )
         .await
         .unwrap();
     assert_ne!(etag, old_etag);
@@ -940,7 +989,14 @@ async fn a_retried_complete_fails_when_there_is_no_object() {
     proxy.inject(completes, Fault::Reply(Reply::error(503, "SlowDown")), 1);
     let client = bucket.client_at(proxy.addr, fast_retries);
     let error = client
-        .complete_multipart_upload(KEY, &id, &parts, size, None, foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("NoSuchUpload"), "{error:?}");
@@ -953,7 +1009,14 @@ async fn a_complete_that_finds_no_upload_at_the_first_attempt_is_an_error() {
     let (id, parts, size) = pending_upload(&bucket, KEY).await;
     bucket
         .client
-        .complete_multipart_upload(KEY, &id, &parts, size, None, foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap();
     proxy.inject(
@@ -964,7 +1027,14 @@ async fn a_complete_that_finds_no_upload_at_the_first_attempt_is_an_error() {
     // The object is there with this size, but no attempt failed before.
     let client = bucket.client_at(proxy.addr, fast_retries);
     let error = client
-        .complete_multipart_upload(KEY, &id, &parts, size, None, foreground())
+        .complete_multipart_upload(
+            KEY,
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("NoSuchUpload"), "{error:?}");

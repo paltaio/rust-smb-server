@@ -285,6 +285,7 @@ impl Shared {
         } else {
             key.to_owned()
         };
+        let read = self.read_key(key);
         let (known, head) = match self.head_if_any(&at, retry).await {
             Ok(Some(head)) => {
                 let known = if is_dir {
@@ -306,7 +307,7 @@ impl Shared {
             }
         };
         if let Some(known) = known {
-            self.cache().put_known(key, known, Instant::now());
+            read.publish(known);
         }
         head
     }

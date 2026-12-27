@@ -92,6 +92,69 @@ pub(crate) fn header_value(text: &str) -> Result<HeaderValue, S3Error> {
         .map_err(|_| S3Error::InvalidArgument("a value is not a valid header value"))
 }
 
+/// A digest of the whole object, independent of its part boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Checksum {
+    Stored(String),
+    Md5([u8; 16]),
+}
+
+impl Checksum {
+    const HEADERS: [(&str, usize); 5] = [
+        ("x-amz-checksum-sha256", 32),
+        ("x-amz-checksum-sha1", 20),
+        ("x-amz-checksum-crc64nvme", 8),
+        ("x-amz-checksum-crc32c", 4),
+        ("x-amz-checksum-crc32", 4),
+    ];
+
+    pub(super) fn from_headers(headers: &HeaderMap, size: u64) -> Option<Self> {
+        if headers
+            .get("x-amz-checksum-type")
+            .is_some_and(|kind| kind != "FULL_OBJECT")
+        {
+            return None;
+        }
+        Self::HEADERS.iter().find_map(|&(name, _)| {
+            let value = headers.get(name)?.to_str().ok()?;
+            // Some gateways report the digest of the empty copy request.
+            if size != 0 && value == "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" {
+                return None;
+            }
+            Self::parse(&format!("{name} {value}"))
+        })
+    }
+
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let (name, value) = text.split_once(' ')?;
+        if name == "md5" {
+            if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            return Some(Self::Md5(
+                u128::from_str_radix(value, 16).ok()?.to_be_bytes(),
+            ));
+        }
+        let (_, len) = Self::HEADERS
+            .into_iter()
+            .find(|&(header, _)| header == name)?;
+        let digits = value.trim_end_matches('=');
+        (value.len() == len.div_ceil(3) * 4
+            && digits.len() == (len * 8).div_ceil(6)
+            && digits
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
+        .then(|| Self::Stored(text.to_owned()))
+    }
+
+    pub(super) fn encode(&self) -> String {
+        match self {
+            Self::Stored(text) => text.clone(),
+            Self::Md5(bytes) => format!("md5 {}", super::encode::hex(bytes)),
+        }
+    }
+}
+
 /// What a HEAD or GET tells about an object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObjectHead {

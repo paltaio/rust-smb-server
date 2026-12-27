@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
+use super::backend::Shared;
 use super::keys::{DirListing, FileStamp, Row, RowEdit, Slot, last_name, slot};
 use super::object::ObjectHead;
 
@@ -257,6 +259,71 @@ impl Read {
     }
 }
 
+/// Only outstanding lookups need to remember changes to a key. The counter
+/// outlives an idle overlay entry and can be checked under the overlay lock
+/// without taking the cache lock.
+#[derive(Debug, Default)]
+struct Changes {
+    readers: usize,
+    epoch: Arc<AtomicU64>,
+}
+
+pub(super) struct KeyRead<'a> {
+    shared: &'a Shared,
+    key: &'a str,
+    name: Slot,
+    epoch: Arc<AtomicU64>,
+    start: u64,
+}
+
+impl Shared {
+    pub(super) fn read_key<'a>(&'a self, key: &'a str) -> KeyRead<'a> {
+        let name = slot(key, self.case_insensitive);
+        let mut cache = self.cache();
+        let changes = cache.changes.entry(name.clone()).or_default();
+        changes.readers += 1;
+        KeyRead {
+            shared: self,
+            key,
+            name,
+            epoch: Arc::clone(&changes.epoch),
+            start: changes.epoch.load(Ordering::Acquire),
+        }
+    }
+}
+
+#[cfg(test)]
+impl super::backend::S3Backend {
+    pub(crate) fn lookup_keys(&self) -> usize {
+        self.shared.cache().changes.len()
+    }
+}
+
+impl KeyRead<'_> {
+    pub(super) fn changed(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) != self.start
+    }
+
+    pub(super) fn publish(&self, known: Known) {
+        let mut cache = self.shared.cache();
+        if !self.changed() {
+            cache.put_known(self.key, known, Instant::now());
+        }
+    }
+}
+
+impl Drop for KeyRead<'_> {
+    fn drop(&mut self) {
+        let mut cache = self.shared.cache();
+        if let Some(changes) = cache.changes.get_mut(&self.name) {
+            changes.readers -= 1;
+            if changes.readers == 0 {
+                cache.changes.remove(&self.name);
+            }
+        }
+    }
+}
+
 /// What the backend learned of the store, each item trusted for `ttl`: what
 /// is at a key, and the entries of a directory by its key. With `fold`, a
 /// change to a key or a directory reaches what is held under every spelling of
@@ -266,6 +333,8 @@ pub(super) struct MetaCache {
     ttl: Duration,
     fold: bool,
     keys: Lru<Learned<Known>>,
+    changes: HashMap<Slot, Changes>,
+    multipart: Lru<(String, u64, [u8; 16])>,
     listings: Lru<Learned<Arc<DirListing>>>,
     reads: HashMap<u64, Read>,
     next_read: u64,
@@ -281,10 +350,24 @@ impl MetaCache {
             ttl,
             fold,
             keys: Lru::new(keys, fold),
+            changes: HashMap::new(),
+            multipart: Lru::new(keys, false),
             listings: Lru::new(rows, fold),
             reads: HashMap::new(),
             next_read: 0,
         }
+    }
+
+    pub(super) fn remember_md5(&mut self, key: &str, head: &ObjectHead, digest: [u8; 16]) {
+        if !head.etag.is_empty() {
+            self.multipart
+                .insert(key, (head.etag.clone(), head.size, digest), 1);
+        }
+    }
+
+    pub(super) fn uploaded_md5(&mut self, key: &str, head: &ObjectHead) -> Option<[u8; 16]> {
+        let (etag, size, digest) = self.multipart.get(key)?;
+        (*etag == head.etag && *size == head.size).then_some(*digest)
     }
 
     /// Bounds the listings to `rows` rows and drops the ones held.
@@ -312,7 +395,19 @@ impl MetaCache {
         same.then(|| Arc::clone(head))
     }
 
-    pub(super) fn put_known(&mut self, key: &str, known: Known, now: Instant) {
+    fn changed(&self, key: &str) {
+        if let Some(changes) = self.changes.get(&slot(key, self.fold)) {
+            changes.epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(super) fn stored(&mut self, key: &str, known: Known) {
+        self.changed(key);
+        self.keys.remove_others(key);
+        self.put_known(key, known, Instant::now());
+    }
+
+    fn put_known(&mut self, key: &str, known: Known, now: Instant) {
         self.keys.insert(
             key,
             Learned {
@@ -327,6 +422,7 @@ impl MetaCache {
     /// directory `dir` it is in. The reads of that listing that are under way
     /// are not kept.
     pub(super) fn forget_file(&mut self, key: &str, dir: &str) {
+        self.changed(key);
         self.keys.remove_spellings(key);
         self.rows_changed(dir, None);
         self.listings.remove_spellings(dir);
@@ -376,6 +472,7 @@ impl MetaCache {
     }
 
     fn deleted_row(&mut self, key: &str, dir: &str, is_dir: bool) {
+        self.changed(key);
         let name = last_name(key);
         self.keys.remove_spellings_unless(key, |learned| {
             if is_dir {
@@ -551,47 +648,50 @@ fn seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-#[test]
-fn v0122_record_upgrade_and_byte_exact_compat() {
-    use super::cachedir::CacheDir;
-    use super::entry::Own;
-    use super::record::{Record, frozen::CLEAN};
-    use crate::tests::util::scratch_dir;
-
-    let root = scratch_dir();
-    let cache = CacheDir::open(root.path(), "bucket").unwrap();
-    let id = Record::decode(CLEAN).unwrap().id().clone();
-    let path = root.path().join("records").join(id.as_str());
-    std::fs::write(&path, CLEAN).unwrap();
-    let recover = || {
-        let mut recovered = cache.recover("", false).unwrap();
-        assert_eq!(recovered.entries.len(), 1);
-        recovered.entries.pop().unwrap().0
-    };
-    let mut record = recover();
-    assert_eq!(record.key, "doc.txt");
-    cache.write_record(&id, &record.encode()).unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), CLEAN);
-
-    record.meta_pending = true;
-    record.base.as_mut().unwrap().self_copy = Some(Own {
-        times: [10, 20, 30, 40],
-        attributes: 0x2a,
-    });
-    cache.write_record(&id, &record.encode()).unwrap();
-    let mut loaded = recover();
-    assert_eq!(loaded, record);
-    loaded.base.as_mut().unwrap().self_copy = None;
-    loaded.meta_pending = false;
-    cache.write_record(&id, &loaded.encode()).unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), CLEAN);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::s3::keys::{Row, RowKind};
     use crate::s3::object::Metadata;
+
+    #[test]
+    fn v0122_record_upgrade_and_byte_exact_compat() {
+        use crate::s3::cachedir::CacheDir;
+        use crate::s3::entry::Own;
+        use crate::s3::record::{Record, SelfCopy, frozen::CLEAN};
+        use crate::tests::util::scratch_dir;
+
+        let root = scratch_dir();
+        let cache = CacheDir::open(root.path(), "bucket").unwrap();
+        let id = Record::decode(CLEAN).unwrap().id().clone();
+        let path = root.path().join("records").join(id.as_str());
+        std::fs::write(&path, CLEAN).unwrap();
+        let recover = || {
+            let mut recovered = cache.recover("", false).unwrap();
+            assert_eq!(recovered.entries.len(), 1);
+            recovered.entries.pop().unwrap().0
+        };
+        let mut record = recover();
+        assert_eq!(record.key, "doc.txt");
+        cache.write_record(&id, &record.encode()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), CLEAN);
+
+        record.meta_pending = true;
+        record.base.as_mut().unwrap().self_copy = Some(SelfCopy {
+            checksum: Some(crate::s3::object::Checksum::Md5([1; 16])),
+            own: Own {
+                times: [10, 20, 30, 40],
+                attributes: 0x2a,
+            },
+        });
+        cache.write_record(&id, &record.encode()).unwrap();
+        let mut loaded = recover();
+        assert_eq!(loaded, record);
+        loaded.base.as_mut().unwrap().self_copy = None;
+        loaded.meta_pending = false;
+        cache.write_record(&id, &loaded.encode()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), CLEAN);
+    }
 
     fn head(etag: &str, size: u64, secs: u64) -> Arc<ObjectHead> {
         Arc::new(ObjectHead {

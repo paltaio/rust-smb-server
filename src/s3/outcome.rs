@@ -16,14 +16,14 @@ use crate::error::{SmbError, SmbResult};
 
 use super::backend::Shared;
 use super::change::{
-    ensure_local, persist, persist_held, persist_with, record_held, recount_source,
+    ensure_local, persist, persist_held, persist_with, record_held, recount_source, seal_held,
 };
 use super::data::disk_error;
 use super::entry::{Base, Body, Entry, Landing, Upload};
 use super::error::S3Error;
-use super::object::ObjectHead;
+use super::object::{Checksum, ObjectHead};
 use super::ranges::RangeSet;
-use super::record::RecordId;
+use super::record::{RecordId, SelfCopy};
 use super::retry::Stop;
 use super::tombs::Variant;
 use super::unlink::drop_record;
@@ -318,7 +318,7 @@ fn rest(shared: &Shared, entry: &Arc<Entry>, gone: Option<Vec<String>>) -> SmbRe
         state.batch = None;
         state.settled();
     } else {
-        persist_with(shared, entry, true, gone, None)?;
+        persist_with(shared, entry, true, gone, None, |_| {})?;
     }
     shared.overlay.track(entry);
     if idle {
@@ -402,6 +402,7 @@ pub(super) fn note_self_copy(
     entry: &Arc<Entry>,
     generation: u64,
     head: &Arc<ObjectHead>,
+    checksum: Option<Checksum>,
 ) -> SmbResult<bool> {
     let _io = entry.lock_io();
     let _seal = entry.lock_seal();
@@ -415,7 +416,7 @@ pub(super) fn note_self_copy(
         let Some(base) = state.base.as_mut().filter(|b| Arc::ptr_eq(&b.head, head)) else {
             return Ok(false);
         };
-        base.self_copy = own;
+        base.self_copy = own.map(|own| SelfCopy { own, checksum });
     }
     if let Err(error) = record_held(shared, entry) {
         if let Some(base) = &mut entry.state().base {
@@ -437,26 +438,66 @@ pub(super) fn reconcile_copy(
 ) -> SmbResult<()> {
     let _io = entry.lock_io();
     let _seal = entry.lock_seal();
-    {
-        let mut state = entry.state();
+    let (stored, idle, batch, id, recorded) = {
+        let state = entry.state();
         state.attached()?;
-        let Some(base) = state
+        let Some(copy) = state
             .base
             .as_ref()
             .filter(|base| base.key == key && Arc::ptr_eq(&base.head, before))
+            .and_then(|base| base.self_copy.as_ref())
         else {
             return Ok(());
         };
-        if state.key == key {
-            if committed && state.local().is_none() && state.own == base.self_copy {
-                state.own = None;
-                state.uploaded = state.generation;
+        let stored =
+            committed && state.key == key && state.local().is_none() && state.own == Some(copy.own);
+        (
+            stored,
+            stored && state.gone.is_empty(),
+            state.batch.clone(),
+            state.id.clone(),
+            state.recorded,
+        )
+    };
+    if idle {
+        drop_record(
+            shared,
+            shared.local()?,
+            batch.as_ref(),
+            id.as_ref(),
+            recorded,
+        )?;
+    } else {
+        persist_with(shared, entry, true, None, None, |record| {
+            if let Some(base) = &mut record.base {
+                base.head = (*found).clone();
+                base.self_copy = None;
             }
+            if stored {
+                record.meta_pending = false;
+            }
+        })?;
+    }
+    {
+        let mut state = entry.state();
+        if stored {
+            state.own = None;
+            state.uploaded = state.generation;
+        }
+        if state.key == key {
             state.prior = Some(found.etag.clone()).filter(|etag| !etag.is_empty());
         }
         state.base = Some(Base::new(&shared.ahead, key, found, true));
+        if idle {
+            state.batch = None;
+            state.settled();
+        }
     }
-    rest(shared, entry, None)
+    shared.overlay.track(entry);
+    if idle {
+        shared.overlay.leave_if_idle(entry);
+    }
+    Ok(())
 }
 
 /// Notes the multipart upload of the entry, or with `None` that it has
@@ -497,10 +538,17 @@ pub(super) fn conflict(
     shared: &Shared,
     entry: &Arc<Entry>,
     error: S3Error,
+    stop: &Stop,
 ) -> SmbResult<Option<RecordId>> {
     let cache = shared.local()?;
     let _io = entry.lock_io();
     let _seal = entry.lock_seal();
+    if stop.is_stopped() {
+        return Ok(None);
+    }
+    // A pending metadata copy can conflict before the upload seals a
+    // subsequent write. Preserve the sparse ranges with the data file.
+    seal_held(shared, entry, false)?;
     let id = {
         let state = entry.state();
         state.attached()?;

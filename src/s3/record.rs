@@ -15,7 +15,7 @@ use crate::path::is_valid_component;
 use super::encode::uri_encode;
 use super::entry::Own;
 use super::keys::MAX_KEY_LEN;
-use super::object::{Metadata, ObjectHead};
+use super::object::{Checksum, Metadata, ObjectHead};
 use super::ranges::RangeSet;
 
 const HEADER: &str = "smb-s3-record 1";
@@ -91,6 +91,12 @@ pub(crate) struct BatchRecord {
     pub(crate) members: Vec<EntryRecord>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SelfCopy {
+    pub(super) own: Own,
+    pub(super) checksum: Option<Checksum>,
+}
+
 /// The remote version an entry starts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BaseRecord {
@@ -98,8 +104,8 @@ pub(crate) struct BaseRecord {
     pub(crate) head: ObjectHead,
     /// The head came from a listing and has no user metadata.
     pub(crate) bare: bool,
-    /// Times and attributes sent in a copy of this base onto itself.
-    pub(super) self_copy: Option<Own>,
+    /// Metadata and content checksum of a pending copy onto this base.
+    pub(super) self_copy: Option<SelfCopy>,
 }
 
 /// The local data of an entry.
@@ -347,7 +353,11 @@ impl EntryRecord {
             if base.bare {
                 line(out, "base-bare", "1");
             }
-            if let Some(own) = base.self_copy {
+            if let Some(copy) = &base.self_copy {
+                let own = copy.own;
+                if let Some(checksum) = &copy.checksum {
+                    line(out, "base-checksum", &checksum.encode());
+                }
                 let [created, accessed, written, changed] = own.times;
                 line(
                     out,
@@ -459,7 +469,14 @@ impl EntryRecord {
                 head: decode_head(fields)?,
                 self_copy: fields
                     .take("base-copy")?
-                    .map(|value| copy_intent(value).ok_or(Malformed("base-copy")))
+                    .map(|value| {
+                        let own = copy_intent(value).ok_or(Malformed("base-copy"))?;
+                        let checksum = fields
+                            .take("base-checksum")?
+                            .map(|text| Checksum::parse(text).ok_or(Malformed("base-checksum")))
+                            .transpose()?;
+                        Ok(SelfCopy { own, checksum })
+                    })
                     .transpose()?,
             }),
         };
@@ -1303,6 +1320,19 @@ mod tests {
         ] {
             let bad = text.replace("end\n", &format!("{fields}\nend\n"));
             assert_eq!(fails_on(&bad), "base-copy");
+        }
+        for invalid in [
+            "md5 12",
+            "x-amz-checksum-sha256 AAAA",
+            "x-amz-checksum-crc64nvme qH8Ak/zuapA=-1",
+            "x-amz-checksum-crc32 !!!!!!!!",
+            "x-amz-checksum-crc32 AQIDBA==\nbase-checksum md5 0",
+        ] {
+            let bad = text.replace(
+                "end\n",
+                &format!("base-copy 1 2 3 4 21\nbase-checksum {invalid}\nend\n"),
+            );
+            assert_eq!(fails_on(&bad), "base-checksum");
         }
     }
 

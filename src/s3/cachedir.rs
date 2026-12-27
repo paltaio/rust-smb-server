@@ -51,6 +51,8 @@ pub(crate) struct CacheDir {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Hooks {
+    pub(crate) refreshed: tokio::sync::Notify,
+    pub(crate) creating_data: Mutex<Option<super::jobs::Gates>>,
     pub(crate) volume: Mutex<Option<VolumeInfo>>,
     #[cfg(unix)]
     pub(crate) fail_rename_sync: AtomicBool,
@@ -290,6 +292,8 @@ impl CacheDir {
     /// descriptor it was made with.
     pub(crate) fn create_data(&self, id: &RecordId, len: u64) -> io::Result<DataFile> {
         let path = self.data_path(id);
+        #[cfg(test)]
+        super::jobs::pause_blocking(&self.hooks.creating_data);
         let file = data::create(&path, len)?;
         Ok(DataFile::new(path, Some(file)))
     }

@@ -15,7 +15,7 @@ use md5::{Digest as _, Md5};
 use super::encode::{Query, base64, uri_encode};
 use super::error::S3Error;
 use super::object::{
-    ByteRange, Metadata, ObjectHead, STORAGE_CLASS, header_value, normalize_etag,
+    ByteRange, Checksum, Metadata, ObjectHead, STORAGE_CLASS, header_value, normalize_etag,
     parse_content_range,
 };
 use super::payload::Payload;
@@ -414,14 +414,40 @@ impl S3Client {
 
     /// HeadObject.
     pub(crate) async fn head_object(&self, key: &str, retry: Retry) -> Result<ObjectHead, S3Error> {
-        let call = self.object_call(Method::HEAD, key, &[])?;
+        self.head(key, retry, false).await.map(|(head, _)| head)
+    }
+
+    pub(super) async fn copy_head(
+        &self,
+        key: &str,
+        retry: Retry,
+    ) -> Result<(ObjectHead, Option<Checksum>), S3Error> {
+        match self.head(key, retry.clone(), true).await {
+            Err(e) if matches!(e.http_status(), Some(400 | 403 | 501)) => {
+                self.head(key, retry, false).await
+            }
+            result => result,
+        }
+    }
+
+    async fn head(
+        &self,
+        key: &str,
+        retry: Retry,
+        checksum: bool,
+    ) -> Result<(ObjectHead, Option<Checksum>), S3Error> {
+        let mut call = self.object_call(Method::HEAD, key, &[])?;
+        if checksum {
+            call = call.header(HeaderName::from_static("x-amz-checksum-mode"), "ENABLED")?;
+        }
         self.run(retry, &call, BodyLimit::Capped(MAX_BODY), |reply| {
             reply.expect(&[200])?;
             let size = reply
                 .header(&CONTENT_LENGTH)
                 .and_then(|size| size.parse().ok())
                 .ok_or(S3Error::InvalidResponse("the answer has no Content-Length"))?;
-            ObjectHead::from_headers(&reply.headers, size)
+            let head = ObjectHead::from_headers(&reply.headers, size)?;
+            Ok((head, Checksum::from_headers(&reply.headers, size)))
         })
         .await
     }
@@ -595,14 +621,14 @@ impl S3Client {
     ///
     /// When an attempt fails and a later one answers `NoSuchUpload`, the
     /// store may have completed the upload before the answer got lost.
-    /// Accept the object only if its size and multipart ETag match the
-    /// uploaded parts and its ETag differs from the previous one.
+    /// Accept only the expected size, metadata and multipart ETag, with
+    /// an ETag different from the previous one.
     pub(crate) async fn complete_multipart_upload(
         &self,
         key: &str,
         upload_id: &str,
         parts: &[CompletedPart],
-        expected_size: u64,
+        (expected_size, metadata): (u64, &Metadata),
         replaced_etag: Option<&str>,
         retry: Retry,
     ) -> Result<String, S3Error> {
@@ -634,21 +660,54 @@ impl S3Client {
             match outcome {
                 Ok(etag) => return Ok(etag),
                 Err(error) if attempts.failures() > 0 && error.code() == Some("NoSuchUpload") => {
-                    return match self.head_object(key, retry).await {
-                        Ok(head)
-                            if head.size == expected_size
-                                && replaced.as_deref() != Some(head.etag.as_str())
-                                && multipart_etag(parts).as_deref() == Some(head.etag.as_str()) =>
-                        {
-                            Ok(head.etag)
-                        }
-                        Err(head_error) if !head_error.is_no_such_key() => Err(head_error),
-                        _ => Err(error),
+                    let mut head = match self.head_object(key, retry).await {
+                        Ok(head) => head,
+                        Err(e) if e.is_no_such_key() => return Err(error),
+                        Err(e) => return Err(e),
                     };
+                    // A store can supply its default when the upload omitted Content-Type.
+                    if metadata.content_type.is_none()
+                        && head.metadata.content_type.as_deref() == Some("binary/octet-stream")
+                    {
+                        head.metadata.content_type = None;
+                    }
+                    if head.size == expected_size
+                        && head.metadata == *metadata
+                        && replaced.as_deref() != Some(head.etag.as_str())
+                        && multipart_etag(parts).as_deref() == Some(head.etag.as_str())
+                    {
+                        return Ok(head.etag);
+                    }
+                    return Err(error);
                 }
                 Err(error) => attempts.failed(error).await?,
             }
         }
+    }
+
+    /// ListParts after an abort. A single part is enough to require another abort.
+    pub(super) async fn has_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        retry: Retry,
+    ) -> Result<bool, S3Error> {
+        let call = self.object_call(
+            Method::GET,
+            key,
+            &[("uploadId", upload_id), ("max-parts", "1")],
+        )?;
+        self.run(
+            retry,
+            &call,
+            BodyLimit::Capped(MAX_BODY),
+            |reply| match reply.expect_document() {
+                Err(error) if error.code() == Some("NoSuchUpload") => Ok(false),
+                Err(error) => Err(error),
+                Ok(()) => xml::has_parts(&reply.body, upload_id),
+            },
+        )
+        .await
     }
 
     /// AbortMultipartUpload. An upload that does not exist is aborted.
@@ -1219,7 +1278,14 @@ mod tests {
         ] {
             assert!(invalid(
                 client
-                    .complete_multipart_upload("k", "id", &parts, 1, None, retry())
+                    .complete_multipart_upload(
+                        "k",
+                        "id",
+                        &parts,
+                        (1, &Metadata::default()),
+                        None,
+                        retry()
+                    )
                     .await
                     .unwrap_err()
             ));

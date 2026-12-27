@@ -316,6 +316,23 @@ pub(crate) fn parse_upload_id(body: &[u8]) -> Result<String, S3Error> {
         .ok_or(S3Error::InvalidResponse("the upload has no id"))
 }
 
+/// Whether ListParts reports any remaining parts.
+pub(super) fn has_parts(body: &[u8], upload_id: &str) -> Result<bool, S3Error> {
+    let root = document(body, "ListPartsResult")?;
+    if root.raw("UploadId") != Some(upload_id) {
+        return Err(S3Error::InvalidResponse(
+            "the parts listing has the wrong upload id",
+        ));
+    }
+    match root.trimmed("IsTruncated") {
+        Some("false") => Ok(root.child("Part").is_some()),
+        Some("true") => Ok(true),
+        _ => Err(S3Error::InvalidResponse(
+            "the parts listing has no valid truncation flag",
+        )),
+    }
+}
+
 /// The ETag of a CompleteMultipartUploadResult.
 pub(crate) fn parse_completed(body: &[u8]) -> Result<String, S3Error> {
     let root = document(body, "CompleteMultipartUploadResult")?;

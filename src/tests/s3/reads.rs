@@ -566,6 +566,52 @@ fn concurrent_read_vs_truncate_and_gap_write() {
 }
 
 #[tokio::test]
+async fn a_head_during_the_first_write_cannot_change_the_base_length() {
+    let rig = Rig::writable_with(super::uploads::held).await;
+    put(rig.store(), "f.bin", b"old").await;
+    let handle = open_handle(&rig.backend, "f.bin").await;
+    put(rig.store(), "f.bin", b"external").await;
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    rig.proxy.inject(
+        |seen| seen.method == "HEAD" && seen.target.ends_with("/f.bin"),
+        Fault::HoldAnswer {
+            ready: ready.clone(),
+            release: release.clone(),
+        },
+        1,
+    );
+    let creating = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    *rig.backend.hooks().creating_data.lock().unwrap() = Some((creating.clone(), resume.clone()));
+    let (read, write, ()) = tokio::join!(
+        handle.read(0, 8),
+        async {
+            ready.notified().await;
+            handle.write(1, b"X").await
+        },
+        async {
+            creating.notified().await;
+            release.notify_one();
+            let refreshed = tokio::time::timeout(
+                Duration::from_secs(5),
+                rig.backend.hooks().refreshed.notified(),
+            )
+            .await;
+            resume.notify_one();
+            refreshed.expect("the HEAD arrived during data file creation");
+        }
+    );
+    write.unwrap();
+    handle.flush().await.unwrap();
+    let (result, ()) =
+        tokio::join!(biased; sync(&rig.backend), async {rig.backend.hold_uploads(false)});
+    assert_eq!(stored(&rig, "f.bin").await.0, b"external");
+    assert_eq!(result.unwrap_err().http_status(), Some(412));
+    assert!(read.is_err());
+}
+
+#[tokio::test]
 async fn delayed_head_does_not_clobber_synced_state() {
     let rig = Rig::writable_with(uploading).await;
     let old = put(rig.store(), "f.bin", b"old").await;
@@ -901,4 +947,119 @@ async fn the_refresh_of_a_read_counts_against_the_deadline_of_the_read() {
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_millis(1800), "{elapsed:?}");
     assert!(elapsed < Duration::from_millis(3000), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn a_second_open_during_the_first_write_keeps_the_original_base() {
+    let rig = Rig::writable_with(|b| super::uploads::held(b).metadata_ttl(Duration::ZERO)).await;
+    put(rig.store(), "f.bin", b"old").await;
+    let handle = open_handle(&rig.backend, "f.bin").await;
+    put(rig.store(), "f.bin", b"external").await;
+    let creating = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    *rig.backend.hooks().creating_data.lock().unwrap() = Some((creating.clone(), resume.clone()));
+    let (write, second) = tokio::join!(handle.write(1, b"X"), async {
+        creating.notified().await;
+        let opened =
+            tokio::time::timeout(Duration::from_secs(5), open_handle(&rig.backend, "f.bin")).await;
+        resume.notify_one();
+        opened.unwrap()
+    });
+    write.unwrap();
+    handle.flush().await.unwrap();
+    let (result, ()) =
+        tokio::join!(biased; sync(&rig.backend), async {rig.backend.hold_uploads(false)});
+    assert_eq!(stored(&rig, "f.bin").await.0, b"external");
+    assert_eq!(result.unwrap_err().http_status(), Some(412));
+    drop(second);
+}
+
+#[tokio::test]
+async fn a_delayed_open_keeps_the_base_installed_by_sync() {
+    let rig = Rig::writable_with(|b| uploading(b).metadata_ttl(Duration::ZERO)).await;
+    put(rig.store(), "f.bin", b"old").await;
+    let first = open_handle(&rig.backend, "f.bin").await;
+    let (found, resume) = rig.backend.pause_after_lookup();
+    let (second, ()) = tokio::join!(open_handle(&rig.backend, "f.bin"), async {
+        found.notified().await;
+        first.write(0, b"new content").await.unwrap();
+        sync(&rig.backend).await.unwrap();
+        resume.notify_one();
+    });
+    assert_eq!(second.stat().await.unwrap().end_of_file, 11);
+    assert_eq!(first.read(0, 11).await.unwrap(), "new content");
+}
+
+#[tokio::test]
+async fn a_delayed_open_preserves_the_suffix_after_the_last_close() {
+    let rig = Rig::writable_with(|b| uploading(b).metadata_ttl(Duration::ZERO)).await;
+    put(rig.store(), "f.bin", b"old").await;
+    let first = open_handle(&rig.backend, "f.bin").await;
+    let (found, resume) = rig.backend.pause_after_lookup();
+    let (second, ()) = tokio::join!(open_handle(&rig.backend, "f.bin"), async {
+        tokio::time::timeout(Duration::from_secs(5), found.notified())
+            .await
+            .unwrap();
+        first.write(0, b"new content").await.unwrap();
+        sync(&rig.backend).await.unwrap();
+        first.close().await.unwrap();
+        wait_until("last close", || rig.backend.overlay_len() == 0).await;
+        resume.notify_one();
+    });
+    second.write(0, b"abc").await.unwrap();
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(stored(&rig, "f.bin").await.0, b"abc content");
+}
+
+#[tokio::test]
+async fn a_delayed_head_cannot_replace_the_cached_result_of_sync() {
+    let ttl = Duration::from_secs(60);
+    let rig = Rig::writable_with(|b| uploading(b).metadata_ttl(ttl)).await;
+    put(rig.store(), "f.bin", b"old").await;
+    let first = open_handle(&rig.backend, "f.bin").await;
+    tokio::time::pause();
+    tokio::time::advance(ttl).await;
+    tokio::time::resume();
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    rig.proxy.inject(
+        |s| s.method == "HEAD" && s.target.ends_with("/f.bin"),
+        Fault::HoldAnswer {
+            ready: ready.clone(),
+            release: release.clone(),
+        },
+        1,
+    );
+    let (_second, ()) = tokio::join!(open_handle(&rig.backend, "f.bin"), async {
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .unwrap();
+        first.write(0, b"new content").await.unwrap();
+        sync(&rig.backend).await.unwrap();
+        release.notify_one();
+    });
+    let before = heads(&rig.proxy);
+    let third = open_handle(&rig.backend, "f.bin").await;
+    assert_eq!(heads(&rig.proxy), before);
+    third.write(0, b"abc").await.unwrap();
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(stored(&rig, "f.bin").await.0, b"abc content");
+}
+
+#[tokio::test]
+async fn cancelling_opens_releases_their_lookup_keys() {
+    let rig = Rig::new().await;
+    rig.proxy.inject(|s| s.method == "HEAD", Fault::Stall, 2);
+    for key in ["one", "two"] {
+        let before = heads(&rig.proxy);
+        let mut opening = Box::pin(open_handle(&rig.backend, key));
+        tokio::select! {
+            _ = &mut opening => panic!("the HEAD request is stalled"),
+            _ = wait_until("HEAD", || heads(&rig.proxy) > before) => {
+                assert_eq!(rig.backend.lookup_keys(), 1);
+            }
+        }
+        drop(opening);
+        assert_eq!(rig.backend.lookup_keys(), 0);
+    }
 }

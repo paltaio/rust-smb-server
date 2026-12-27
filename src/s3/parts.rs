@@ -5,6 +5,7 @@ use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
+use md5::Md5;
 use sha2::{Digest as _, Sha256};
 use tokio::task::spawn_blocking;
 
@@ -50,13 +51,22 @@ pub(super) async fn hash_range(
     file: Arc<File>,
     range: Range<u64>,
     stop: Stop,
-) -> Result<String, S3Error> {
-    spawn_blocking(move || hash_blocking(&file, range, &stop))
-        .await
-        .map_err(|e| S3Error::SourceRead(Arc::new(io::Error::other(e))))?
+    mut whole: Option<Md5>,
+) -> Result<(String, Option<Md5>), S3Error> {
+    spawn_blocking(move || {
+        let hash = hash_blocking(&file, range, &stop, whole.as_mut())?;
+        Ok((hash, whole))
+    })
+    .await
+    .map_err(|e| S3Error::SourceRead(Arc::new(io::Error::other(e))))?
 }
 
-fn hash_blocking(file: &File, range: Range<u64>, stop: &Stop) -> Result<String, S3Error> {
+fn hash_blocking(
+    file: &File,
+    range: Range<u64>,
+    stop: &Stop,
+    mut whole: Option<&mut Md5>,
+) -> Result<String, S3Error> {
     let size = file
         .metadata()
         .map_err(|e| S3Error::SourceRead(Arc::new(e)))?
@@ -77,6 +87,9 @@ fn hash_blocking(file: &File, range: Range<u64>, stop: &Stop) -> Result<String, 
             .min(usize::try_from(range.end - at).unwrap_or(usize::MAX));
         read_full_at(file, &mut piece[..len], at).map_err(|e| S3Error::SourceRead(Arc::new(e)))?;
         hasher.update(&piece[..len]);
+        if let Some(digest) = &mut whole {
+            digest.update(&piece[..len]);
+        }
         at += len as u64;
     }
     Ok(hex(&hasher.finalize()))
@@ -133,22 +146,22 @@ mod tests {
     async fn a_range_hashes_to_the_sha256_of_its_bytes() {
         let data: Vec<u8> = (0..=250).cycle().take(700_000).collect();
         let file = file_with(&data);
-        let hash = hash_range(file.clone(), 1000..650_001, Stop::new())
+        let (hash, _) = hash_range(file.clone(), 1000..650_001, Stop::new(), None)
             .await
             .unwrap();
         assert_eq!(hash, hex(&Sha256::digest(&data[1000..650_001])));
-        let empty = hash_range(file, 5..5, Stop::new()).await.unwrap();
+        let (empty, _) = hash_range(file, 5..5, Stop::new(), None).await.unwrap();
         assert_eq!(empty, hex(&Sha256::digest(b"")));
     }
 
     #[tokio::test]
     async fn a_range_past_the_end_of_the_file_has_changed_and_a_stopped_hash_ends() {
         let file = file_with(&[7; 100]);
-        let short = hash_range(file.clone(), 0..101, Stop::new()).await;
+        let short = hash_range(file.clone(), 0..101, Stop::new(), None).await;
         assert!(matches!(short, Err(S3Error::SourceChanged)));
         let stop = Stop::new();
         stop.stop();
-        let stopped = hash_range(file, 0..100, stop).await;
+        let stopped = hash_range(file, 0..100, stop, None).await;
         assert!(matches!(stopped, Err(S3Error::Stopped)));
     }
 }

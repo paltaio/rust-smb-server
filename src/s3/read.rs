@@ -42,6 +42,20 @@ struct BasePlan {
 }
 
 impl BasePlan {
+    fn can_refresh(state: &State) -> SmbResult<()> {
+        if state.own.is_some()
+            || state
+                .base
+                .as_ref()
+                .is_some_and(|base| base.self_copy.is_some())
+        {
+            return Err(SmbError::Io(io::Error::other(
+                "the object changed after it was opened",
+            )));
+        }
+        Ok(())
+    }
+
     fn matches(&self, state: &State) -> bool {
         state.generation == self.generation
             && state.key == self.moved_to.as_deref().unwrap_or(&self.key)
@@ -140,10 +154,12 @@ impl Entry {
         plan: BasePlan,
         reply: Result<Arc<ObjectHead>, S3Error>,
     ) -> SmbResult<()> {
+        let _io = self.lock_io();
         let mut state = self.state();
         if !plan.matches(&state) {
             return Ok(());
         }
+        BasePlan::can_refresh(&state)?;
         let head = reply.map_err(S3Error::into_smb_error)?;
         if state.key == plan.key {
             state.prior = Some(head.etag.clone()).filter(|etag| !etag.is_empty());
@@ -212,8 +228,22 @@ impl Entry {
                 return Err(error.into_smb_error());
             }
             debug!("an object changed after it was opened");
-            let reply = shared.refresh(&plan.key, &retry).await;
-            self.follow_head(&shared.ahead, plan, reply)?;
+            shared.forget_file(&plan.key);
+            BasePlan::can_refresh(&self.state())?;
+            let reply = shared
+                .client
+                .head_object(&plan.key, retry.clone())
+                .await
+                .map(Arc::new);
+            let entry = Arc::clone(self);
+            #[cfg(test)]
+            if let Some(cache) = &shared.local {
+                cache.hooks.refreshed.notify_one();
+            }
+            let ahead = Arc::clone(&shared.ahead);
+            tokio::task::spawn_blocking(move || entry.follow_head(&ahead, plan, reply))
+                .await
+                .map_err(|e| SmbError::Io(io::Error::other(e)))??;
             refreshed = true;
         }
     }
@@ -392,17 +422,6 @@ impl Shared {
                 Err(e.into_smb_error())
             }
         }
-    }
-
-    /// Asks the store for the object at `key`, which a read found changed,
-    /// and drops what is cached of it and of its directory. The next lookup
-    /// of the name resolves it again, which also looks for a directory.
-    async fn refresh(&self, key: &str, retry: &Retry) -> Result<Arc<ObjectHead>, S3Error> {
-        self.forget_file(key);
-        self.client
-            .head_object(key, retry.clone())
-            .await
-            .map(Arc::new)
     }
 }
 

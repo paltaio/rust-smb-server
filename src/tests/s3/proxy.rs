@@ -81,6 +81,12 @@ pub(super) enum Fault {
     Reply(Reply),
     /// Passes the request on, then closes the connection without an answer.
     DropAnswer,
+    /// Holds the last byte of the request until released.
+    HoldLastByte {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        stored: Arc<Notify>,
+    },
     /// Signals when the gateway has answered and waits before forwarding it.
     HoldAnswer {
         ready: Arc<Notify>,
@@ -399,7 +405,7 @@ async fn serve(state: &State, client: TcpStream) -> io::Result<()> {
                 return read_slowly(client.get_mut()).await;
             }
             Some(Fault::Stall) => return wait_for_close(client.get_mut()).await,
-            _ => pass(state.upstream, &head, &body, is_head, close).await?,
+            _ => pass(state.upstream, &head, &body, is_head, close, fault.as_ref()).await?,
         };
         match fault {
             Some(Fault::DropAnswer) => return Ok(()),
@@ -546,11 +552,23 @@ async fn pass(
     body: &[u8],
     is_head: bool,
     close: bool,
+    fault: Option<&Fault>,
 ) -> io::Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut stream = BufReader::new(TcpStream::connect(upstream).await?);
         stream.write_all(&connection(head, true)).await?;
-        stream.write_all(body).await?;
+        if let Some(Fault::HoldLastByte {
+            started, release, ..
+        }) = fault
+        {
+            let (prefix, last) = body.split_at(body.len() - 1);
+            stream.write_all(prefix).await?;
+            started.notify_one();
+            release.notified().await;
+            stream.write_all(last).await?;
+        } else {
+            stream.write_all(body).await?;
+        }
         loop {
             let head = read_head(&mut stream)
                 .await?
@@ -576,6 +594,11 @@ async fn pass(
                     );
                     answer.extend_from_slice(&body);
                 }
+            }
+            if status == 200
+                && let Some(Fault::HoldLastByte { stored, .. }) = fault
+            {
+                stored.notify_one();
             }
             return Ok(answer);
         }

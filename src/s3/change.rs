@@ -251,6 +251,11 @@ fn set_len(shared: &Shared, entry: &Arc<Entry>, new_len: u64, force: bool) -> Sm
                 .map(|local| local.present.clone())
                 .unwrap_or_default();
             present.truncate(new_len);
+            if present.covers(new_len)
+                && let Some(base) = &mut record.base
+            {
+                base.self_copy = None;
+            }
             record.local = Some(LocalRecord {
                 len: new_len,
                 present,
@@ -381,7 +386,7 @@ pub(super) fn seal(shared: &Shared, entry: &Arc<Entry>, force: bool) -> SmbResul
 
 /// [`seal`] for a caller that holds the `seal` lock of the entry.
 pub(super) fn seal_held(shared: &Shared, entry: &Arc<Entry>, force: bool) -> SmbResult<()> {
-    seal_with(shared, entry, force, None, None)
+    seal_with(shared, entry, force, None, None, |_| {})
 }
 
 /// [`seal_held`] that also makes `gone`, when given, the keys the entry owns to
@@ -394,6 +399,7 @@ fn seal_with(
     force: bool,
     gone: Option<Vec<String>>,
     tombs: TombsHeld<'_>,
+    prepare: impl FnOnce(&mut EntryRecord),
 ) -> SmbResult<()> {
     let cache = shared.local()?;
     let (data, mut record, first) = {
@@ -414,6 +420,7 @@ fn seal_with(
     if let Some(gone) = &gone {
         record.gone.clone_from(gone);
     }
+    prepare(&mut record);
     let sealed = Sealed {
         generation: record.generation,
         len: record.local.as_ref().map_or(0, |local| local.len),
@@ -452,7 +459,7 @@ pub(super) fn persist(shared: &Shared, entry: &Arc<Entry>, force: bool) -> SmbRe
 
 /// [`persist`] for a caller that holds the `seal` lock of the entry.
 pub(super) fn persist_held(shared: &Shared, entry: &Arc<Entry>, force: bool) -> SmbResult<()> {
-    persist_with(shared, entry, force, None, None)
+    persist_with(shared, entry, force, None, None, |_| {})
 }
 
 /// [`persist_held`] for a caller that holds the lock of the keys to delete,
@@ -462,7 +469,7 @@ pub(super) fn persist_locked(
     entry: &Arc<Entry>,
     tombs: &MutexGuard<'_, ()>,
 ) -> SmbResult<()> {
-    persist_with(shared, entry, true, None, Some(tombs))
+    persist_with(shared, entry, true, None, Some(tombs), |_| {})
 }
 
 /// [`persist_held`] that also makes `gone`, when given, the keys the entry owns
@@ -475,11 +482,12 @@ pub(super) fn persist_with(
     force: bool,
     gone: Option<Vec<String>>,
     tombs: TombsHeld<'_>,
+    prepare: impl FnOnce(&mut EntryRecord),
 ) -> SmbResult<()> {
     if entry.state().local().is_some() {
-        seal_with(shared, entry, force, gone, tombs)
+        seal_with(shared, entry, force, gone, tombs, prepare)
     } else {
-        record_with(shared, entry, gone, tombs)
+        record_with(shared, entry, gone, tombs, prepare)
     }
 }
 
@@ -540,7 +548,7 @@ pub(super) fn record_now(shared: &Shared, entry: &Arc<Entry>) -> SmbResult<()> {
 
 /// [`record_now`] for a caller that holds the `seal` lock of the entry.
 pub(super) fn record_held(shared: &Shared, entry: &Arc<Entry>) -> SmbResult<()> {
-    record_with(shared, entry, None, None)
+    record_with(shared, entry, None, None, |_| {})
 }
 
 /// [`record_held`] that also makes `gone`, when given, the keys the entry owns
@@ -550,6 +558,7 @@ fn record_with(
     entry: &Arc<Entry>,
     gone: Option<Vec<String>>,
     tombs: TombsHeld<'_>,
+    prepare: impl FnOnce(&mut EntryRecord),
 ) -> SmbResult<()> {
     let cache = shared.local()?;
     let mut record = {
@@ -560,6 +569,7 @@ fn record_with(
     if let Some(gone) = &gone {
         record.gone.clone_from(gone);
     }
+    prepare(&mut record);
     write_record(cache, &record)?;
     commit_record(shared, entry, Some(&record), tombs, |state| {
         if let Some(gone) = gone {

@@ -167,6 +167,10 @@ pub(super) fn is_complete(seen: &Seen) -> bool {
     seen.method == "POST" && seen.has_param("uploadId")
 }
 
+fn is_checksum_head(seen: &Seen) -> bool {
+    seen.method == "HEAD" && seen.header("x-amz-checksum-mode") == Some("ENABLED")
+}
+
 fn is_abort(seen: &Seen) -> bool {
     seen.method == "DELETE" && seen.has_param("uploadId")
 }
@@ -606,86 +610,465 @@ async fn a_self_copy_retry_checks_the_source_version() {
     assert_eq!(left(&rig, "conflicts"), 0);
 }
 
+async fn interrupted_copy() -> (Rig, FileId, Arc<Notify>) {
+    let key = "time.bin";
+    let mut rig = Rig::writable_with(held).await;
+    let store = rig.store();
+    let id = store
+        .create_multipart_upload(key, &Metadata::default(), foreground())
+        .await
+        .unwrap();
+    let etag = store
+        .upload_part(key, &id, 1, Bytes::from_static(b"original"), foreground())
+        .await
+        .unwrap();
+    let parts = [CompletedPart { number: 1, etag }];
+    let before = store
+        .complete_multipart_upload(
+            key,
+            &id,
+            &parts,
+            (8, &Metadata::default()),
+            None,
+            foreground(),
+        )
+        .await
+        .unwrap();
+
+    let file = rig.smb.create(key, open_rw()).await.unwrap();
+    assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+    let gate = Arc::new(Notify::new());
+    rig.proxy.inject(is_copy, Fault::DropAnswer, 1);
+    rig.proxy.inject(
+        is_copy,
+        Fault::HoldReply(Arc::clone(&gate), Reply::error(412, "PreconditionFailed")),
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 2, is_copy).await;
+    rig.backend.hold_uploads(true);
+    let (bytes, copied) = stored(&rig, key).await;
+    assert_eq!(bytes, b"original");
+    assert_eq!(copied.metadata.user["mtime"], "1500000000.000000000");
+    // Versity keeps the multipart ETag on a self-copy. Store the same
+    // bytes and metadata as one part to exercise a change of ETag.
+    let after = rig
+        .store()
+        .put_object(key, Bytes::from(bytes), &copied.metadata, foreground())
+        .await
+        .unwrap();
+    assert_ne!(before, after);
+
+    (rig, file.id, gate)
+}
+
+async fn resume_uploads(rig: &Rig) -> Result<(), S3Error> {
+    tokio::join!(
+        biased;
+        sync(&rig.backend),
+        async { rig.backend.hold_uploads(false) }
+    )
+    .0
+}
+
 #[tokio::test]
 async fn lost_self_copy_reply_with_new_etag_reconciles() {
-    let key = "time.bin";
-    for (restart, overwrite) in [(false, false), (true, false), (true, true)] {
-        let mut rig = Rig::writable_with(held).await;
-        let store = rig.store();
-        let id = store
-            .create_multipart_upload(key, &Metadata::default(), foreground())
-            .await
-            .unwrap();
-        let etag = store
-            .upload_part(key, &id, 1, Bytes::from_static(b"original"), foreground())
-            .await
-            .unwrap();
-        let parts = [CompletedPart { number: 1, etag }];
-        let before = store
-            .complete_multipart_upload(key, &id, &parts, 8, None, foreground())
-            .await
-            .unwrap();
-
-        let file = rig.smb.create(key, open_rw()).await.unwrap();
-        assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
-        let gate = Arc::new(Notify::new());
-        rig.proxy.inject(is_copy, Fault::DropAnswer, 1);
-        rig.proxy.inject(
-            is_copy,
-            Fault::HoldReply(Arc::clone(&gate), Reply::error(503, "SlowDown")),
-            1,
-        );
-        rig.backend.hold_uploads(false);
-        wait_for_requests(&rig.proxy, 2, is_copy).await;
-        rig.backend.hold_uploads(true);
-        let (bytes, copied) = stored(&rig, key).await;
-        assert_eq!(bytes, b"original");
-        assert_eq!(copied.metadata.user["mtime"], "1500000000.000000000");
-        // Versity keeps the multipart ETag on a self-copy. Store the same
-        // bytes and metadata as one part to exercise a change of ETag.
-        let after = rig
-            .store()
-            .put_object(key, Bytes::from(bytes), &copied.metadata, foreground())
-            .await
-            .unwrap();
-        assert_ne!(before, after);
-
-        assert_eq!(rig.smb.write(file.id, 2, b"X").await, Ok(1));
-        assert_eq!(rig.smb.flush(file.id).await, 0);
-        rig.smb.close(file.id).await;
+    for restart in [false, true] {
+        let (mut rig, id, gate) = interrupted_copy().await;
+        assert_eq!(rig.smb.write(id, 2, b"X").await, Ok(1));
+        assert_eq!(rig.smb.flush(id).await, 0);
+        rig.smb.close(id).await;
         gate.notify_one();
-        if overwrite {
-            let mut metadata = copied.metadata;
-            metadata.user.insert("owner".into(), "outside".into());
-            rig.store()
-                .put_object(
-                    key,
-                    Bytes::from_static(b"external"),
-                    &metadata,
-                    foreground(),
-                )
-                .await
-                .unwrap();
-        }
         if restart {
             rig = rig.restart_with(held).await;
         }
-        let (result, ()) = tokio::join!(
-            biased;
-            sync(&rig.backend),
-            async { rig.backend.hold_uploads(false) }
-        );
-        if overwrite {
-            assert_eq!(result.unwrap_err().http_status(), Some(412));
-            assert_eq!(stored(&rig, key).await.0, b"external");
-            assert_eq!(left(&rig, "conflicts"), 2);
-        } else {
-            result.unwrap();
-            assert_eq!(stored(&rig, key).await.0, b"orXginal");
-            assert_eq!(left(&rig, "conflicts"), 0);
-        }
+        resume_uploads(&rig).await.unwrap();
+        assert_eq!(stored(&rig, "time.bin").await.0, b"orXginal");
+        assert_eq!(left(&rig, "conflicts"), 0);
         assert_eq!(left(&rig, "records"), 0);
     }
+}
+
+async fn identical_metadata_overwrite(restart: bool) {
+    let (mut rig, id, gate) = interrupted_copy().await;
+    let (_, copied) = stored(&rig, "time.bin").await;
+    assert_eq!(rig.smb.write(id, 2, b"X").await, Ok(1));
+    assert_eq!(rig.smb.flush(id).await, 0);
+    rig.smb.close(id).await;
+    gate.notify_one();
+    rig.store()
+        .put_object(
+            "time.bin",
+            Bytes::from_static(b"external"),
+            &copied.metadata,
+            foreground(),
+        )
+        .await
+        .unwrap();
+    if restart {
+        rig = rig.restart_with(held).await;
+    }
+    let result = resume_uploads(&rig).await;
+    assert_eq!(stored(&rig, "time.bin").await.0, b"external");
+    assert_eq!(result.unwrap_err().http_status(), Some(412));
+    assert_eq!(left(&rig, "conflicts"), 2);
+    assert_eq!(left(&rig, "records"), 0);
+}
+
+#[tokio::test]
+async fn a_self_copy_rejects_other_bytes_with_identical_metadata() {
+    identical_metadata_overwrite(false).await;
+}
+
+#[tokio::test]
+async fn a_recovered_self_copy_rejects_other_bytes_with_identical_metadata() {
+    identical_metadata_overwrite(true).await;
+}
+
+#[tokio::test]
+async fn a_read_during_a_self_copy_keeps_the_pending_version() {
+    let (mut rig, id, gate) = interrupted_copy().await;
+    let read = rig.smb.read(id, 0, 8).await;
+    assert_eq!(rig.smb.write(id, 2, b"X").await, Ok(1));
+    gate.notify_one();
+    rig.smb.close(id).await;
+    resume_uploads(&rig).await.unwrap();
+    assert!(read.is_err());
+    assert_eq!(stored(&rig, "time.bin").await.0, b"orXginal");
+    assert_eq!(left(&rig, "conflicts"), 0);
+}
+
+#[tokio::test]
+async fn a_read_with_pending_times_keeps_the_original_copy_condition() {
+    let mut rig = Rig::writable_with(held).await;
+    let key = "time.bin";
+    let old = put(rig.store(), key, b"original").await;
+    let file = rig.smb.create(key, open_rw()).await.unwrap();
+    assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+    put(rig.store(), key, b"external").await;
+    let read = rig.smb.read(file.id, 0, 8).await;
+    rig.smb.close(file.id).await;
+    rig.proxy.inject(
+        is_checksum_head,
+        Fault::Reply(
+            Reply::new(200, [])
+                .declaring(8)
+                .header("etag", &old)
+                .header("last-modified", super::fixture::OLD),
+        ),
+        1,
+    );
+    rig.proxy.inject(
+        is_copy,
+        Fault::Reply(Reply::error(412, "PreconditionFailed")),
+        1,
+    );
+    let result = resume_uploads(&rig).await;
+    let copy = rig.proxy.seen().into_iter().find(is_copy).unwrap();
+    assert_eq!(
+        copy.header("x-amz-copy-source-if-match"),
+        Some(old.as_str())
+    );
+    assert!(read.is_err());
+    assert_eq!(result.unwrap_err().http_status(), Some(412));
+    assert_eq!(left(&rig, "conflicts"), 1);
+    let (bytes, head) = stored(&rig, key).await;
+    assert_eq!(bytes, b"external");
+    assert!(!head.metadata.user.contains_key("mtime"));
+}
+
+async fn replace_after_copy(bytes: &[u8], restart: bool) {
+    let (mut rig, id, gate) = interrupted_copy().await;
+    if bytes.is_empty() {
+        assert_eq!(rig.smb.set_size(id, 0).await, 0);
+    } else {
+        assert_eq!(rig.smb.write(id, 0, bytes).await, Ok(bytes.len() as u32));
+    }
+    assert_eq!(rig.smb.flush(id).await, 0);
+    rig.smb.close(id).await;
+    rig.store()
+        .delete_object("time.bin", foreground())
+        .await
+        .unwrap();
+    gate.notify_one();
+    if restart {
+        rig = rig.restart_with(held).await;
+    }
+    resume_uploads(&rig).await.unwrap();
+    assert_eq!(stored(&rig, "time.bin").await.0, bytes);
+    assert_eq!(left(&rig, "conflicts"), 0);
+    assert_eq!(left(&rig, "records"), 0);
+}
+
+#[tokio::test]
+async fn a_whole_write_after_a_self_copy_needs_no_base() {
+    for restart in [true, false] {
+        replace_after_copy(b"replacement", restart).await;
+    }
+}
+
+#[tokio::test]
+async fn a_truncate_after_a_self_copy_needs_no_base() {
+    for restart in [true, false] {
+        replace_after_copy(b"", restart).await;
+    }
+}
+
+#[tokio::test]
+async fn a_self_copy_keeps_its_record_when_removal_fails() {
+    let (mut rig, id, gate) = interrupted_copy().await;
+    rig.smb.close(id).await;
+    rig.backend.hooks().record_removals.store(1, SeqCst);
+    gate.notify_one();
+    let result = resume_uploads(&rig).await;
+    assert!(matches!(result, Err(S3Error::Cache(_))), "{result:?}");
+    let rig = rig.restart_with(uploading).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(rig.proxy.count(is_copy), 2);
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(left(&rig, "conflicts"), 0);
+}
+
+#[tokio::test]
+async fn a_self_copy_keeps_its_proof_when_the_new_record_fails() {
+    let (mut rig, id, gate) = interrupted_copy().await;
+    assert_eq!(rig.smb.write(id, 2, b"X").await, Ok(1));
+    assert_eq!(rig.smb.flush(id).await, 0);
+    rig.smb.close(id).await;
+    gate.notify_one();
+    rig.backend.hooks().record_writes.store(1, SeqCst);
+    assert!(matches!(resume_uploads(&rig).await, Err(S3Error::Cache(_))));
+    let (bucket, proxy, cache) = rig.stop().await;
+    let record = &entry_records(cache.path())[0];
+    assert!(record.encode().contains("\nbase-copy "));
+    let rig = Rig::start(bucket, proxy, cache, uploading).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(stored(&rig, "time.bin").await.0, b"orXginal");
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(left(&rig, "conflicts"), 0);
+}
+
+#[tokio::test]
+async fn a_self_copy_of_an_upload_keeps_the_whole_file_digest_across_restart() {
+    let mut rig = Rig::writable_with(held).await;
+    let key = "large.bin";
+    let file = rig.smb.create(key, create_file()).await.unwrap();
+    assert_eq!(rig.smb.write(file.id, PART, b"x").await, Ok(1));
+    resume_uploads(&rig).await.unwrap();
+    rig.backend.hold_uploads(true);
+    assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+    let source = rig.store().head_object(key, foreground()).await.unwrap();
+    rig.proxy.inject(
+        is_checksum_head,
+        Fault::Reply(
+            Reply::new(200, [])
+                .declaring(source.size as usize)
+                .header("etag", &source.etag)
+                .header("last-modified", super::fixture::OLD),
+        ),
+        1,
+    );
+    let gate = Arc::new(Notify::new());
+    rig.proxy.inject(is_copy, Fault::DropAnswer, 1);
+    rig.proxy.inject(
+        is_copy,
+        Fault::HoldReply(gate.clone(), Reply::error(412, "PreconditionFailed")),
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 2, is_copy).await;
+    rig.backend.hold_uploads(true);
+    let (mut bytes, copied) = stored(&rig, key).await;
+    let after = rig
+        .store()
+        .put_object(
+            key,
+            Bytes::copy_from_slice(&bytes),
+            &copied.metadata,
+            foreground(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(after, copied.etag);
+    assert_eq!(rig.smb.write(file.id, 1, b"y").await, Ok(1));
+    assert_eq!(rig.smb.flush(file.id).await, 0);
+    rig.smb.close(file.id).await;
+    gate.notify_one();
+    let (bucket, proxy, cache) = rig.stop().await;
+    let record = entry_records(cache.path())[0].encode();
+    assert!(record.contains(&format!("base-checksum md5 {}\n", after.trim_matches('"'))));
+    let rig = Rig::start(bucket, proxy, cache, held).await;
+    resume_uploads(&rig).await.unwrap();
+    bytes[1] = b'y';
+    assert_eq!(sha(&stored(&rig, key).await.0), sha(&bytes));
+    assert_eq!(left(&rig, "conflicts"), 0);
+    assert_eq!(left(&rig, "records"), 0);
+}
+
+#[tokio::test]
+async fn a_changed_etag_without_a_copy_checksum_is_a_conflict() {
+    let (mut rig, id, gate) = interrupted_copy().await;
+    assert_eq!(rig.smb.write(id, 2, b"X").await, Ok(1));
+    assert_eq!(rig.smb.flush(id).await, 0);
+    rig.smb.close(id).await;
+    gate.notify_one();
+    let (bucket, proxy, cache) = rig.stop().await;
+    let record = &entry_records(cache.path())[0];
+    let path = cache.path().join("records").join(record.id.as_str());
+    let text = record.encode();
+    let legacy: String = text
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("base-checksum "))
+        .collect();
+    fs::write(path, legacy).unwrap();
+    let rig = Rig::start(bucket, proxy, cache, held).await;
+    assert_eq!(
+        resume_uploads(&rig).await.unwrap_err().http_status(),
+        Some(412)
+    );
+    assert_eq!(stored(&rig, "time.bin").await.0, b"original");
+    assert_eq!(left(&rig, "conflicts"), 2);
+}
+
+#[tokio::test]
+async fn a_late_part_keeps_the_upload_id_for_another_abort() {
+    let mut rig = Rig::writable_with(|b| held(b).upload_concurrency(2)).await;
+    let started = Arc::new(Notify::new());
+    let deny = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let accepted = Arc::new(Notify::new());
+    rig.proxy.inject(
+        |s| is_part_put(s) && param(s, "partNumber") == "1",
+        Fault::HoldLastByte {
+            started: started.clone(),
+            release: release.clone(),
+            stored: accepted.clone(),
+        },
+        1,
+    );
+    rig.proxy.inject(
+        |s| is_part_put(s) && param(s, "partNumber") == "2",
+        Fault::HoldReply(deny.clone(), Reply::error(403, "AccessDenied")),
+        1,
+    );
+    // The store acknowledges the abort while a part can still land.
+    rig.proxy
+        .inject(is_abort, Fault::Reply(Reply::new(204, [])), 1);
+    let file = rig.smb.create("late.bin", create_file()).await.unwrap();
+    assert_eq!(rig.smb.write(file.id, PART, b"x").await, Ok(1));
+    rig.smb.close(file.id).await;
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 2, is_part_put).await;
+    started.notified().await;
+    let id = last_part_upload_id(&rig.proxy);
+    deny.notify_one();
+    let error = tokio::time::timeout(Duration::from_secs(2), rig.backend.sync())
+        .await
+        .expect("a sibling delayed the part error")
+        .unwrap_err();
+    assert_eq!(error.code(), Some("AccessDenied"));
+    assert_eq!(rig.proxy.count(is_abort), 1);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+        .await
+        .expect("the late part reached the gateway");
+    assert_eq!(records(&rig)[0].upload_id.as_deref(), Some(id.as_str()));
+    let rig = rig.restart_with(uploading).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(
+        rig.proxy
+            .count(|s| is_abort(s) && param(s, "uploadId") == id),
+        2
+    );
+    assert_eq!(
+        rig.store()
+            .upload_part("late.bin", &id, 1, Bytes::from_static(b"x"), foreground())
+            .await
+            .unwrap_err()
+            .code(),
+        Some("NoSuchUpload")
+    );
+    assert_eq!(stored(&rig, "late.bin").await.0[PART as usize], b'x');
+    assert_eq!(left(&rig, "records"), 0);
+}
+
+#[tokio::test]
+async fn a_folded_self_copy_lands_once_after_a_lost_reply() {
+    let mut rig = Rig::writable_with(held).await;
+    let etag = put(rig.store(), "Doc", b"data").await;
+    let file = rig.smb.create("Doc", open_rw()).await.unwrap();
+    assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+    rig.smb.close(file.id).await;
+    rig.backend
+        .rename(&path("Doc"), &path("doc"), false)
+        .await
+        .unwrap();
+    let mut head = Reply::new(200, [])
+        .declaring(4)
+        .header("etag", &etag)
+        .header("last-modified", super::fixture::OLD);
+    let (_, original) = stored(&rig, "Doc").await;
+    if let Some(mime) = original.metadata.content_type {
+        head = head.header("content-type", &mime);
+    }
+    let either = |s: &Seen| s.method == "HEAD" && s.target.to_lowercase().ends_with("/doc");
+    rig.proxy.inject(either, Fault::Reply(head.clone()), 2);
+    let gate = Arc::new(Notify::new());
+    rig.proxy.inject(is_copy, Fault::DropAnswer, 1);
+    rig.proxy.inject(
+        is_copy,
+        Fault::HoldReply(gate.clone(), Reply::error(412, "PreconditionFailed")),
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 2, is_copy).await;
+    let copy = rig.proxy.seen().into_iter().find(is_copy).unwrap();
+    for (name, value) in copy
+        .headers()
+        .filter(|(name, _)| name.starts_with("x-amz-meta-"))
+    {
+        head = head.header(name, value);
+    }
+    rig.proxy.inject(either, Fault::Reply(head), usize::MAX);
+    gate.notify_one();
+    let result = sync(&rig.backend).await;
+    assert_eq!(rig.proxy.count(is_copy), 2);
+    result.unwrap();
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(left(&rig, "conflicts"), 0);
+}
+
+#[tokio::test]
+async fn a_completion_error_survives_a_stalled_abort() {
+    let mut rig = Rig::writable_with(held).await;
+    rig.proxy.inject(
+        is_complete,
+        Fault::Reply(Reply::error(403, "AccessDenied")),
+        1,
+    );
+    rig.proxy.inject(is_abort, Fault::Stall, 1);
+    let file = rig.smb.create("retry.bin", create_file()).await.unwrap();
+    assert_eq!(rig.smb.write(file.id, PART, b"x").await, Ok(1));
+    rig.smb.close(file.id).await;
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 1, is_abort).await;
+    let id = last_part_upload_id(&rig.proxy);
+    let error = tokio::time::timeout(Duration::from_secs(2), rig.backend.sync())
+        .await
+        .expect("abort delayed the completion error")
+        .unwrap_err();
+    assert_eq!(error.code(), Some("AccessDenied"));
+    assert_eq!(records(&rig)[0].upload_id.as_deref(), Some(id.as_str()));
+    assert_eq!(left(&rig, "data"), 1);
+    let rig = rig.restart_with(uploading).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(
+        rig.proxy
+            .count(|s| is_abort(s) && param(s, "uploadId") == id),
+        2
+    );
+    assert_eq!(stored(&rig, "retry.bin").await.0[PART as usize], b'x');
+    assert_eq!(left(&rig, "records"), 0);
 }
 
 #[tokio::test]
@@ -2293,4 +2676,308 @@ async fn sync_returns_when_the_worker_is_gone() {
         .expect("sync returns")
         .unwrap();
     assert!(matches!(result, Err(S3Error::Stopped)), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_self_copy_conflict_records_unflushed_zero_bytes() {
+    let (mut rig, id, gate) = interrupted_copy().await;
+    assert_eq!(rig.smb.write(id, 2, &[0]).await, Ok(1));
+    put(rig.store(), "time.bin", b"external").await;
+    gate.notify_one();
+    assert_eq!(
+        resume_uploads(&rig).await.unwrap_err().http_status(),
+        Some(412)
+    );
+    let path = fs::read_dir(rig.cache_dir().join("conflicts"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .find(|path| path.extension().unwrap() == "record")
+        .unwrap();
+    let Record::Entry(record) = Record::decode(&fs::read(&path).unwrap()).unwrap() else {
+        panic!("missing entry");
+    };
+    let local = record.local.unwrap();
+    assert_eq!(local.len, 8);
+    assert_eq!(local.present.iter().collect::<Vec<_>>(), vec![2..3]);
+    assert_eq!(fs::read(path.with_extension("data")).unwrap()[2], 0);
+    rig.smb.close(id).await;
+}
+
+#[tokio::test]
+async fn a_self_copy_conflict_waits_for_a_failed_seal() {
+    let (mut rig, id, gate) = interrupted_copy().await;
+    assert_eq!(rig.smb.write(id, 2, &[0]).await, Ok(1));
+    put(rig.store(), "time.bin", b"external").await;
+    rig.backend.hooks().record_writes.store(1, SeqCst);
+    gate.notify_one();
+    assert!(matches!(resume_uploads(&rig).await, Err(S3Error::Cache(_))));
+    assert_eq!(left(&rig, "conflicts"), 0);
+    assert_eq!(left(&rig, "data"), 1);
+    assert_eq!(records(&rig)[0].local.as_ref().unwrap().len, 8);
+    rig.smb.close(id).await;
+}
+
+async fn copy_with_opaque_etag(restart: bool, matches: bool) {
+    let mut rig = Rig::writable_with(held).await;
+    let key = "large.bin";
+    let file = rig.smb.create(key, create_file()).await.unwrap();
+    assert_eq!(rig.smb.write(file.id, PART, b"x").await, Ok(1));
+    resume_uploads(&rig).await.unwrap();
+    rig.backend.hold_uploads(true);
+    let before = rig.store().head_object(key, foreground()).await.unwrap();
+    assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+    rig.smb.close(file.id).await;
+    let head = |etag: &str, crc: &str| {
+        Reply::new(200, [])
+            .declaring(PART as usize + 1)
+            .header("etag", etag)
+            .header("last-modified", super::fixture::OLD)
+            .header("x-amz-checksum-type", "FULL_OBJECT")
+            .header("x-amz-checksum-crc64nvme", crc)
+    };
+    rig.proxy.inject(
+        is_checksum_head,
+        Fault::Reply(head(&before.etag, "AAAAAAAAAAE=")),
+        1,
+    );
+    let gate = Arc::new(Notify::new());
+    rig.proxy.inject(is_copy, Fault::DropAnswer, 1);
+    rig.proxy.inject(
+        is_copy,
+        Fault::HoldReply(gate.clone(), Reply::error(412, "PreconditionFailed")),
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 2, is_copy).await;
+    rig.backend.hold_uploads(true);
+    rig.proxy.clear_rules();
+    let copied = rig.store().head_object(key, foreground()).await.unwrap();
+    let mut reply = head(
+        "\"opaque-copy\"",
+        if matches {
+            "AAAAAAAAAAE="
+        } else {
+            "AAAAAAAAAAI="
+        },
+    );
+    for (name, value) in copied.metadata.user {
+        reply = reply.header(&format!("x-amz-meta-{name}"), &value);
+    }
+    if let Some(mime) = copied.metadata.content_type {
+        reply = reply.header("content-type", &mime);
+    }
+    rig.proxy.inject(is_checksum_head, Fault::Reply(reply), 1);
+    if restart {
+        let (bucket, proxy, cache) = rig.stop_after(|| gate.notify_one()).await;
+        rig = Rig::start(bucket, proxy, cache, held).await;
+    } else {
+        gate.notify_one();
+    }
+    let result = resume_uploads(&rig).await;
+    if matches {
+        result.unwrap();
+        assert_eq!(left(&rig, "conflicts"), 0);
+    } else {
+        assert_eq!(result.unwrap_err().http_status(), Some(412));
+        assert_eq!(left(&rig, "conflicts"), 1);
+    }
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(rig.proxy.count(is_copy), 2);
+}
+
+#[tokio::test]
+async fn a_store_checksum_verifies_an_opaque_copy_etag() {
+    copy_with_opaque_etag(false, true).await;
+    copy_with_opaque_etag(false, false).await;
+}
+
+#[tokio::test]
+async fn a_store_checksum_verifies_an_opaque_copy_etag_after_restart() {
+    copy_with_opaque_etag(true, true).await;
+    copy_with_opaque_etag(true, false).await;
+}
+
+async fn stale_upload() -> (Rig, String) {
+    let mut rig = Rig::writable_with(held).await;
+    let file = rig.smb.create("left.bin", create_file()).await.unwrap();
+    assert_eq!(rig.smb.write(file.id, 0, b"new").await, Ok(3));
+    rig.smb.close(file.id).await;
+    let id = rig
+        .store()
+        .create_multipart_upload("left.bin", &Metadata::default(), foreground())
+        .await
+        .unwrap();
+    rig.store()
+        .upload_part(
+            "left.bin",
+            &id,
+            1,
+            Bytes::from_static(b"late"),
+            foreground(),
+        )
+        .await
+        .unwrap();
+    let (bucket, proxy, cache) = rig.stop().await;
+    rewrite_record(cache.path(), |record| {
+        record.upload_id = Some(id.clone());
+        record.upload_key = Some("left.bin".to_owned());
+    });
+    (Rig::start(bucket, proxy, cache, held).await, id)
+}
+
+#[tokio::test]
+async fn a_denied_recovery_abort_preserves_the_upload_id() {
+    let (rig, id) = stale_upload().await;
+    rig.proxy
+        .inject(is_abort, Fault::Reply(Reply::error(403, "AccessDenied")), 1);
+    assert_eq!(
+        resume_uploads(&rig).await.unwrap_err().code(),
+        Some("AccessDenied")
+    );
+    assert_eq!(records(&rig)[0].upload_id.as_deref(), Some(id.as_str()));
+    assert!(is_missing(rig.store(), "left.bin").await);
+    let rig = rig.restart_with(uploading).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(
+        rig.proxy
+            .count(|s| is_abort(s) && param(s, "uploadId") == id),
+        2
+    );
+    assert_eq!(stored(&rig, "left.bin").await.0, b"new");
+}
+
+#[tokio::test]
+async fn a_recovery_abort_retries_while_a_late_part_remains() {
+    let (rig, id) = stale_upload().await;
+    rig.proxy
+        .inject(is_abort, Fault::Reply(Reply::new(204, [])), 1);
+    resume_uploads(&rig).await.unwrap();
+    assert_eq!(
+        rig.proxy
+            .count(|s| is_abort(s) && param(s, "uploadId") == id),
+        2
+    );
+    assert_eq!(
+        rig.proxy
+            .count(|s| s.method == "GET" && s.has_param("uploadId") && param(s, "uploadId") == id),
+        2
+    );
+    assert_eq!(stored(&rig, "left.bin").await.0, b"new");
+    assert_eq!(left(&rig, "records"), 0);
+}
+
+#[tokio::test]
+async fn a_lost_completion_cannot_confirm_older_metadata_for_identical_bytes() {
+    let mut rig = Rig::writable_with(held).await;
+    let key = "changed.bin";
+    put(rig.store(), key, b"old").await;
+    let file = rig.smb.create(key, open_rw()).await.unwrap();
+    assert_eq!(rig.smb.write(file.id, PART, b"x").await, Ok(1));
+    assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+    let gate = Arc::new(Notify::new());
+    rig.proxy.inject(is_complete, Fault::DropAnswer, 1);
+    rig.proxy.inject(
+        is_complete,
+        Fault::HoldReply(gate.clone(), Reply::error(503, "SlowDown")),
+        1,
+    );
+    rig.proxy.inject(is_complete, unavailable(), 1);
+    rig.proxy.inject(
+        is_complete,
+        Fault::Reply(Reply::error(404, "NoSuchUpload")),
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 2, is_complete).await;
+    assert_eq!(rig.smb.set_write_time(file.id, 1_600_000_000).await, 0);
+    gate.notify_one();
+    let result = sync(&rig.backend).await;
+    assert_eq!(rig.proxy.count(is_complete), 4);
+    assert_eq!(
+        rig.store()
+            .head_object(key, foreground())
+            .await
+            .unwrap()
+            .metadata
+            .user["mtime"],
+        "1500000000.000000000"
+    );
+    assert_eq!(result.unwrap_err().code(), Some("NoSuchUpload"));
+    let record = &records(&rig)[0];
+    assert_eq!(record.times[2], filetime(1_600_000_000, 0));
+    assert_eq!(record.local.as_ref().unwrap().len, PART + 1);
+    rig.smb.close(file.id).await;
+}
+
+#[tokio::test]
+async fn a_confirmed_self_copy_follows_an_in_flight_rename() {
+    rename_during_self_copy("a", "a").await;
+}
+
+#[tokio::test]
+async fn a_confirmed_folded_self_copy_follows_an_in_flight_rename() {
+    rename_during_self_copy("Doc", "doc").await;
+}
+
+async fn rename_during_self_copy(key: &str, alias: &str) {
+    let mut rig = Rig::writable_with(held).await;
+    let before = put(rig.store(), key, b"original").await;
+    let file = rig.smb.create(key, open_rw()).await.unwrap();
+    assert_eq!(rig.smb.set_write_time(file.id, 1_500_000_000).await, 0);
+    rig.smb.close(file.id).await;
+    let gate = Arc::new(Notify::new());
+    let head = |etag: &str| {
+        Reply::new(200, [])
+            .declaring(8)
+            .header("etag", etag)
+            .header("last-modified", super::fixture::OLD)
+    };
+    let target = format!("/{}/{alias}", rig.bucket.name);
+    let either = move |s: &Seen| s.method == "HEAD" && s.target.eq_ignore_ascii_case(&target);
+    if key != alias {
+        rig.backend
+            .rename(&path(key), &path(alias), false)
+            .await
+            .unwrap();
+        rig.proxy
+            .inject(either.clone(), Fault::Reply(head(&before)), 2);
+    }
+    rig.proxy
+        .inject(is_checksum_head, Fault::Reply(head(&before)), 1);
+    rig.proxy.inject(
+        is_copy,
+        Fault::HoldReply(
+            gate.clone(),
+            Reply::new(
+                200,
+                "<CopyObjectResult><ETag>changed</ETag></CopyObjectResult>",
+            ),
+        ),
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    wait_for_requests(&rig.proxy, 1, is_copy).await;
+    let copy = rig.proxy.seen().into_iter().find(is_copy).unwrap();
+    assert_eq!(
+        copy.header("x-amz-copy-source-if-match"),
+        Some(before.as_str())
+    );
+    rig.backend
+        .rename(&path(alias), &path("other"), false)
+        .await
+        .unwrap();
+    if key != alias {
+        rig.proxy
+            .inject(either, Fault::Reply(head("\"changed\"")), usize::MAX);
+    } else {
+        rig.proxy
+            .inject(is_checksum_head, Fault::Reply(head("\"changed\"")), 1);
+    }
+    gate.notify_one();
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(left(&rig, "conflicts"), 0);
+    assert!(is_missing(rig.store(), key).await);
+    let (bytes, head) = stored(&rig, "other").await;
+    assert_eq!(bytes, b"original");
+    assert_eq!(head.metadata.user["mtime"], "1500000000.000000000");
 }

@@ -18,7 +18,7 @@ use super::keys::{
 };
 use super::meta;
 use super::object::ObjectHead;
-use super::overlay::Held;
+use super::overlay::{Held, Lookup};
 use super::retry::Retry;
 
 /// A directory found in the store.
@@ -100,7 +100,7 @@ impl Shared {
     pub(super) fn remember(&self, key: &str, known: Known, kind: RowKind) {
         let dir = parent_key(key);
         let mut cache = self.cache();
-        cache.put_known(key, known, Instant::now());
+        cache.stored(key, known);
         cache.add_row(
             dir,
             Row {
@@ -161,13 +161,27 @@ impl Shared {
     /// changes, else one for what the bucket has there.
     pub(super) async fn locate(self: &Arc<Self>, path: &SmbPath, retry: &Retry) -> SmbResult<Held> {
         let key = path_key(&self.prefix, path.components())?;
-        if let Some(held) = self.overlay.take_pending(&key) {
-            return Ok(held);
+        for _ in 0..super::retry::FOREGROUND_ATTEMPTS {
+            let read = self.read_key(&key);
+            let observed = match self.overlay.begin_lookup(&key) {
+                Lookup::Pending(held) => return Ok(held),
+                Lookup::Store(observed) => observed,
+            };
+            let found = match self.lookup(path, retry).await {
+                Ok(found) => found,
+                Err(SmbError::NotFound | SmbError::PathNotFound) if read.changed() => continue,
+                Err(e) => return Err(e),
+            };
+            #[cfg(test)]
+            super::jobs::pause(&self.jobs.pause_found).await;
+            if let Some(held) = self
+                .overlay
+                .try_take_found(found, &self.ahead, observed, || read.changed())?
+            {
+                return Ok(held);
+            }
         }
-        let found = self.lookup(path, retry).await?;
-        #[cfg(test)]
-        super::jobs::pause(&self.jobs.pause_found).await;
-        self.overlay.take_found(found, &self.ahead)
+        Err(SmbError::Sharing)
     }
 
     /// The directory `path` is in, as the bucket spells it. Fails with
@@ -355,6 +369,7 @@ impl Shared {
     /// What the store has at `key`: a HEAD of the key and a listing of the
     /// keys below it go out together, and a directory wins over an object.
     async fn known_from_store(&self, key: &str, retry: &Retry) -> SmbResult<Known> {
+        let read = self.read_key(key);
         let prefix = dir_prefix(key);
         let (head, first) = tokio::join!(
             self.head_if_any(key, retry),
@@ -374,12 +389,13 @@ impl Shared {
                 None => Known::Missing,
             },
         };
-        self.cache().put_known(key, known.clone(), Instant::now());
+        read.publish(known.clone());
         Ok(known)
     }
 
     /// What the store has at `key` when a listing has named the entry.
     async fn known_from_row(&self, key: &str, row: &Row, retry: &Retry) -> SmbResult<Known> {
+        let read = self.read_key(key);
         let known = match &row.kind {
             RowKind::Dir => {
                 if let Some(known @ Known::Dir(_)) = self.cache().known(key, Instant::now()) {
@@ -398,7 +414,7 @@ impl Shared {
                 }
             }
         };
-        self.cache().put_known(key, known.clone(), Instant::now());
+        read.publish(known.clone());
         Ok(known)
     }
 

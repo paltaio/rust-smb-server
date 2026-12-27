@@ -11,7 +11,7 @@ use super::{CopyJob, Halt, Job, PartFuture, meta, outcome};
 use crate::s3::client::CopyMetadata;
 use crate::s3::error::S3Error;
 use crate::s3::keys::slot;
-use crate::s3::object::{ByteRange, ObjectHead, normalize_etag};
+use crate::s3::object::{ByteRange, Checksum, ObjectHead, normalize_etag};
 use crate::s3::payload::Payload;
 use crate::s3::xml::CompletedPart;
 
@@ -56,14 +56,11 @@ impl Job<'_> {
         let job = self.copy_job()?;
         self.check()?;
         let existed = self.before_store(&job.key, false).await?;
-        let stored = if job.head.size > self.shared.jobs.copy_limit() {
-            self.copy_parts(&job, existed).await?
+        if job.head.size > self.shared.jobs.copy_limit() {
+            let head = self.copy_parts(&job, existed).await?;
+            self.land(job.generation, job.key, head, None).await
         } else {
-            self.copy_whole(&job).await?
-        };
-        match stored {
-            Some(head) => self.land(job.generation, job.key, head).await,
-            None => Ok(()),
+            self.copy_whole(job).await
         }
     }
 
@@ -89,31 +86,64 @@ impl Job<'_> {
             .map_err(|e| self.halt(e))
     }
 
-    /// A lost reply can leave the base with a new ETag. Only accept it
-    /// at the original key with the length and metadata the copy sent.
-    pub(super) async fn reconcile_copy(&self) -> Result<bool, Halt> {
-        let (key, head, own) = {
+    async fn copy_head(&self, key: &str) -> Result<(ObjectHead, Option<Checksum>), Halt> {
+        let reply = self.shared.client.copy_head(key, self.retry()).await;
+        self.check()?;
+        match reply {
+            Ok(found) => Ok(found),
+            Err(e) if e.is_no_such_key() => Err(Halt::Conflict(e)),
+            Err(e) => Err(self.halt(e)),
+        }
+    }
+
+    async fn source_checksum(&self, job: &CopyJob) -> Result<Option<Checksum>, Halt> {
+        let (source, checksum) = self.copy_head(&job.from).await?;
+        if source.etag.is_empty() || source.etag != job.head.etag || source.size != job.head.size {
+            return Err(Halt::Conflict(S3Error::status(
+                412,
+                Some("PreconditionFailed"),
+                None,
+            )));
+        }
+        Ok(checksum.or_else(|| {
+            self.shared
+                .cache()
+                .uploaded_md5(&job.from, &job.head)
+                .map(Checksum::Md5)
+        }))
+    }
+
+    /// A changed ETag needs a digest tied to the version we copied.
+    pub(super) async fn reconcile_copy(&self) -> Result<Option<Arc<ObjectHead>>, Halt> {
+        let (key, head, copy) = {
             let state = self.entry().state();
             let Some(base) = &state.base else {
-                return Ok(false);
+                return Ok(None);
             };
-            let Some(own) = base.self_copy else {
-                return Ok(false);
+            let Some(copy) = &base.self_copy else {
+                return Ok(None);
             };
-            (base.key.clone(), Arc::clone(&base.head), own)
+            if state.covers() {
+                return Ok(None);
+            }
+            (base.key.clone(), Arc::clone(&base.head), copy.clone())
         };
-        let found = match self.shared.client.head_object(&key, self.retry()).await {
-            Ok(found) => Arc::new(found),
-            Err(e) if e.is_no_such_key() => return Err(Halt::Conflict(e)),
-            Err(e) => return Err(self.halt(e)),
-        };
-        self.check()?;
+        let (found, checksum) = self.copy_head(&key).await?;
         let mut expected = head.metadata.clone();
         expected
             .user
-            .extend(meta::stored_metadata(own.times, own.attributes));
-        let committed = !found.etag.is_empty() && found.metadata == expected;
-        let unchanged = found.etag == head.etag && found.metadata == head.metadata;
+            .extend(meta::stored_metadata(copy.own.times, copy.own.attributes));
+        let same_version = !found.etag.is_empty() && found.etag == head.etag;
+        let verified = match &copy.checksum {
+            Some(Checksum::Md5(md5)) => {
+                found.etag == format!("\"{}\"", crate::s3::encode::hex(md5))
+            }
+            Some(digest) => checksum.as_ref() == Some(digest),
+            None => false,
+        };
+        let committed =
+            !found.etag.is_empty() && found.metadata == expected && (same_version || verified);
+        let unchanged = same_version && found.metadata == head.metadata;
         if found.size != head.size || !(committed || unchanged) {
             return Err(Halt::Conflict(S3Error::status(
                 412,
@@ -121,35 +151,36 @@ impl Job<'_> {
                 None,
             )));
         }
+        let found = Arc::new(found);
+        let result = committed.then(|| Arc::clone(&found));
         self.remember(&key, &found);
         self.blocking(move |shared, entry| {
             outcome::reconcile_copy(shared, entry, key, &head, found, committed)
         })
         .await?;
-        Ok(committed)
+        Ok(result)
     }
 
-    /// One CopyObject request. `None` when the change was dropped or reconciled.
-    async fn copy_whole(&self, job: &CopyJob) -> Result<Option<Arc<ObjectHead>>, Halt> {
-        let folded = self.folded(job).await?;
+    /// One CopyObject request.
+    async fn copy_whole(&self, job: CopyJob) -> Result<(), Halt> {
+        let folded = self.folded(&job).await?;
         if let Some(head) = folded.as_ref().filter(|_| !job.replace) {
-            return Ok(Some(Self::copied(
-                job,
-                &head.etag,
-                Some(head.last_modified),
-            )));
+            let head = Self::copied(&job, &head.etag, Some(head.last_modified));
+            return self.land(job.generation, job.key, head, None).await;
         }
         let from = if folded.is_some() {
             &job.key
         } else {
             &job.from
         };
-        let how = if from == &job.key && job.replace {
+        let self_copy = from == &job.key && job.replace;
+        let how = if self_copy {
+            let checksum = self.source_checksum(&job).await?;
             let head = Arc::clone(&job.head);
             let generation = job.generation;
             let noted = self
                 .blocking(move |shared, entry| {
-                    outcome::note_self_copy(shared, entry, generation, &head)
+                    outcome::note_self_copy(shared, entry, generation, &head, checksum)
                 })
                 .await?;
             if !noted {
@@ -168,25 +199,44 @@ impl Job<'_> {
             .client
             .copy_object(from, &job.key, how, self.retry())
             .await;
-        match sent {
-            Ok(done) => Ok(Some(Self::copied(job, &done.etag, done.last_modified))),
-            Err(e) if e.is_no_such_key() => Err(Halt::Conflict(e)),
+        let head = match sent {
+            Ok(done) => Self::copied(&job, &done.etag, done.last_modified),
+            Err(e) if e.is_no_such_key() => return Err(Halt::Conflict(e)),
             Err(e) if from == &job.key && e.is_precondition_failed() => {
-                if self.reconcile_copy().await? {
-                    Ok(None)
-                } else {
-                    Err(Halt::Conflict(e))
+                self.check()?;
+                {
+                    let state = self.entry().state();
+                    if state.generation != job.generation
+                        || !state.base.as_ref().is_some_and(|base| {
+                            Arc::ptr_eq(&base.head, &job.head) && base.self_copy.is_some()
+                        })
+                    {
+                        return Err(Halt::Again);
+                    }
                 }
+                let Some(head) = self.reconcile_copy().await? else {
+                    self.check()?;
+                    return Err(Halt::Conflict(e));
+                };
+                if folded.is_none() {
+                    return Ok(());
+                }
+                head
             }
             Err(e)
                 if from == &job.key
                     && matches!(e.http_status(), Some(400 | 501))
                     && !self.stop().is_stopped() =>
             {
-                self.rewrite(job).await
+                let Some(head) = self.rewrite(&job).await? else {
+                    return Ok(());
+                };
+                head
             }
-            Err(e) => Err(self.halt(e)),
-        }
+            Err(e) => return Err(self.halt(e)),
+        };
+        let source = self_copy.then_some((job.from, job.head));
+        self.land(job.generation, job.key, head, source).await
     }
 
     /// Stores the object at its key again, read from the store, for a store
@@ -247,11 +297,7 @@ impl Job<'_> {
 
     /// A multipart upload whose parts are copied from the base, for an object
     /// too large for one request.
-    async fn copy_parts(
-        &self,
-        job: &CopyJob,
-        existed: bool,
-    ) -> Result<Option<Arc<ObjectHead>>, Halt> {
+    async fn copy_parts(&self, job: &CopyJob, existed: bool) -> Result<Arc<ObjectHead>, Halt> {
         let prior = self
             .prior_etag(&job.key, job.prior.clone(), existed)
             .await?;
@@ -283,7 +329,7 @@ impl Job<'_> {
                 },
             )
             .await?;
-        Ok(Some(Self::copied(job, &etag, None)))
+        Ok(Self::copied(job, &etag, None))
     }
 }
 

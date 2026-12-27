@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::{Bytes, BytesMut};
+use md5::{Digest as _, Md5};
 use tokio::task::{JoinError, JoinSet, spawn_blocking};
 use tracing::{debug, error, warn};
 
@@ -265,11 +266,13 @@ impl Job<'_> {
         if let Some(base) = base.filter(|base| *base != key) {
             self.shared.forget_file(&base);
         }
+        let stop = self.stop().clone();
         let moved = self
-            .blocking(move |shared, entry| outcome::conflict(shared, entry, error))
+            .blocking(move |shared, entry| outcome::conflict(shared, entry, error, &stop))
             .await;
         let code = code.as_deref();
         match moved {
+            Ok(None) if self.stop().is_stopped() => {}
             Ok(_) => error!(
                 path = %self.path,
                 status,
@@ -280,6 +283,7 @@ impl Job<'_> {
             Err(Halt::Gone) => {
                 debug!(path = %self.path, "the entry left the overlay during its job")
             }
+            Err(Halt::Full | Halt::Descriptors) => self.rest(),
             Err(halt) => {
                 error!(
                     path = %self.path,
@@ -360,7 +364,7 @@ impl Job<'_> {
     }
 
     async fn file(&self) -> Result<(), Halt> {
-        self.abort_stale().await;
+        self.abort_stale().await?;
         self.refresh().await?;
         self.reconcile_copy().await?;
         if self.run.cycle && self.entry().state().local().is_none() {
@@ -399,7 +403,7 @@ impl Job<'_> {
         let jobs = &self.shared.jobs;
         let part_size =
             (snapshot.len > jobs.part_size).then(|| part_size_for(snapshot.len, jobs.part_size));
-        let hashes = self.hash(&snapshot, part_size).await?;
+        let (hashes, digest) = self.hash(&snapshot, part_size).await?;
         self.check()?;
         #[cfg(test)]
         super::jobs::pause(&self.shared.jobs.pause).await;
@@ -422,6 +426,11 @@ impl Job<'_> {
             last_modified: SystemTime::now(),
             metadata: snapshot.metadata.clone(),
         });
+        if let Some(digest) = digest {
+            self.shared
+                .cache()
+                .remember_md5(&snapshot.key, &head, digest);
+        }
         let Snapshot {
             key,
             generation,
@@ -429,7 +438,7 @@ impl Job<'_> {
             ..
         } = snapshot;
         drop(file);
-        self.land(generation, key, head).await
+        self.land(generation, key, head, None).await
     }
 
     /// The first step of a request that writes `key`: the entry's record
@@ -480,14 +489,26 @@ impl Job<'_> {
 
     /// Takes in the object the job stored at `key`, once the keys to delete
     /// that differ from it in case only are settled. A job whose entry moved
-    /// to another key meanwhile ends: the entry took nothing in.
-    async fn land(&self, generation: u64, key: String, head: Arc<ObjectHead>) -> Result<(), Halt> {
+    /// to another key ends, but a confirmed self-copy updates its source.
+    async fn land(
+        &self,
+        generation: u64,
+        key: String,
+        head: Arc<ObjectHead>,
+        self_copy: Option<(String, Arc<ObjectHead>)>,
+    ) -> Result<(), Halt> {
         #[cfg(test)]
         self.pause_or_stop(&self.shared.jobs.pause_stored).await?;
         self.remember(&key, &head);
         self.settle_variants(&key).await?;
         let took = self
-            .blocking(move |shared, entry| outcome::landed(shared, entry, generation, &key, head))
+            .blocking(move |shared, entry| {
+                let took = outcome::landed(shared, entry, generation, &key, Arc::clone(&head))?;
+                if !took && let Some((from, before)) = self_copy {
+                    outcome::reconcile_copy(shared, entry, from, &before, head, true)?;
+                }
+                Ok(took)
+            })
             .await?;
         if !took {
             return Err(Halt::Stopped);
@@ -518,8 +539,9 @@ impl Job<'_> {
             .await
     }
 
-    /// Aborts a multipart upload an earlier backend left running.
-    async fn abort_stale(&self) {
+    /// A cancelled part can reach the store after an abort. Keep the id
+    /// until the store confirms there are no parts left.
+    async fn abort_stale(&self) -> Result<(), Halt> {
         let stale = {
             let state = self.entry().state();
             match &state.body {
@@ -530,9 +552,24 @@ impl Job<'_> {
                 _ => None,
             }
         };
-        if let Some(upload) = stale {
-            self.abort(&upload.key, &upload.id, false).await;
+        let Some(upload) = stale else {
+            return Ok(());
+        };
+        let client = &self.shared.client;
+        client
+            .abort_multipart_upload(&upload.key, &upload.id, self.retry())
+            .await
+            .map_err(|e| self.halt(e))?;
+        if client
+            .has_parts(&upload.key, &upload.id, self.retry())
+            .await
+            .map_err(|e| self.halt(e))?
+        {
+            self.rest();
+            return Err(Halt::Again);
         }
+        self.blocking(|shared, entry| outcome::note_upload(shared, entry, None))
+            .await
     }
 
     /// Fills in the bytes the file still stands for from its base, a chunk at
@@ -693,19 +730,30 @@ impl Job<'_> {
 
     /// The hash of each part, or of the whole file for one request. The file
     /// is read in pieces of bounded size.
-    async fn hash(&self, snapshot: &Snapshot, part_size: Option<u64>) -> Result<Vec<String>, Halt> {
+    async fn hash(
+        &self,
+        snapshot: &Snapshot,
+        part_size: Option<u64>,
+    ) -> Result<(Vec<String>, Option<[u8; 16]>), Halt> {
+        let mut whole = part_size.map(|_| Md5::new());
         let ranges: Vec<Range<u64>> = match part_size {
             None => std::iter::once(0..snapshot.len).collect(),
             Some(size) => parts(snapshot.len, size).map(|(_, range)| range).collect(),
         };
         let mut hashes = Vec::with_capacity(ranges.len());
         for range in ranges {
-            let hash = hash_range(Arc::clone(&snapshot.file), range, self.stop().clone())
-                .await
-                .map_err(|e| self.halt(e))?;
+            let (hash, digest) = hash_range(
+                Arc::clone(&snapshot.file),
+                range,
+                self.stop().clone(),
+                whole,
+            )
+            .await
+            .map_err(|e| self.halt(e))?;
+            whole = digest;
             hashes.push(hash);
         }
-        Ok(hashes)
+        Ok((hashes, whole.map(|md5| md5.finalize().into())))
     }
 
     /// Stores the file with one request. Returns the ETag of the object.
@@ -785,23 +833,23 @@ impl Job<'_> {
             key: key.to_owned(),
             id: id.clone(),
         };
-        let sent = match self
+        let (sent, interrupted) = match self
             .blocking(move |shared, entry| outcome::note_upload(shared, entry, Some(noted)))
             .await
         {
             Ok(()) => self.send_parts(&id, len, part_size, part).await,
-            Err(halt) => Err(halt),
+            Err(halt) => (Err(halt), false),
         };
-        let part_failed = matches!(sent, Err(Halt::Failed(_)));
         let done = match sent {
             Ok(parts) => client
-                .complete_multipart_upload(key, &id, &parts, len, prior, self.retry())
+                .complete_multipart_upload(key, &id, &parts, (len, metadata), prior, self.retry())
                 .await
                 .map_err(|e| self.halt(e)),
             Err(halt) => Err(halt),
         };
         if done.is_err() {
-            self.abort(key, &id, part_failed).await;
+            let failed = matches!(done, Err(Halt::Failed(_)));
+            self.abort(key, &id, failed, interrupted).await;
         }
         done
     }
@@ -815,7 +863,7 @@ impl Job<'_> {
         len: u64,
         part_size: u64,
         part: impl Fn(&str, u32, Range<u64>, Retry) -> Result<PartFuture, S3Error>,
-    ) -> Result<Vec<CompletedPart>, Halt> {
+    ) -> (Result<Vec<CompletedPart>, Halt>, bool) {
         let concurrency = self.shared.jobs.concurrency;
         let mut sending: JoinSet<Result<CompletedPart, S3Error>> = JoinSet::new();
         let mut sent = Vec::new();
@@ -845,23 +893,24 @@ impl Job<'_> {
             note(joined, &mut sent, &mut failure);
         }
         if let Some(failure) = failure {
+            let interrupted = !sending.is_empty();
             sending.shutdown().await;
-            return Err(self.halt(failure));
+            return (Err(self.halt(failure)), interrupted);
         }
         if sent.len() as u64 != len.div_ceil(part_size) {
-            return Err(Halt::Stopped);
+            return (Err(Halt::Stopped), false);
         }
         sent.sort_by_key(|part| part.number);
-        Ok(sent)
+        (Ok(sent), false)
     }
 
-    /// An abort can outlive a stopped job. After a permanent part failure,
+    /// An abort can outlive a stopped job. After a permanent failure,
     /// bound the wait before reporting the error. An unconfirmed abort
     /// leaves the upload id in the record for the next backend.
-    async fn abort(&self, key: &str, id: &str, part_failed: bool) {
+    async fn abort(&self, key: &str, id: &str, failed: bool, interrupted: bool) {
         let retry = Retry::until(&self.shared.jobs.stop);
         let abort = self.shared.client.abort_multipart_upload(key, id, retry);
-        let result = if part_failed {
+        let result = if failed {
             tokio::time::timeout(Duration::from_secs(1), abort)
                 .await
                 .unwrap_or(Err(S3Error::TimedOut))
@@ -869,6 +918,9 @@ impl Job<'_> {
             abort.await
         };
         match result {
+            // A cancelled request can still finish at the store after the
+            // abort. Keep the id for another abort on recovery.
+            Ok(()) if interrupted => {}
             Ok(()) => {
                 let cleared = self
                     .blocking(|shared, entry| outcome::note_upload(shared, entry, None))

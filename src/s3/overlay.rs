@@ -25,6 +25,7 @@ use super::entry::{Counted, Entry, Progress, Sealed, State};
 use super::error::S3Error;
 use super::keys::{Row, RowKind, Slot, dir_prefix, join_key, slot};
 use super::lookup::Found;
+use super::object::ObjectHead;
 use super::queue::Queue;
 use super::readahead::ReadAhead;
 use super::record::{RecordId, TombstoneRecord};
@@ -1361,6 +1362,30 @@ pub(super) struct Wait {
     pub(super) gone: Vec<String>,
 }
 
+pub(super) enum Lookup {
+    Pending(Held),
+    Store(Option<Observed>),
+}
+
+/// The entry and base a lookup may refresh if neither changed meanwhile.
+pub(super) struct Observed {
+    entry: Arc<Entry>,
+    generation: u64,
+    head: Option<Arc<ObjectHead>>,
+}
+
+impl Observed {
+    fn matches(&self, entry: &Arc<Entry>, state: &State) -> bool {
+        Arc::ptr_eq(&self.entry, entry)
+            && self.generation == state.generation
+            && match (&self.head, &state.base) {
+                (Some(head), Some(base)) => Arc::ptr_eq(head, &base.head),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 /// A hold on an entry. The entry stays in the overlay while a hold is on it,
 /// and leaves with the last one if it has nothing to keep.
 pub(super) struct Held {
@@ -1557,19 +1582,24 @@ impl Overlay {
         }
     }
 
-    /// A hold on the entry for `key` if it holds something that is not in
-    /// the bucket.
-    pub(super) fn take_pending(self: &Arc<Self>, key: &str) -> Option<Held> {
+    /// Take pending changes immediately, or remember which base the
+    /// lookup starts from.
+    pub(super) fn begin_lookup(self: &Arc<Self>, key: &str) -> Lookup {
         let slot = self.slot(key);
         let index = self.lock();
-        let entry = Arc::clone(index.entries.get(&slot)?);
+        let Some(entry) = index.entries.get(&slot) else {
+            return Lookup::Store(None);
+        };
         let mut state = entry.state();
         if !state.pending() {
-            return None;
+            return Lookup::Store(Some(Observed {
+                entry: Arc::clone(entry),
+                generation: state.generation,
+                head: state.base.as_ref().map(|base| Arc::clone(&base.head)),
+            }));
         }
         state.handles += 1;
-        drop(state);
-        Some(self.held(entry))
+        Lookup::Pending(self.held(Arc::clone(entry)))
     }
 
     /// The entry for `key`, if there is one that holds something that is not
@@ -1580,9 +1610,9 @@ impl Overlay {
         pending.then_some(entry)
     }
 
-    /// A hold on the entry for what a lookup found. An entry for the name
-    /// that has nothing to keep follows the lookup; one that has is kept as
-    /// it is.
+    /// Take a hold on the entry, refreshing it only if it stayed idle
+    /// and its base is still the one observed before the lookup. Retry
+    /// on `None`, even if the entry has left the index.
     ///
     /// # Errors
     ///
@@ -1590,27 +1620,38 @@ impl Overlay {
     /// reserved the name, or the object became a key to delete after the
     /// lookup, or it is a directory that is gone. Fails with `Sharing` if an
     /// entry would be made below a directory that is being renamed.
-    pub(super) fn take_found(
+    pub(super) fn try_take_found(
         self: &Arc<Self>,
         found: Found,
         ahead: &Arc<ReadAhead>,
-    ) -> SmbResult<Held> {
+        observed: Option<Observed>,
+        changed: impl FnOnce() -> bool,
+    ) -> SmbResult<Option<Held>> {
         let (key, is_dir) = match &found {
             Found::File(file) => (file.key.clone(), false),
             Found::Dir(dir) => (dir.key.clone(), true),
         };
         let slot = self.slot(&key);
+        let io = observed.as_ref().and_then(|old| old.entry.try_lock_io());
         let mut index = self.lock();
+        if changed() {
+            return Ok(None);
+        }
         let held = index.entries.get(&slot).cloned();
         if let Some(entry) = &held {
             let mut state = entry.state();
-            if state.pending() || entry.is_dir() == is_dir {
-                if !state.pending() {
+            let refresh = io.is_some()
+                && observed
+                    .as_ref()
+                    .is_some_and(|old| old.matches(entry, &state))
+                && !state.pending();
+            if !refresh || entry.is_dir() == is_dir {
+                if refresh {
                     state.follow(found, ahead);
                 }
                 state.handles += 1;
                 drop(state);
-                return Ok(self.held(Arc::clone(entry)));
+                return Ok(Some(self.held(Arc::clone(entry))));
             }
         }
         if index.reserved.contains(&slot) || (!is_dir && index.hides(&key)) {
@@ -1634,7 +1675,7 @@ impl Overlay {
         let entry = Entry::found(found, ahead);
         entry.state().handles = 1;
         index.put_entry(slot, Arc::clone(&entry));
-        Ok(self.held(entry))
+        Ok(Some(self.held(entry)))
     }
 
     /// Puts `entry` in the overlay with a hold on it. Looking and putting are
@@ -2688,10 +2729,15 @@ mod tests {
         let overlay = test_overlay(true);
         let held = overlay.insert_new(kept("Dir/File.TXT")).unwrap();
         assert!(overlay.insert_new(plain("dir/file.txt")).is_err());
-        let found = overlay.take_pending("DIR/FILE.txt").unwrap();
+        let Lookup::Pending(found) = overlay.begin_lookup("DIR/FILE.txt") else {
+            panic!("missing pending file");
+        };
         assert!(Arc::ptr_eq(&found.entry, &held.entry));
         assert_eq!(found.entry.state().key, "Dir/File.TXT");
-        assert!(overlay.take_pending("dir/other").is_none());
+        assert!(matches!(
+            overlay.begin_lookup("dir/other"),
+            Lookup::Store(None)
+        ));
     }
 
     #[test]
@@ -2712,7 +2758,9 @@ mod tests {
         let overlay = test_overlay(false);
         drop(overlay.insert_new(kept("f")).unwrap());
         assert_eq!(overlay.len(), 1);
-        let held = overlay.take_pending("f").unwrap();
+        let Lookup::Pending(held) = overlay.begin_lookup("f") else {
+            panic!("missing pending file");
+        };
         assert_eq!(held.entry.state().handles, 1);
 
         drop(overlay.insert_new(dir("g")).unwrap());
@@ -2732,7 +2780,7 @@ mod tests {
     fn an_entry_with_nothing_to_keep_is_not_taken_as_pending() {
         let overlay = test_overlay(false);
         let held = overlay.insert_new(plain("f")).unwrap();
-        assert!(overlay.take_pending("f").is_none());
+        assert!(matches!(overlay.begin_lookup("f"), Lookup::Store(Some(_))));
         drop(held);
     }
 
@@ -3040,13 +3088,28 @@ mod tests {
             name: "x".to_owned(),
             marker: None,
         });
-        let new = overlay.take_found(dir, &ahead).unwrap();
+        let Lookup::Store(observed) = overlay.begin_lookup("x") else {
+            panic!("unexpected pending change");
+        };
+        let new = overlay.take_found(dir, &ahead, observed).unwrap();
         assert!(!Arc::ptr_eq(&held.entry, &new.entry));
         assert!(held.entry.state().detached);
         assert!(held.entry.state().attached().is_err());
         assert!(!new.entry.state().detached);
         drop(held);
         assert_eq!(overlay.len(), 1);
+    }
+
+    impl Overlay {
+        fn take_found(
+            self: &Arc<Self>,
+            found: Found,
+            ahead: &Arc<ReadAhead>,
+            observed: Option<Observed>,
+        ) -> SmbResult<Held> {
+            self.try_take_found(found, ahead, observed, || false)
+                .map(Option::unwrap)
+        }
     }
 
     fn found_file(key: &str) -> Found {
@@ -3069,16 +3132,16 @@ mod tests {
         let renamed = plain("f");
         let _renamed = overlay.insert_new(Arc::clone(&renamed)).unwrap();
         let reservation = overlay.reserve("T", &renamed, None).unwrap();
-        assert!(overlay.take_found(found_file("t"), &ahead).is_err());
+        assert!(overlay.take_found(found_file("t"), &ahead, None).is_err());
         assert_eq!(overlay.len(), 1);
         drop(reservation);
-        let held = overlay.take_found(found_file("t"), &ahead).unwrap();
+        let held = overlay.take_found(found_file("t"), &ahead, None).unwrap();
         assert_eq!(overlay.len(), 2);
         drop(held);
 
         let id = RecordId::parse(&"c".repeat(32)).unwrap();
         overlay.unlinked(&kept("u"), &["u".to_owned()], &id);
-        assert!(overlay.take_found(found_file("U"), &ahead).is_err());
+        assert!(overlay.take_found(found_file("U"), &ahead, None).is_err());
     }
 
     #[test]
@@ -4500,7 +4563,7 @@ mod tests {
         ));
         let ahead = Arc::new(ReadAhead::new());
         assert!(matches!(
-            overlay.take_found(found_file("d/f"), &ahead),
+            overlay.take_found(found_file("d/f"), &ahead, None),
             Err(SmbError::NotFound)
         ));
         let _made = overlay.insert_new(dir("d")).unwrap();
@@ -4559,19 +4622,19 @@ mod tests {
         let overlay = test_overlay(false);
         let ahead = Arc::new(ReadAhead::new());
         let mut subtree = overlay.hold_below("d").unwrap();
-        let before = overlay.take_found(found_file("d/a"), &ahead).unwrap();
+        let before = overlay.take_found(found_file("d/a"), &ahead, None).unwrap();
         subtree.freeze("e", NO_LIMIT).unwrap();
         assert!(matches!(
-            overlay.take_found(found_file("d/b"), &ahead),
+            overlay.take_found(found_file("d/b"), &ahead, None),
             Err(SmbError::Sharing)
         ));
-        let again = overlay.take_found(found_file("d/a"), &ahead).unwrap();
+        let again = overlay.take_found(found_file("d/a"), &ahead, None).unwrap();
         assert!(Arc::ptr_eq(&again.entry, &before.entry));
         drop((before, again));
         assert_eq!(overlay.len(), 1, "the freeze took a hold on the entry");
         drop(subtree);
         assert_eq!(overlay.len(), 0);
-        assert!(overlay.take_found(found_file("d/b"), &ahead).is_ok());
+        assert!(overlay.take_found(found_file("d/b"), &ahead, None).is_ok());
     }
 
     #[test]
@@ -4592,7 +4655,7 @@ mod tests {
             Err(SmbError::Sharing)
         ));
         assert!(matches!(
-            overlay.take_found(found_file("e/z"), &ahead),
+            overlay.take_found(found_file("e/z"), &ahead, None),
             Err(SmbError::Sharing)
         ));
         assert!(
@@ -4605,7 +4668,7 @@ mod tests {
             overlay.insert_new(plain("e/x")).is_ok(),
             "the fence is lifted"
         );
-        assert!(overlay.take_found(found_file("d/b"), &ahead).is_ok());
+        assert!(overlay.take_found(found_file("d/b"), &ahead, None).is_ok());
         assert!(matches!(
             overlay.insert_new(plain("d/c")),
             Err(SmbError::Sharing)
@@ -4628,7 +4691,7 @@ mod tests {
         let mut subtree = overlay.hold_below("d").unwrap();
         let later: Vec<Held> = ["d/c", "d/d"]
             .into_iter()
-            .map(|key| overlay.take_found(found_file(key), &ahead).unwrap())
+            .map(|key| overlay.take_found(found_file(key), &ahead, None).unwrap())
             .collect();
 
         assert!(matches!(

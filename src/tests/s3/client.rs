@@ -340,7 +340,14 @@ async fn uploads_an_object_in_two_5_mib_parts() {
         },
     ];
     let etag = client
-        .complete_multipart_upload("big", &id, &parts, (10 * MIB) as u64, None, foreground())
+        .complete_multipart_upload(
+            "big",
+            &id,
+            &parts,
+            ((10 * MIB) as u64, &metadata),
+            None,
+            foreground(),
+        )
         .await
         .unwrap();
     assert!(etag.ends_with("-2\""), "{etag}");
@@ -378,7 +385,14 @@ async fn an_aborted_upload_cannot_be_completed() {
 
     let parts = [CompletedPart { number: 1, etag }];
     let error = client
-        .complete_multipart_upload("gone", &id, &parts, 4, None, foreground())
+        .complete_multipart_upload(
+            "gone",
+            &id,
+            &parts,
+            (4, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some("NoSuchUpload"), "{error:?}");
@@ -433,7 +447,14 @@ async fn builds_parts_from_ranges_of_another_object() {
     ];
     let size = (5 * MIB + 100) as u64;
     client
-        .complete_multipart_upload("copy", &id, &parts, size, None, foreground())
+        .complete_multipart_upload(
+            "copy",
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap();
 
@@ -718,7 +739,14 @@ async fn uploads_parts_from_ranges_of_a_file() {
     }
     let size = contents.len() as u64;
     client
-        .complete_multipart_upload("from file", &id, &parts, size, None, foreground())
+        .complete_multipart_upload(
+            "from file",
+            &id,
+            &parts,
+            (size, &Metadata::default()),
+            None,
+            foreground(),
+        )
         .await
         .unwrap();
     let head = client.head_object("from file", foreground()).await.unwrap();
@@ -809,7 +837,7 @@ async fn a_part_whose_file_changed_is_not_uploaded() {
             "parts",
             &id,
             &[part_1.clone(), part_2],
-            size,
+            (size, &Metadata::default()),
             None,
             foreground(),
         )
@@ -823,7 +851,7 @@ async fn a_part_whose_file_changed_is_not_uploaded() {
             "parts",
             &id,
             &[part_1],
-            first.len() as u64,
+            (first.len() as u64, &Metadata::default()),
             None,
             foreground(),
         )
