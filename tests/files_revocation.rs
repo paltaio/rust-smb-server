@@ -40,30 +40,28 @@ async fn create_in_flight_does_not_land_in_a_removed_share() {
     let (backend, counters) = Probe::new(
         td.path(),
         Counters {
-            open_gate: Some(Semaphore::new(0)),
+            created_gate: Some(Semaphore::new(0)),
             ..Counters::default()
         },
     );
     let server = Server::public(backend).await;
     let mut c = server.client().await;
-    let create = tokio::spawn(async move {
-        let status = c
-            .create(Create {
-                name: "late.txt",
-                access: RW | DELETE,
-                disposition: FILE_CREATE,
-                options: FILE_DELETE_ON_CLOSE,
-                ..Create::default()
-            })
-            .await;
-        (c, status)
+    let create = c.create(Create {
+        name: "late.txt",
+        access: RW | DELETE,
+        disposition: FILE_CREATE,
+        options: FILE_DELETE_ON_CLOSE,
+        ..Create::default()
     });
-    // Let the CREATE reach the backend.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    server.config.remove_share("share").await.unwrap();
-    counters.open_gate.as_ref().unwrap().add_permits(1);
-    let (_c, status) = create.await.unwrap();
+    let (status, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(create, async {
+            assert!(eventually(|| Counters::get(&counters.opens) == 1).await);
+            server.config.remove_share("share").await.unwrap();
+            counters.created_gate.as_ref().unwrap().add_permits(1);
+        })
+    })
+    .await
+    .expect("share removal and CREATE must finish");
     assert_eq!(status.unwrap_err(), ntstatus::STATUS_NETWORK_NAME_DELETED);
     assert_eq!(Counters::get(&counters.closes), 1);
 }
