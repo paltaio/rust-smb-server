@@ -811,12 +811,18 @@ fn walk_parent(root: &Dir, rel: &Path, walk: &mut LinkWalk) -> io::Result<()> {
         use rustix::fs::{Mode, OFlags, fstat, getpath, openat};
         use std::os::unix::ffi::OsStrExt as _;
 
+        // O_NOFOLLOW rejects the link with ELOOP even with O_SYMLINK set.
+        let link_mode = if walk.result.is_symlink {
+            OFlags::from_bits_retain(libc::O_SYMLINK as _)
+        } else {
+            OFlags::NOFOLLOW
+        };
+        // Even O_EVTONLY can wait for a writer when the entry is a FIFO.
+        let flags = OFlags::from_bits_retain(libc::O_EVTONLY as _)
+            | link_mode
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
         // F_GETPATH can return another name for a multiply linked vnode.
-        let mut flags =
-            OFlags::from_bits_retain(libc::O_EVTONLY as _) | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        if walk.result.is_symlink {
-            flags |= OFlags::from_bits_retain(libc::O_SYMLINK as _);
-        }
         if let Ok(fd) = openat(&dir, name, flags, Mode::empty())
             && (walk.result.is_directory || fstat(&fd)?.st_nlink == 1)
             && let Ok(parent) = getpath(&dir)
@@ -1879,6 +1885,16 @@ impl<'a> ListedDir<'a> {
     }
 }
 
+// On macOS, count NFC characters for wildcards and keep the stored spelling for I/O.
+fn match_text(text: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(target_os = "macos")]
+    if !text.is_ascii() {
+        use unicode_normalization::UnicodeNormalization as _;
+        return text.nfc().collect::<String>().into();
+    }
+    text.into()
+}
+
 /// Entries of `dir` whose names match `pattern`, every entry for `None`.
 /// Names a client could not open again are left out, entries that resolve
 /// to the object with the host identity `hidden`, and the name of
@@ -1975,7 +1991,7 @@ fn list_entries(
             }
         }
     }
-    let pattern = pattern.map(|p| Pattern::new(p, !case_sensitive));
+    let pattern = pattern.map(|p| Pattern::new(&match_text(p), !case_sensitive));
     let mut out = Vec::new();
     for entry in dir.entries()? {
         let entry = entry?;
@@ -1987,7 +2003,11 @@ fn list_entries(
             debug!(name = ?os_name, "listing leaves out a name clients cannot open");
             continue;
         };
-        if pattern.as_ref().is_some_and(|p| !p.matches(name)) || listed.hides(name) {
+        if pattern
+            .as_ref()
+            .is_some_and(|p| !p.matches(&match_text(name)))
+            || listed.hides(name)
+        {
             continue;
         }
         let file_type = entry.file_type();
@@ -4521,6 +4541,98 @@ pub(super) mod tests {
             let result = backend.resolve_path(&p(alias)).await.unwrap();
             assert_eq!(result.canonical, Some(p(&stored)));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_nfd_nfc_lookup_and_alias_rename() {
+        use std::fs;
+
+        use crate::access_mask::{DELETE, FILE_READ_DATA};
+        use crate::files::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        use crate::ntstatus::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+        use crate::tests::gated::{Gated, Op};
+        use crate::tests::streams::{Client, Create, server_on};
+
+        const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        const FILE_DIRECTORY_FILE: u32 = 0x1;
+        const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
+        let td = tempdir().unwrap();
+        let parent = "dire\u{301}";
+        let nfd = "cafe\u{301}.txt";
+        let stored = format!("{parent}\\{nfd}");
+        let alias = "dir\u{e9}\\caf\u{e9}.txt";
+        let dir = td.path().join(parent);
+        let target = dir.join(nfd);
+        fs::create_dir(&dir).unwrap();
+        fs::write(&target, b"original").unwrap();
+        fs::write(td.path().join("other.txt"), b"other").unwrap();
+
+        let backend = Gated::new(LocalFsBackend::new(td.path()).unwrap());
+        let rename = backend.arm(Op::Rename);
+        let state = server_on(crate::Share::new("home", backend).public());
+        let mut owner = Client::new(&state).await;
+        let mut other = Client::new(&state).await;
+        let held = owner
+            .open(
+                Create::new(alias)
+                    .access(DELETE | FILE_READ_DATA, SHARE_ALL)
+                    .options(FILE_DELETE_ON_CLOSE),
+            )
+            .await;
+        let directory = Create::new(parent).options(FILE_DIRECTORY_FILE);
+        for (from, to, replace) in [
+            (Create::new("other.txt"), stored.as_str(), true),
+            (directory, "moved", false),
+        ] {
+            let source = other.open(from.access(DELETE, SHARE_ALL)).await;
+            let status = tokio::select! {
+                _ = rename.reached() => panic!("rename to {to} reached the host with {alias} open"),
+                status = other.rename(source, to, replace) => status,
+            };
+            assert_eq!(status, STATUS_ACCESS_DENIED, "{to}");
+            other.close(source).await;
+        }
+        rename.release();
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(fs::read(td.path().join("other.txt")).unwrap(), b"other");
+        assert!(!td.path().join("moved").try_exists().unwrap());
+
+        let file = other
+            .open(Create::new(&stored).access(DELETE, SHARE_ALL))
+            .await;
+        assert_eq!(
+            other.rename(file, "renamed.txt", false).await,
+            STATUS_SUCCESS
+        );
+        other.close(file).await;
+        let renamed = td.path().join("renamed.txt");
+        assert!(!target.try_exists().unwrap());
+        assert_eq!(fs::read(&renamed).unwrap(), b"original");
+        owner.close(held).await;
+        assert!(!renamed.try_exists().unwrap());
+
+        let nfc = "caf\u{e9}";
+        fs::write(dir.join(nfc), b"composed").unwrap();
+        let stored = fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+        let stored = stored.file_name().into_string().unwrap();
+        fs::write(&target, b"decomposed").unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let (listing, _) = backend.open(&p(parent), opts_open_dir()).await.unwrap();
+        for (pattern, expected) in [
+            ("caf\u{e9}.txt", nfd),
+            (nfd, nfd),
+            ("caf?.txt", nfd),
+            ("cafe\u{301}", stored.as_str()),
+            (nfc, stored.as_str()),
+        ] {
+            let entries = listing.list_dir(Some(pattern)).await.unwrap();
+            let names: Vec<_> = entries.iter().map(|e| e.info.name.as_str()).collect();
+            assert_eq!(names, [expected], "{pattern:?}");
+        }
+        let two_chars = listing.list_dir(Some("caf??.txt")).await.unwrap();
+        assert!(two_chars.is_empty());
+        listing.close().await.unwrap();
     }
 
     #[tokio::test]

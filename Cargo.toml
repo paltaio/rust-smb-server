@@ -94,9 +94,12 @@ mdns-sd = { version = "0.21.6", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "6.2", default-features = false, features = ["tokio"], optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = { version = "0.1", optional = true }
+
 [features]
 default = ["localfs"]
-localfs = ["dep:cap-std", "dep:rustix", "dep:windows-sys"]
+localfs = ["dep:cap-std", "dep:rustix", "dep:windows-sys", "dep:unicode-normalization"]
 s3 = [
     "dep:hyper",
     "dep:hyper-util",
