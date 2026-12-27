@@ -14,6 +14,7 @@ use hyper::body::{Body, Frame, SizeHint};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::GaiResolver;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::time::Instant;
@@ -25,6 +26,9 @@ use super::payload::{BODY_CHUNK, BodyError, Fault, FileBody, Payload, Source};
 
 /// Longest a new connection may take, name lookup and TLS handshake included.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hyper divides this budget among the addresses of each IP family.
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Most bytes hyper buffers for a connection, for writing and for reading. It
 /// polls a request body only while its write buffer is below this, so the data
@@ -51,13 +55,11 @@ fn client_with(connect_timeout: Duration) -> io::Result<HttpClient> {
         .map_err(io::Error::other)?
         .with_root_certificates(platform_roots()?)
         .with_no_client_auth();
-    let mut http = HttpConnector::new();
-    http.enforce_http(false);
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(config)
         .https_or_http()
         .enable_http1()
-        .wrap_connector(http);
+        .wrap_connector(http_connector(GaiResolver::new()));
     Ok(Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
         .http1_max_buf_size(MAX_BUFFER)
@@ -65,6 +67,15 @@ fn client_with(connect_timeout: Duration) -> io::Result<HttpClient> {
             inner: connector,
             limit: connect_timeout,
         }))
+}
+
+fn http_connector<R>(resolver: R) -> HttpConnector<R> {
+    let mut http = HttpConnector::new_with_resolver(resolver);
+    http.enforce_http(false);
+    http.set_nodelay(true);
+    http.set_connect_timeout(Some(TCP_CONNECT_TIMEOUT));
+    http.set_happy_eyeballs_timeout(Some(Duration::from_millis(250)));
+    http
 }
 
 /// A connector that fails a connection not finished within `limit`.
@@ -316,28 +327,109 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    async fn respond(listener: &TcpListener, requests: usize, body: &[u8]) -> io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (socket, _) = listener.accept().await?;
+        let mut stream = BufReader::new(socket);
+        let mut line = String::new();
+        let mut received = vec![0; body.len()];
+        for _ in 0..requests {
+            socket2::SockRef::from(stream.get_ref()).set_tcp_quickack(false)?;
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream.read_exact(&mut received).await?;
+            assert_eq!(received, body);
+            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_connector_reaches_the_last_address_after_stalled_connects() {
+    async fn pooled_small_puts_avoid_delayed_ack_stall() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri: Uri = format!("http://{}/object", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let client = client().unwrap();
+        // A file read lets hyper write the headers before the body is ready.
+        let data = [7; 1024];
+        let payload = file_payload(&data);
+        let put = async || {
+            let body = RequestBody::new(&payload, Activity::new());
+            let request = Request::put(&uri).body(body).unwrap();
+            let started = Instant::now();
+            let response = client.request(request).await.unwrap();
+            assert_eq!(response.status(), 204);
+            started.elapsed()
+        };
+        const PUTS: usize = 20;
+        let measure = async {
+            put().await;
+            let mut times = [Duration::ZERO; PUTS];
+            for time in &mut times {
+                *time = put().await;
+            }
+            times
+        };
+        let (mut times, served) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(measure, respond(&listener, PUTS + 1, &data))
+        })
+        .await
+        .unwrap();
+        served.unwrap();
+        times.sort_unstable();
+        let median = (times[PUTS / 2 - 1] + times[PUTS / 2]) / 2;
+        let max = times[PUTS - 1];
+        let socket = http_connector(GaiResolver::new()).call(uri).await.unwrap();
+        let nodelay = socket.inner().nodelay().unwrap();
+        eprintln!("TCP_NODELAY={nodelay}, median={median:?}, max={max:?}");
+        assert!(max < Duration::from_millis(5));
+        assert!(nodelay);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn connect_timeout_fails_over_two_and_eight_addrs() {
         use crate::tests::s3::proxy::Blackholes;
 
-        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = live.local_addr().unwrap();
-        let budget = Duration::from_millis(400);
-        for count in [2, 8] {
-            let resolver = Blackholes::new(count, addr).await;
-            let mut http = HttpConnector::new_with_resolver(resolver);
-            http.set_connect_timeout(Some(budget));
-            let mut connector = ConnectTimeout {
-                inner: http,
-                limit: Duration::from_secs(3),
+        assert_eq!(TCP_CONNECT_TIMEOUT, Duration::from_secs(8));
+        let check = async |count| {
+            let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let resolver = Blackholes::new(count, live.local_addr().unwrap()).await;
+            let client = Client::builder(TokioExecutor::new()).build(ConnectTimeout {
+                inner: http_connector(resolver),
+                limit: CONNECT_TIMEOUT,
+            });
+            let started = Instant::now();
+            let request = async {
+                client
+                    .request(get("http://bucket.test/".into()))
+                    .await
+                    .map_err(io::Error::other)
             };
-            let start = Instant::now();
-            let socket = connector
-                .call("http://bucket.test/".parse().unwrap())
-                .await
-                .unwrap();
-            assert!(start.elapsed() >= budget - budget / count as u32);
-            assert_eq!(socket.inner().peer_addr().unwrap(), addr);
+            let result = tokio::try_join!(request, respond(&live, 1, &[]));
+            (started.elapsed(), result)
+        };
+        let (two, eight) = tokio::time::timeout(CONNECT_TIMEOUT + Duration::from_secs(1), async {
+            tokio::join!(check(2), check(8))
+        })
+        .await
+        .unwrap();
+        eprintln!("2 addresses in {:?}, 8 addresses in {:?}", two.0, eight.0);
+        for (count, (elapsed, result)) in [(2, two), (8, eight)] {
+            assert_eq!(result.unwrap().0.status(), 204);
+            let expected = TCP_CONNECT_TIMEOUT - TCP_CONNECT_TIMEOUT / count;
+            assert!(elapsed >= expected && elapsed < expected + Duration::from_secs(1));
+            assert!(elapsed < CONNECT_TIMEOUT);
         }
     }
 
