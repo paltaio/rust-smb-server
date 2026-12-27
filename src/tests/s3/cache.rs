@@ -8,12 +8,14 @@ use std::time::Duration;
 use super::fixture::{MIB, TestBucket, put};
 use super::proxy::Proxy;
 use super::share::{Rig, reads, wait_until};
-use super::uploads::sync;
+use super::uploads::{is_put_of, left, stored, sync};
 use super::writes::records;
 use crate::s3::cachedir::RecordOp;
 use crate::s3::record::Record;
 use crate::tests::util::scratch_dir;
-use crate::{Handle, OpenIntent, OpenOptions, ShareBackend, SmbError, SmbPath, VolumeInfo};
+use crate::{
+    FileTimes, Handle, OpenIntent, OpenOptions, ShareBackend, SmbError, SmbPath, VolumeInfo,
+};
 
 fn volume(free: u64) -> VolumeInfo {
     VolumeInfo {
@@ -114,8 +116,7 @@ async fn start_from_full_v0122_cache_and_unlink_oversized() {
     assert_eq!(reads(&rig.proxy), 0);
 }
 
-#[tokio::test]
-async fn shared_cache_reservation_prevents_concurrent_wedge() {
+async fn fill_and_reclaim() -> Rig {
     let (rig, mounted) = start().await;
     for (key, size) in [("large", 3), ("a", 2), ("b", 2)] {
         put(rig.store(), key, &vec![1; size * MIB]).await;
@@ -175,6 +176,12 @@ async fn shared_cache_reservation_prevents_concurrent_wedge() {
     assert!(rig.backend.failures().is_empty());
     assert_eq!(rig.backend.reserved_bytes(), 0);
     rig.backend.hold_uploads(true);
+    rig
+}
+
+#[tokio::test]
+async fn shared_cache_reservation_prevents_concurrent_wedge() {
+    let rig = fill_and_reclaim().await;
     let next = edit(&rig, "next", OpenIntent::Create).await;
     let hooks = rig.backend.hooks();
     hooks.disk_full.store(true, SeqCst);
@@ -189,6 +196,151 @@ async fn shared_cache_reservation_prevents_concurrent_wedge() {
     assert!(rig.backend.reserved_bytes() > 0);
     next.truncate(0).await.unwrap();
     assert_eq!(rig.backend.reserved_bytes(), 0);
+}
+
+async fn renamed_file(rig: &Rig) -> Box<dyn Handle> {
+    put(rig.store(), "before", b"old bytes").await;
+    let file = edit(rig, "before", OpenIntent::Open).await;
+    file.write(0, b"new").await.unwrap();
+    rig.backend
+        .rename(&path("before"), &path("after"), false)
+        .await
+        .unwrap();
+    file
+}
+
+async fn fail_record_after_store(rig: &Rig) {
+    let (stored, resume) = rig.backend.pause_after_store();
+    rig.backend.hold_uploads(false);
+    tokio::time::timeout(Duration::from_secs(10), stored.notified())
+        .await
+        .unwrap();
+    let hooks = rig.backend.hooks();
+    hooks.disk_full.store(true, SeqCst);
+    hooks.record_writes.store(usize::MAX, SeqCst);
+    resume.notify_one();
+    wait_until("the post-upload record write failed", || {
+        hooks.record_writes.load(SeqCst) < usize::MAX
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn full_cache_reservation_and_no_reupload_loop() {
+    drop(fill_and_reclaim().await);
+    let rig = Rig::writable_with(|b| b.upload_delay(Duration::ZERO)).await;
+    let file = renamed_file(&rig).await;
+    fail_record_after_store(&rig).await;
+    let hooks = rig.backend.hooks();
+    let put = is_put_of(&rig.bucket.name, "after");
+    let id = records(&rig).pop().unwrap().id;
+    let data = rig.cache_dir().join("data").join(id.as_str());
+    let write = file.write(0, b"x").await;
+    let truncate = file.truncate(0).await;
+    assert_eq!(fs::read(&data).unwrap(), b"new bytes");
+    assert!(matches!(write, Err(SmbError::DiskFull)));
+    assert!(matches!(truncate, Err(SmbError::DiskFull)));
+    let times = FileTimes {
+        last_write_time: Some(123),
+        ..FileTimes::default()
+    };
+    assert!(matches!(
+        file.set_times(times).await,
+        Err(SmbError::DiskFull)
+    ));
+    assert!(matches!(
+        file.set_attributes(0x20).await,
+        Err(SmbError::DiskFull)
+    ));
+    wait_until("two retries of the stale record", || {
+        hooks.record_writes.load(SeqCst) <= usize::MAX - 3
+    })
+    .await;
+    assert_eq!(rig.proxy.count(&put), 1);
+    assert_eq!(fs::read(&data).unwrap(), b"new bytes");
+    assert_eq!(stored(&rig, "after").await.0, b"new bytes");
+    hooks.record_writes.store(0, SeqCst);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(rig.proxy.count(&put), 1);
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(left(&rig, "data"), 0);
+    assert_eq!(stored(&rig, "after").await.0, b"new bytes");
+    file.write(0, b"NEW").await.unwrap();
+    file.close().await.unwrap();
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(stored(&rig, "after").await.0, b"NEW bytes");
+}
+
+#[tokio::test]
+async fn a_full_disk_retries_record_removal_without_another_put() {
+    let rig = Rig::writable_with(|b| b.upload_delay(Duration::ZERO)).await;
+    let file = edit(&rig, "file", OpenIntent::Create).await;
+    file.write(0, b"stored").await.unwrap();
+    let hooks = rig.backend.hooks();
+    hooks.disk_full.store(true, SeqCst);
+    hooks.record_removals.store(usize::MAX, SeqCst);
+    rig.backend.hold_uploads(false);
+    wait_until("the record removal failed", || {
+        hooks.record_removals.load(SeqCst) < usize::MAX
+    })
+    .await;
+    assert!(matches!(file.truncate(0).await, Err(SmbError::DiskFull)));
+    hooks.record_writes.store(1, SeqCst);
+    assert!(matches!(
+        rig.backend.unlink(&path("file")).await,
+        Err(SmbError::DiskFull)
+    ));
+    file.flush().await.unwrap();
+    let syncing = sync(&rig.backend);
+    tokio::pin!(syncing);
+    tokio::select! {
+        result = &mut syncing => panic!("sync finished with a stale record: {result:?}"),
+        () = wait_until("the removal was retried", || {
+            hooks.record_removals.load(SeqCst) <= usize::MAX - 2
+        }) => {}
+    }
+    hooks.record_removals.store(0, SeqCst);
+    syncing.await.unwrap();
+    assert_eq!(rig.proxy.count(is_put_of(&rig.bucket.name, "file")), 1);
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(left(&rig, "data"), 0);
+    file.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_with_a_stale_record_preserves_the_uploaded_bytes() {
+    let rig = Rig::writable_with(|b| b.upload_delay(Duration::ZERO)).await;
+    let file = renamed_file(&rig).await;
+    fail_record_after_store(&rig).await;
+    let truncate = file.truncate(0).await;
+    file.close().await.unwrap();
+    let rig = rig.restart_with(|b| b.held_uploads(false)).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(stored(&rig, "after").await.0, b"new bytes");
+    assert!(matches!(truncate, Err(SmbError::DiskFull)));
+    assert_eq!(left(&rig, "records"), 0);
+}
+
+#[tokio::test]
+async fn unlink_reclaims_the_data_of_a_stale_record_on_a_full_disk() {
+    let rig = Rig::writable().await;
+    renamed_file(&rig).await.close().await.unwrap();
+    let rig = rig
+        .restart_with(|mut b| {
+            b.cache_volume = Some(volume(0));
+            b.upload_delay(Duration::ZERO)
+        })
+        .await;
+    fail_record_after_store(&rig).await;
+    rig.backend.hold_uploads(true);
+    rig.backend.unlink(&path("after")).await.unwrap();
+    assert_eq!(left(&rig, "data"), 0);
+    assert_eq!(left(&rig, "records"), 0);
+    rig.backend.hooks().record_writes.store(0, SeqCst);
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert!(rig.backend.failures().is_empty());
+    assert_eq!(rig.proxy.count(is_put_of(&rig.bucket.name, "after")), 1);
 }
 
 async fn blocked() -> Rig {

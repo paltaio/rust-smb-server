@@ -564,6 +564,7 @@ fn step(shared: &Shared, entry: &Arc<Entry>, fresh: bool, to: &str) -> SmbResult
     if state.detached {
         return Ok(None);
     }
+    state.editable()?;
     if state.creating {
         return Err(SmbError::Sharing);
     }

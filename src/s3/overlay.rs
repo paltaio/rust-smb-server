@@ -1038,6 +1038,11 @@ impl Index {
     fn standing(&mut self, entry: &Arc<Entry>, now: Instant) -> Blocked {
         let (key, writes, gone, base, batch) = {
             let state = entry.state();
+            // A local record update needs no bucket key, even when the
+            // previous record still pins the source of a copy.
+            if state.pending_record.is_some() {
+                return Blocked::No;
+            }
             (
                 state.write_key(),
                 state.writes(),

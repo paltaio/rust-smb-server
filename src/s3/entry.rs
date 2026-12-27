@@ -155,6 +155,15 @@ pub(super) enum Body {
     },
 }
 
+/// Cache work left after the bucket accepted an upload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordUpdate {
+    Remove,
+    Rewrite,
+    /// The old record still names a data file the entry no longer holds.
+    RewriteAndDropData,
+}
+
 /// What can change about an entry. Read and written under its lock.
 pub(super) struct State {
     /// The id of the data file and the record, made when one is needed.
@@ -177,6 +186,7 @@ pub(super) struct State {
     pub(super) rest_until: Option<Instant>,
     /// A record of the entry is on disk.
     pub(super) recorded: bool,
+    pub(super) pending_record: Option<RecordUpdate>,
     /// Why the last job of the entry failed for good. The entry gets no job
     /// until the next backend is built.
     pub(super) failure: Option<S3Error>,
@@ -232,6 +242,7 @@ impl State {
             changed: Instant::now(),
             rest_until: None,
             recorded: false,
+            pending_record: None,
             failure: None,
             gone: Vec::new(),
             apart: Vec::new(),
@@ -374,6 +385,14 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn editable(&self) -> SmbResult<()> {
+        self.attached()?;
+        if self.pending_record.is_some() {
+            return Err(SmbError::DiskFull);
+        }
+        Ok(())
+    }
+
     /// Notes a change: the generation moves, the time of the last change is
     /// now, and the job running for the entry is told to stop. The caller
     /// holds the `io` lock of the entry.
@@ -388,9 +407,9 @@ impl State {
 
     /// Whether a job has something to do: store local data, put a marker
     /// object, store times or attributes, copy the base to a new key, or
-    /// delete keys.
+    /// delete keys or update a record after an upload.
     pub(super) fn has_work(&self) -> bool {
-        self.writes() || !self.gone.is_empty()
+        self.pending_record.is_some() || self.writes() || !self.gone.is_empty()
     }
 
     /// Whether a job has to write the key of the entry.
@@ -461,6 +480,7 @@ impl State {
             base.self_copy = None;
         }
         self.recorded = true;
+        self.pending_record = None;
         self.apart.clone_from(&record.apart);
         self.recorded_source = record.source().map(str::to_owned);
     }
@@ -631,6 +651,7 @@ impl State {
         self.stored();
         self.id = None;
         self.recorded = false;
+        self.pending_record = None;
         self.recorded_source = None;
     }
 
@@ -880,7 +901,11 @@ impl Entry {
             return Progress::Done;
         }
         let deleted = !state.gone.iter().any(|key| gone.contains(key));
-        if state.uploaded >= generation && deleted && state.job.is_none() {
+        if state.uploaded >= generation
+            && deleted
+            && state.job.is_none()
+            && state.pending_record.is_none()
+        {
             return Progress::Done;
         }
         Progress::Waiting

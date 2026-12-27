@@ -19,7 +19,7 @@ use super::change::{
     ensure_local, persist, persist_held, persist_with, record_held, recount_source, seal_held,
 };
 use super::data::disk_error;
-use super::entry::{Base, Body, Entry, Landing, Upload};
+use super::entry::{Base, Body, Entry, Landing, RecordUpdate, Upload};
 use super::error::S3Error;
 use super::object::{Checksum, ObjectHead};
 use super::ranges::RangeSet;
@@ -275,43 +275,61 @@ pub(super) fn landed(
     key: &str,
     head: Arc<ObjectHead>,
 ) -> SmbResult<bool> {
-    let cache = shared.local()?;
-    let io = entry.lock_io();
+    let _io = entry.lock_io();
     let _seal = entry.lock_seal();
-    let (landing, id, keeps_keys) = {
+    {
         let mut state = entry.state();
         state.attached()?;
-        let landing = state.landed(&shared.ahead, generation, key, head);
-        (landing, state.id.clone(), !state.gone.is_empty())
-    };
-    match landing {
-        Landing::Moved => return Ok(false),
-        Landing::Newer => {
-            drop(io);
-            persist_held(shared, entry, true)?;
-            return Ok(true);
-        }
-        Landing::Whole => {}
+        state.pending_record = Some(match state.landed(&shared.ahead, generation, key, head) {
+            Landing::Moved => return Ok(false),
+            Landing::Newer => RecordUpdate::Rewrite,
+            Landing::Whole if state.gone.is_empty() => RecordUpdate::Remove,
+            Landing::Whole => {
+                let had_data = state.local().is_some();
+                state.stored();
+                if had_data {
+                    RecordUpdate::RewriteAndDropData
+                } else {
+                    RecordUpdate::Rewrite
+                }
+            }
+        });
     }
-    if keeps_keys {
-        entry.state().stored();
-        if id.is_some() {
-            record_held(shared, entry)?;
-        }
-    } else if let Some(id) = &id {
-        cache.remove_record(id).map_err(SmbError::Io)?;
+    update_record(shared, entry)?;
+    Ok(true)
+}
+
+pub(super) fn retry_record(shared: &Shared, entry: &Arc<Entry>) -> SmbResult<()> {
+    let _io = entry.lock_io();
+    let _seal = entry.lock_seal();
+    update_record(shared, entry)
+}
+
+fn update_record(shared: &Shared, entry: &Arc<Entry>) -> SmbResult<()> {
+    let cache = shared.local()?;
+    let (update, id) = {
+        let state = entry.state();
+        state.attached()?;
+        let Some(update) = state.pending_record else {
+            return Ok(());
+        };
+        (update, state.id.clone())
+    };
+    if update != RecordUpdate::Remove {
+        return persist_held(shared, entry, true);
+    }
+    if let Some(id) = &id {
+        cache.remove_record(id).map_err(disk_error)?;
     }
     if let Some(id) = &id
         && let Err(e) = cache.remove_data(id)
     {
         warn!(error = %e, "a data file that is no longer needed could not be removed");
     }
-    if !keeps_keys {
-        entry.state().settled();
-    }
+    entry.state().settled();
     cache.restore_reserve();
     recount_source(shared, entry);
-    Ok(true)
+    Ok(())
 }
 
 /// Writes the record of the entry again, or removes it and the local data if
@@ -363,7 +381,7 @@ pub(super) fn deleted(shared: &Shared, entry: &Arc<Entry>, removed: &[String]) -
 fn deleted_held(shared: &Shared, entry: &Arc<Entry>, removed: &[String]) -> SmbResult<()> {
     let gone = {
         let state = entry.state();
-        state.attached()?;
+        state.editable()?;
         state
             .gone
             .iter()

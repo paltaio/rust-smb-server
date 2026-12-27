@@ -14,7 +14,7 @@ use super::backend::Shared;
 use super::cachedir::CacheDir;
 use super::data::disk_error;
 use super::dirmove::{Batch, Left};
-use super::entry::State;
+use super::entry::{RecordUpdate, State};
 use super::overlay::{Held, TombsHeld};
 use super::record::{RecordId, TombstoneRecord};
 
@@ -189,14 +189,20 @@ fn unlink_entry(shared: &Shared, held: &Held) -> SmbResult<()> {
             return Err(SmbError::NotEmpty);
         }
     }
-    let (id, recorded, batch) = {
+    let (id, recorded, batch, has_data) = {
         let mut state = entry.state();
         state.attached()?;
-        state.bump();
+        // A failed unlink must not make a flush seal the uploaded bytes
+        // as a new generation. A pending record has no upload to stop.
+        if state.pending_record.is_none() {
+            state.bump();
+        }
         (
             state.id().map_err(SmbError::Io)?,
             state.recorded,
             state.batch.clone(),
+            state.local().is_some()
+                || state.pending_record == Some(RecordUpdate::RewriteAndDropData),
         )
     };
     let record = shared.overlay.tomb_record(&id, entry, None);
@@ -207,9 +213,7 @@ fn unlink_entry(shared: &Shared, held: &Held) -> SmbResult<()> {
             }
             shared.overlay.unlinked(entry, &record.keys, &id);
         }
-        Err(SmbError::DiskFull)
-            if !record.keys.is_empty() && batch.is_none() && entry.state().local().is_some() =>
-        {
+        Err(SmbError::DiskFull) if !record.keys.is_empty() && batch.is_none() && has_data => {
             let failure = cache.reclaim(&record, recorded).map_err(disk_error)?;
             if let Some(error) = failure {
                 warn!(%error, "the pending delete is only in memory");

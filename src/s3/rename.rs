@@ -189,7 +189,7 @@ fn rename_file(
 
     let gone = {
         let state = entry.state();
-        state.attached()?;
+        state.editable()?;
         if state.key == to {
             return Ok(());
         }

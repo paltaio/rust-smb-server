@@ -22,7 +22,7 @@ use super::backend::Shared;
 use super::cache::Known;
 use super::cachedir::{CacheDir, allocated};
 use super::data::{DataFile, disk_error};
-use super::entry::{Base, Entry, Local, Own, Sealed, State};
+use super::entry::{Base, Entry, Local, Own, RecordUpdate, Sealed, State};
 use super::error::S3Error;
 use super::keys::{RowKind, dir_prefix};
 use super::object::{Metadata, ObjectHead};
@@ -183,7 +183,7 @@ pub(super) fn ensure_local<'a>(
         if entry.is_dir() {
             return Err(SmbError::IsDirectory);
         }
-        state.attached()?;
+        state.editable()?;
         if let Some(local) = state.local() {
             let data = Arc::clone(&local.file);
             let size = local.len;
@@ -256,7 +256,7 @@ fn set_len(shared: &Shared, entry: &Arc<Entry>, new_len: u64, force: bool) -> Sm
     let _io = entry.lock_io();
     let old_len = {
         let state = entry.state();
-        state.attached()?;
+        state.editable()?;
         state.size()
     };
     if new_len == old_len && !force {
@@ -624,6 +624,11 @@ fn record_with(
     }
     prepare(&mut record);
     write_record(cache, &record)?;
+    if entry.state().pending_record == Some(RecordUpdate::RewriteAndDropData)
+        && let Err(e) = cache.remove_data(&record.id)
+    {
+        warn!(error = %e, "a data file that is no longer needed could not be removed");
+    }
     commit_record(shared, entry, Some(&record), tombs, |state| {
         if let Some(gone) = gone {
             state.gone = gone;
@@ -813,7 +818,7 @@ fn change_own(shared: &Shared, entry: &Arc<Entry>, change: impl FnOnce(&mut Own)
     let _change = shared.overlay.first_change(entry)?;
     let (own, record) = {
         let mut state = entry.state();
-        state.attached()?;
+        state.editable()?;
         let current = state.own_or_base(shared.built);
         let mut own = current;
         change(&mut own);

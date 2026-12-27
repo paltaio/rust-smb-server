@@ -227,7 +227,7 @@ impl Job<'_> {
             Halt::Full => {
                 warn!(
                     path = %self.path,
-                    "the disk of the cache directory is full; the upload is tried again after the file has rested"
+                    "the cache disk is full, the job will retry after a delay"
                 );
                 self.rest();
             }
@@ -364,6 +364,9 @@ impl Job<'_> {
     }
 
     async fn file(&self) -> Result<(), Halt> {
+        if self.entry().state().pending_record.is_some() {
+            return self.blocking(outcome::retry_record).await;
+        }
         if self
             .entry()
             .state()
