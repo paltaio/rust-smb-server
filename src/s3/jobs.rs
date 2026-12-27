@@ -393,7 +393,7 @@ async fn run_jobs(shared: Arc<Shared>) {
     let jobs = Arc::clone(&shared.jobs);
     let queue = shared.overlay.queue();
     let mut running: JoinSet<()> = JoinSet::new();
-    let mut stops: HashMap<Id, Stop> = HashMap::new();
+    let mut stops: HashMap<Id, (Stop, bool)> = HashMap::new();
     // Listens from before the queue is read, so a push after the read ends
     // the wait below.
     let woken = queue.woken();
@@ -428,7 +428,7 @@ async fn run_jobs(shared: Arc<Shared>) {
             () = wait_until(due) => {}
         }
     }
-    for stop in stops.values() {
+    for (stop, _) in stops.values() {
         stop.stop();
     }
     while let Some(ended) = running.join_next_with_id().await {
@@ -445,7 +445,7 @@ async fn wait_until(at: Option<Instant>) {
     }
 }
 
-fn ended_job(ended: Result<(Id, ()), JoinError>, stops: &mut HashMap<Id, Stop>) {
+fn ended_job(ended: Result<(Id, ()), JoinError>, stops: &mut HashMap<Id, (Stop, bool)>) {
     match ended {
         Ok((id, ())) => {
             stops.remove(&id);
@@ -462,16 +462,33 @@ fn ended_job(ended: Result<(Id, ()), JoinError>, stops: &mut HashMap<Id, Stop>) 
 fn start(
     shared: &Arc<Shared>,
     running: &mut JoinSet<()>,
-    stops: &mut HashMap<Id, Stop>,
+    stops: &mut HashMap<Id, (Stop, bool)>,
     now: Instant,
 ) {
     let queue = shared.overlay.queue();
+    // Keep one slot for single PUTs, copies and deletes when jobs can overlap.
+    let limit = (shared.jobs.concurrency - 1).max(1);
+    let mut large = stops.values().filter(|(_, large)| *large).count();
     while running.len() < shared.jobs.concurrency {
-        let Some(entry) = queue.pop_due(now) else {
+        let allow_large = large < limit;
+        let waiting = if allow_large {
+            shared.overlay.pop_deferred()
+        } else {
+            None
+        };
+        let Some(entry) = waiting.or_else(|| queue.pop_due(now)) else {
             break;
         };
-        match shared.overlay.claim(entry, now) {
-            Claim::Run(held, stop, cycle) => {
+        match shared
+            .overlay
+            .claim_job(entry, now, shared.jobs.part_size, allow_large)
+        {
+            Claim::Run {
+                held,
+                stop,
+                cycle,
+                multipart,
+            } => {
                 let job = Running {
                     overlay: Arc::clone(&shared.overlay),
                     entry: Arc::clone(&held.entry),
@@ -480,7 +497,8 @@ fn start(
                     cycle,
                 };
                 let handle = running.spawn(job::run(Arc::clone(shared), job));
-                stops.insert(handle.id(), stop);
+                stops.insert(handle.id(), (stop, multipart));
+                large += usize::from(multipart);
             }
             Claim::Later(entry, due) => queue.push(entry, due),
             Claim::Skip => {}
@@ -491,7 +509,7 @@ fn start(
         && let Some(claim) = shared.overlay.claim_tombs(now)
     {
         let handle = running.spawn(tombs::delete(Arc::clone(shared), claim));
-        stops.insert(handle.id(), shared.jobs.stop.clone());
+        stops.insert(handle.id(), (shared.jobs.stop.clone(), false));
     }
 }
 

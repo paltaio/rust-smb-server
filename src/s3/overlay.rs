@@ -117,6 +117,9 @@ struct Index {
     /// The slots each entry in `parked` waits for, by the address of the
     /// entry: it wakes when any of them clears.
     parked_at: HashMap<usize, Vec<Slot>>,
+    /// Due uploads in queue order while the multipart slots are full.
+    deferred: BTreeMap<u64, Arc<Entry>>,
+    next_deferred: u64,
     /// The entries a change woke, for the queue.
     ready: Vec<Arc<Entry>>,
     /// A key cleared, and the worker is to look again.
@@ -840,6 +843,9 @@ impl Index {
     /// again.
     fn recount(&mut self, entry: &Arc<Entry>, state: &mut State, attached: bool) {
         let attached = attached && !state.detached;
+        if !attached && let Some((seq, _)) = state.deferred.take() {
+            self.deferred.remove(&seq);
+        }
         state.apart.retain(|key| state.gone.contains(key));
         let gone = if attached {
             state.gone.clone()
@@ -1149,13 +1155,16 @@ const MAX_QUIET: Duration = Duration::from_secs(60);
 
 /// What the worker finds when it takes an entry off the queue.
 pub(super) enum Claim {
-    /// The entry has a job to run, with the signal that stops it. The flag
-    /// tells that the job resolves a cycle of entries that each wait for the
-    /// next.
-    Run(Held, Stop, bool),
+    Run {
+        held: Held,
+        stop: Stop,
+        /// The job resolves a cycle of entries that each wait for the next.
+        cycle: bool,
+        multipart: bool,
+    },
     /// The entry waits for a later time.
     Later(Arc<Entry>, Instant),
-    /// The entry has no job to run, or waits for a key to clear.
+    /// The entry has no job to run, or waits for a key or a multipart slot.
     Skip,
 }
 
@@ -1517,11 +1526,24 @@ impl Overlay {
         }
     }
 
+    pub(super) fn pop_deferred(&self) -> Option<Arc<Entry>> {
+        let mut index = self.lock();
+        let (_, entry) = index.deferred.pop_first()?;
+        entry.state().deferred = None;
+        Some(entry)
+    }
+
     /// Takes `entry` off the queue: a hold on it and the signal that stops
     /// its job if a job may run at `now`. Jobs of one entry never overlap. An
     /// entry whose job would wait for a key waits here instead, and is queued
     /// again when the key clears.
-    pub(super) fn claim(self: &Arc<Self>, entry: Arc<Entry>, now: Instant) -> Claim {
+    pub(super) fn claim_job(
+        self: &Arc<Self>,
+        entry: Arc<Entry>,
+        now: Instant,
+        part_size: u64,
+        allow_large: bool,
+    ) -> Claim {
         let mut index = self.lock();
         let due = {
             let mut state = entry.state();
@@ -1556,13 +1578,31 @@ impl Overlay {
                 return Claim::Skip;
             }
         };
+        // A copy cycle first materializes the base as a local upload.
+        let large = state.pending_record.is_none()
+            && (state.local().is_some() || cycle)
+            && state.size() > part_size;
+        if large && !allow_large {
+            let seq = index.next_deferred;
+            index.next_deferred += 1;
+            state.queued = true;
+            state.deferred = Some((seq, state.generation));
+            drop(state);
+            index.deferred.insert(seq, entry);
+            return Claim::Skip;
+        }
         let stop = Stop::new();
         state.job = Some(stop.clone());
         state.eager = false;
         state.handles += 1;
         drop(state);
         drop(index);
-        Claim::Run(self.held(entry), stop, cycle)
+        Claim::Run {
+            held: self.held(entry),
+            stop,
+            cycle,
+            multipart: large,
+        }
     }
 
     /// Takes `entry` out of the overlay. It takes no more changes.
@@ -1832,6 +1872,14 @@ impl Overlay {
         let mut index = self.lock();
         let mut state = entry.state();
         state.handles = state.handles.saturating_sub(1);
+        // A truncate can turn a waiting upload into a single PUT.
+        if let Some((seq, generation)) = state.deferred
+            && generation != state.generation
+        {
+            index.deferred.remove(&seq);
+            state.deferred = None;
+            state.queued = false;
+        }
         if !index.vacate_if_idle(entry, &mut state) {
             self.schedule(entry, &mut state);
         }
@@ -3343,6 +3391,10 @@ mod tests {
     }
 
     impl Overlay {
+        fn claim(self: &Arc<Self>, entry: Arc<Entry>, now: Instant) -> Claim {
+            self.claim_job(entry, now, u64::MAX, true)
+        }
+
         fn take_found(
             self: &Arc<Self>,
             found: Found,
@@ -3398,6 +3450,42 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_upload_can_shrink_to_one_part_or_leave_the_queue() {
+        let overlay = test_overlay(false);
+        let later = Instant::now() + Duration::from_secs(60);
+        for name in ["shrink", "remove"] {
+            let held = stored_later(&overlay, name);
+            held.entry.state().set_local(local_data(11, 0));
+            let entry = overlay.queue().pop_due(later).unwrap();
+            assert!(matches!(
+                overlay.claim_job(entry, later, 10, false),
+                Claim::Skip
+            ));
+            assert!(overlay.queue().next_due().is_none());
+            if name == "remove" {
+                overlay.evict(&held.entry);
+            } else {
+                let mut state = held.entry.state();
+                state.local_mut().unwrap().len = 10;
+                state.bump();
+            }
+            drop(held);
+            assert!(overlay.pop_deferred().is_none());
+            if name == "shrink" {
+                let entry = overlay.queue().pop_due(later).unwrap();
+                assert!(matches!(
+                    overlay.claim_job(entry, later, 10, false),
+                    Claim::Run {
+                        multipart: false,
+                        ..
+                    }
+                ));
+            }
+            assert!(overlay.queue().next_due().is_none());
+        }
+    }
+
+    #[test]
     fn a_job_starts_only_when_its_time_has_come_and_jobs_of_one_entry_never_overlap() {
         let overlay = test_overlay(false);
         let held = stored_later(&overlay, "f");
@@ -3419,7 +3507,13 @@ mod tests {
         let Some(next) = overlay.queue().pop_due(later) else {
             panic!("expected the entry in the queue");
         };
-        let Claim::Run(job, stop, false) = overlay.claim(next, later) else {
+        let Claim::Run {
+            held: job,
+            stop,
+            cycle: false,
+            ..
+        } = overlay.claim(next, later)
+        else {
             panic!("expected Run");
         };
         assert!(entry.state().job.is_some());
@@ -3500,7 +3594,7 @@ mod tests {
     fn claimable(overlay: &Arc<Overlay>, entry: &Arc<Entry>) -> bool {
         matches!(
             overlay.claim(Arc::clone(entry), Instant::now() + Duration::from_secs(60)),
-            Claim::Run(..)
+            Claim::Run { .. }
         )
     }
 
@@ -3886,7 +3980,7 @@ mod tests {
     /// before, unless the job had to wait.
     fn starts(overlay: &Arc<Overlay>, entry: &Arc<Entry>) -> bool {
         let later = Instant::now() + Duration::from_secs(60);
-        let started = matches!(overlay.claim(Arc::clone(entry), later), Claim::Run(..));
+        let started = matches!(overlay.claim(Arc::clone(entry), later), Claim::Run { .. });
         entry.state().job = None;
         started
     }
@@ -4361,7 +4455,7 @@ mod tests {
         assert!(Arc::ptr_eq(&woke, &file));
         assert!(matches!(
             overlay.claim(woke, later),
-            Claim::Run(_, _, false)
+            Claim::Run { cycle: false, .. }
         ));
     }
 
@@ -4403,7 +4497,10 @@ mod tests {
             entries[1].state().queued,
             "an entry that does not resolve it waits"
         );
-        let Claim::Run(_job, _stop, cycle) = overlay.claim(Arc::clone(&entries[0]), later) else {
+        let Claim::Run {
+            held: _job, cycle, ..
+        } = overlay.claim(Arc::clone(&entries[0]), later)
+        else {
             panic!("the entry with the least base resolves the cycle");
         };
         assert!(cycle);
@@ -4436,7 +4533,7 @@ mod tests {
         head.state().queued = false;
         assert!(matches!(
             overlay.claim(Arc::clone(&head), later),
-            Claim::Run(_, _, false)
+            Claim::Run { cycle: false, .. }
         ));
     }
 
@@ -5093,7 +5190,7 @@ mod tests {
         assert!(Arc::ptr_eq(&woke, &owner));
         assert!(matches!(
             overlay.claim(woke, later),
-            Claim::Run(_, _, false)
+            Claim::Run { cycle: false, .. }
         ));
     }
 

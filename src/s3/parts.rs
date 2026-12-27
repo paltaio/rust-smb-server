@@ -23,6 +23,8 @@ pub(super) const MAX_PART_SIZE: u64 = 5 << 30;
 /// Most parts a multipart upload has.
 const MAX_PARTS: u64 = 10_000;
 
+pub(super) const MAX_OBJECT_SIZE: u64 = MAX_PARTS * MAX_PART_SIZE;
+
 /// The size of the pieces a range is hashed in.
 const HASH_PIECE: usize = 256 * 1024;
 

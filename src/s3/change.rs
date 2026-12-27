@@ -28,6 +28,7 @@ use super::keys::{RowKind, dir_prefix};
 use super::object::{Metadata, ObjectHead};
 use super::outcome;
 use super::overlay::{Held, TombsHeld};
+use super::parts::MAX_OBJECT_SIZE;
 use super::payload::Payload;
 use super::ranges::RangeSet;
 use super::record::{EntryRecord, LocalRecord, RecordId};
@@ -96,6 +97,13 @@ fn commit_record(
     Ok(())
 }
 
+fn check_size(size: u64) -> SmbResult<()> {
+    if size > MAX_OBJECT_SIZE {
+        return Err(SmbError::DiskFull);
+    }
+    Ok(())
+}
+
 /// Writes `data` at `offset`, making the local data of the entry if it has
 /// none. Bytes between the end of the file and `offset` read as zeros.
 pub(super) async fn write(
@@ -107,25 +115,25 @@ pub(super) async fn write(
     if held.entry.is_dir() {
         return Err(SmbError::IsDirectory);
     }
+    let end = offset
+        .checked_add(data.len() as u64)
+        .ok_or(SmbError::DiskFull)?;
+    check_size(end)?;
     let len = u32::try_from(data.len()).map_err(|_| SmbError::InvalidParameter)?;
     if len == 0 {
         return Ok(0);
     }
-    offset
-        .checked_add(u64::from(len))
-        .ok_or(SmbError::InvalidParameter)?;
     blocking(shared, held, move |shared, entry| {
-        write_data(shared, entry, offset, &data)
+        write_data(shared, entry, offset, end, &data)
     })
     .await?;
     Ok(len)
 }
 
-fn write_data(shared: &Shared, entry: &Entry, offset: u64, data: &[u8]) -> SmbResult<()> {
+fn write_data(shared: &Shared, entry: &Entry, offset: u64, end: u64, data: &[u8]) -> SmbResult<()> {
     let cache = shared.local()?;
     let _io = entry.lock_io();
     let _change = shared.overlay.first_change(entry)?;
-    let end = offset + data.len() as u64;
     let mut local = ensure_local(cache, entry, None, end)?;
     let file = &local.file;
     if let Err(e) = cache.write_data(file, data, offset) {
@@ -184,6 +192,9 @@ pub(super) fn ensure_local<'a>(
             return Err(SmbError::IsDirectory);
         }
         state.editable()?;
+        if len.is_none() {
+            check_size(state.size())?;
+        }
         if let Some(local) = state.local() {
             let data = Arc::clone(&local.file);
             let size = local.len;
@@ -235,6 +246,7 @@ pub(super) fn ensure_local<'a>(
 
 /// Sets the length of the file to `len`. Bytes added read as zeros.
 pub(super) async fn truncate(shared: &Arc<Shared>, held: &Held, len: u64) -> SmbResult<()> {
+    check_size(len)?;
     blocking(shared, held, move |shared, entry| {
         set_len(shared, entry, len, false)
     })
@@ -848,6 +860,13 @@ fn change_own(shared: &Shared, entry: &Arc<Entry>, change: impl FnOnce(&mut Own)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_largest_multipart_object_fits() {
+        let limit = 50_000u64 << 30;
+        check_size(limit).unwrap();
+        assert!(matches!(check_size(limit + 1), Err(SmbError::DiskFull)));
+    }
 
     #[test]
     fn times_and_attributes_not_given_stay() {

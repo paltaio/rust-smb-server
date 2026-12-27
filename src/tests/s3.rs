@@ -8,6 +8,7 @@ mod dirs;
 mod faults;
 pub(super) mod fixture;
 mod gateway;
+mod jobs;
 mod listings;
 mod lookup;
 mod lookups;

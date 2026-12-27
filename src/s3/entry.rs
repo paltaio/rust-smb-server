@@ -198,6 +198,8 @@ pub(super) struct State {
     pub(super) job: Option<Stop>,
     /// The entry is in the queue for a job.
     pub(super) queued: bool,
+    /// Queue position and generation while waiting for a multipart slot.
+    pub(super) deferred: Option<(u64, u64)>,
     /// The entry came back from the cache directory, and its job is due at
     /// once.
     pub(super) eager: bool,
@@ -248,6 +250,7 @@ impl State {
             apart: Vec::new(),
             job: None,
             queued: false,
+            deferred: None,
             eager: false,
             uploaded: 0,
             creating: false,
