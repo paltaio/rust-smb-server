@@ -71,6 +71,9 @@ struct Index {
     fold: bool,
     /// Keys in one slot share request fences but keep separate handles and data.
     entries: BTreeMap<(Slot, String), Arc<Entry>>,
+    /// Only needed when slots fold case. In slot order the descendants of
+    /// `D/` and `d/` can interleave, so a listing cannot skip either subtree.
+    by_key: BTreeMap<String, Arc<Entry>>,
     /// The keys to delete from the bucket that no entry owns, by key.
     tombs: HashMap<String, Tomb>,
     // A raw delete marker can still name keys omitted from its tombstone.
@@ -198,6 +201,9 @@ impl Index {
     }
 
     fn exact(&self, key: &str) -> Option<&Arc<Entry>> {
+        if self.fold {
+            return self.by_key.get(key);
+        }
         self.entries.get(&(self.slot(key), key.to_owned()))
     }
 
@@ -351,6 +357,9 @@ impl Index {
         let key = entry.state().key.clone();
         let name = self.slot(&key);
         self.touched(&name);
+        if self.fold {
+            self.by_key.insert(key.clone(), Arc::clone(&entry));
+        }
         self.entries.insert((name, key), entry)
     }
 
@@ -429,6 +438,9 @@ impl Index {
             .is_some_and(|held| Arc::ptr_eq(held, entry))
         {
             self.entries.remove(&key_at);
+            if self.fold {
+                self.by_key.remove(key);
+            }
             self.touched(&name);
         }
         self.cleared(key);
@@ -1128,6 +1140,48 @@ pub(super) struct Below {
     pub(super) direct: Vec<Arc<Entry>>,
     /// Names of directories that only entries below them imply.
     pub(super) implied: Vec<String>,
+    #[cfg(test)]
+    visited: usize,
+    #[cfg(test)]
+    dedup_checks: usize,
+}
+
+impl Below {
+    fn collect<'a, I>(prefix: &str, range: impl Fn(String) -> I) -> Self
+    where
+        I: Iterator<Item = (&'a String, &'a Arc<Entry>)>,
+    {
+        let mut below = Self::default();
+        let mut seen = HashSet::new();
+        let mut entries = range(prefix.to_owned());
+        while let Some((key, entry)) = entries.next() {
+            let Some(rest) = key.strip_prefix(prefix) else {
+                break;
+            };
+            #[cfg(test)]
+            {
+                below.visited += 1;
+            }
+            if !entry.state().pending() {
+                continue;
+            }
+            let Some((name, _)) = rest.split_once('/') else {
+                below.direct.push(Arc::clone(entry));
+                continue;
+            };
+            #[cfg(test)]
+            {
+                below.dedup_checks += 1;
+            }
+            if seen.insert(name) {
+                below.implied.push(name.to_owned());
+            }
+            // '0' immediately follows '/' in byte order. Keep siblings
+            // starting with that byte, including a key equal to the bound.
+            entries = range(format!("{prefix}{name}0"));
+        }
+        below
+    }
 }
 
 /// How many rows [`Overlay::hidden`] checks with the index locked once.
@@ -1913,32 +1967,17 @@ impl Overlay {
     /// The entries below the directory `key` that hold something that is not
     /// in the bucket.
     pub(super) fn below(&self, key: &str) -> Below {
-        let (prefix, depth) = self.below_bounds(key);
-        let exact = dir_prefix(key);
-        let entries: Vec<Arc<Entry>> = {
-            let index = self.lock();
-            index.entries_under(&prefix).cloned().collect()
-        };
-        let mut below = Below::default();
-        for entry in entries {
-            let (key, pending) = {
-                let state = entry.state();
-                (state.key.clone(), state.pending())
-            };
-            if !pending || !key.starts_with(&exact) {
-                continue;
-            }
-            let mut names = key.split('/').skip(depth);
-            let Some(name) = names.next() else {
-                continue;
-            };
-            if names.next().is_none() {
-                below.direct.push(entry);
-            } else if !below.implied.iter().any(|seen| seen == name) {
-                below.implied.push(name.to_owned());
-            }
+        let prefix = dir_prefix(key);
+        let index = self.lock();
+        if index.fold {
+            return Below::collect(&prefix, |from| index.by_key.range(from..));
         }
-        below
+        Below::collect(&prefix, |from| {
+            index
+                .entries
+                .range((index.slot(&from), String::new())..)
+                .map(|((_, key), entry)| (key, entry))
+        })
     }
 
     /// Whether the overlay hides each of `rows`, the rows of the store in the
@@ -3229,6 +3268,65 @@ mod tests {
         let mut implied = overlay.below("p").implied;
         implied.sort();
         assert_eq!(implied, ["Sub", "sub"]);
+    }
+
+    #[test]
+    fn below_skips_only_after_a_pending_child_and_keeps_the_next_sibling() {
+        for fold in [false, true] {
+            let overlay = test_overlay(fold);
+            overlay.install(
+                vec![plain("p/D/a"), kept("p/D/b"), kept("p/D0"), kept("P/D/c")],
+                Vec::new(),
+            );
+            let below = overlay.below("p");
+            assert_eq!(below.implied, ["D"]);
+            assert_eq!(keys(&below.direct), ["p/D0"]);
+            assert_eq!(keys(&overlay.below("p/D").direct), ["p/D/b"]);
+        }
+    }
+
+    #[test]
+    fn below_follows_case_only_moves_and_eviction() {
+        let overlay = test_overlay(true);
+        let held = overlay.insert_new(kept("p/D/a")).unwrap();
+        assert_eq!(overlay.below("p").implied, ["D"]);
+        overlay.renamed(&held.entry, "p/d/a", |_| {}, None);
+        assert_eq!(overlay.below("p").implied, ["d"]);
+        assert!(overlay.below("p/D").direct.is_empty());
+        overlay.evict(&held.entry);
+        assert!(overlay.below("p").implied.is_empty());
+        assert!(overlay.lock().by_key.is_empty());
+    }
+
+    #[test]
+    fn below_dedup_is_linear() {
+        let mut worst_visits = 0;
+        let mut worst_checks = 0;
+        for fold in [false, true] {
+            let overlay = test_overlay(fold);
+            let mut entries = vec![kept("p/D/a"), kept("p/d/b")];
+            let mut expected = vec!["D".to_owned(), "d".to_owned()];
+            for i in 0..1000 {
+                let name = format!("sub{i:04}");
+                entries.extend((0..10).map(|j| kept(&format!("p/{name}/{j}"))));
+                expected.push(name);
+            }
+            assert_eq!(overlay.install(entries, Vec::new()), 10002);
+            let start = Instant::now();
+            let mut below = overlay.below("p");
+            let elapsed = start.elapsed();
+            eprintln!(
+                "fold={fold}, {} visits, {} dedup checks, {elapsed:?}",
+                below.visited, below.dedup_checks
+            );
+            assert!(below.direct.is_empty());
+            below.implied.sort();
+            assert_eq!(below.implied, expected);
+            worst_visits = worst_visits.max(below.visited);
+            worst_checks = worst_checks.max(below.dedup_checks);
+        }
+        assert!(worst_checks <= 1002);
+        assert!(worst_visits <= 1002);
     }
 
     fn row(name: &str, is_dir: bool) -> Row {
