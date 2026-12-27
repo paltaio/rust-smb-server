@@ -1,11 +1,118 @@
+use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use super::dirs::{folds, keys};
 use super::fixture::put;
-use super::moves::{make, path, remote};
-use super::share::{Rig, open_handle};
-use super::uploads::{held, sync};
+use super::moves::{is_delete, make, path, remote};
+use super::proxy::{Fault, Reply};
+use super::share::{Rig, open_handle, put_all, wait_for_requests, wait_until};
+use super::uploads::{held, is_put_of, stored, sync, uploading};
 use crate::{ShareBackend, SmbError};
+
+#[tokio::test]
+async fn folder_move_avoids_per_file_lists() {
+    for source in ["src", "parent/src"] {
+        let rig = Rig::writable_with(uploading).await;
+        let names: Vec<_> = (0..128).map(|i| format!("{i:03}.txt")).collect();
+        put_all(
+            rig.store(),
+            names
+                .iter()
+                .map(|name| format!("{source}/{name}"))
+                .collect(),
+        )
+        .await;
+        put(rig.store(), "parent/only.txt", b"only").await;
+        let lists = || rig.proxy.count(|seen| seen.has_param("list-type"));
+        let before = lists();
+        rig.backend
+            .rename(&path(source), &path("dst"), false)
+            .await
+            .unwrap();
+        sync(&rig.backend).await.unwrap();
+        let count = lists() - before;
+        eprintln!("{source} -> dst used {count} LIST requests");
+        assert!(count <= 10, "{source} -> dst used {count} LIST requests");
+        let mut expected = vec!["dst/".to_owned()];
+        expected.extend(names.iter().map(|name| format!("dst/{name}")));
+        expected.push("parent/only.txt".to_owned());
+        assert_eq!(keys(&rig).await, expected);
+        for name in names {
+            let (data, _) = stored(&rig, &format!("dst/{name}")).await;
+            assert_eq!(data, format!("{source}/{name}").as_bytes());
+        }
+
+        rig.backend.unlink(&path("parent/only.txt")).await.unwrap();
+        sync(&rig.backend).await.unwrap();
+        assert_eq!(remote(&rig, "parent/only.txt").await, None);
+        assert_eq!(remote(&rig, "parent/").await.unwrap(), b"");
+    }
+}
+
+#[tokio::test]
+async fn a_sibling_deleted_during_the_listing_does_not_replace_the_parent_marker() {
+    let rig = Rig::writable_with(uploading).await;
+    put(rig.store(), "parent/a", b"a").await;
+    put(rig.store(), "parent/b", b"b").await;
+    let delete = Arc::new(Notify::new());
+    rig.proxy
+        .inject(is_delete, Fault::Hold(Arc::clone(&delete)), 1);
+    rig.backend
+        .rename(&path("parent/a"), &path("a"), false)
+        .await
+        .unwrap();
+    wait_for_requests(&rig.proxy, 1, is_delete).await;
+
+    rig.backend.hold_uploads(true);
+    rig.backend
+        .rename(&path("parent/b"), &path("b"), false)
+        .await
+        .unwrap();
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    rig.proxy.inject(
+        |seen| seen.has_param("list-type"),
+        Fault::HoldAnswer {
+            ready: Arc::clone(&ready),
+            release: Arc::clone(&release),
+        },
+        1,
+    );
+    rig.backend.hold_uploads(false);
+    tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        .await
+        .unwrap();
+    delete.notify_one();
+    wait_until("the first move finishes", || rig.backend.overlay_len() == 1).await;
+    release.notify_one();
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(keys(&rig).await, ["a", "b", "parent/"]);
+}
+
+#[tokio::test]
+async fn a_failed_marker_put_leaves_the_next_sibling_to_retry_it() {
+    let rig = Rig::writable_with(held).await;
+    put(rig.store(), "parent/src/a", b"a").await;
+    put(rig.store(), "parent/src/b", b"b").await;
+    rig.backend
+        .rename(&path("parent/src"), &path("dst"), false)
+        .await
+        .unwrap();
+    let marker = || is_put_of(&rig.bucket.name, "parent/");
+    rig.proxy
+        .inject(marker(), Fault::Reply(Reply::error(403, "AccessDenied")), 1);
+    rig.backend.hold_uploads(false);
+    assert_eq!(
+        sync(&rig.backend).await.unwrap_err().http_status(),
+        Some(403)
+    );
+    wait_for_requests(&rig.proxy, 2, marker()).await;
+    let rig = rig.restart_with(uploading).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(keys(&rig).await, ["dst/", "dst/a", "dst/b", "parent/"]);
+}
 
 #[tokio::test]
 async fn rename_does_not_swallow_sibling_or_moved_child() {

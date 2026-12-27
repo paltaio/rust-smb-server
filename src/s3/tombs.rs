@@ -312,39 +312,54 @@ impl Shared {
         let retry = Retry::until(&self.jobs.stop);
         for dir in ancestors(&self.prefix, keys) {
             let marker = dir_prefix(&dir);
-            if self.overlay.tombstoned(&marker) {
+            let Some(check) = self.overlay.marker_check(&marker) else {
                 continue;
-            }
-            let known = self.cache().known(&dir, tokio::time::Instant::now());
-            if matches!(known, Some(Known::Dir(Some(_)))) {
-                continue;
-            }
-            let request = ListRequest {
-                prefix: &marker,
-                delimited: false,
-                continuation_token: None,
-                max_keys: u32::try_from(self.overlay.hidden_below(&marker) + 2)
-                    .ok()
-                    .map(|count| count.min(MAX_LISTED)),
             };
-            let page = self.client.list_objects(&request, retry.clone()).await?;
-            let listed: Vec<String> = page.objects.into_iter().map(|object| object.key).collect();
-            let stays =
-                |key: &str| !keys.iter().any(|gone| gone == key) && !self.overlay.tombstoned(key);
-            if !needs_marker(&dir, &listed, stays) {
-                continue;
+            check
+                .get_or_try_init(|| self.ensure_marker(&dir, &marker, keys, &retry))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_marker(
+        &self,
+        dir: &str,
+        marker: &str,
+        keys: &[String],
+        retry: &Retry,
+    ) -> Result<(), S3Error> {
+        let known = self.cache().known(dir, tokio::time::Instant::now());
+        if matches!(known, Some(Known::Dir(Some(_)))) {
+            return Ok(());
+        }
+        let deleting = self.overlay.deleting_below(marker);
+        let request = ListRequest {
+            prefix: marker,
+            delimited: false,
+            continuation_token: None,
+            max_keys: u32::try_from(self.overlay.hidden_below(marker) + 2)
+                .ok()
+                .map(|count| count.min(MAX_LISTED)),
+        };
+        let page = self.client.list_objects(&request, retry.clone()).await?;
+        let listed: Vec<String> = page.objects.into_iter().map(|object| object.key).collect();
+        let stays = |key: &str| {
+            !deleting(key) && !keys.iter().any(|gone| gone == key) && !self.overlay.tombstoned(key)
+        };
+        if !needs_marker(dir, &listed, stays) || self.overlay.tombstoned(marker) {
+            return Ok(());
+        }
+        let metadata = meta::marker_metadata(meta::same_times(self.built), 0);
+        match change::store_marker(self, dir, metadata, retry.clone()).await {
+            Ok(_) => {}
+            Err(e) if is_marker_conflict(&e) => {
+                debug!(
+                    code = e.code(),
+                    "the store holds an object where a directory marker was to go"
+                );
             }
-            let metadata = meta::marker_metadata(meta::same_times(self.built), 0);
-            match change::store_marker(self, &dir, metadata, retry.clone()).await {
-                Ok(_) => {}
-                Err(e) if is_marker_conflict(&e) => {
-                    debug!(
-                        code = e.code(),
-                        "the store holds an object where a directory marker was to go"
-                    );
-                }
-                Err(e) => return Err(e),
-            }
+            Err(e) => return Err(e),
         }
         Ok(())
     }

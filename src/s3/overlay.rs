@@ -13,7 +13,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 use tracing::error;
 
 use crate::error::{SmbError, SmbResult};
@@ -61,6 +61,9 @@ struct Watch {
     changed: bool,
 }
 
+/// Each spelling needs its own listing even when the deletes share a slot.
+type MarkerChecks = HashMap<String, Arc<OnceCell<()>>>;
+
 /// The entries, keys to delete and requests in flight of a backend. Every map
 /// that decides whether a request may start is keyed by [`Slot`], which is the
 /// key itself unless names match without regard to case. The keys that tell
@@ -83,6 +86,8 @@ struct Index {
     gone: HashMap<String, Vec<Arc<Entry>>>,
     /// The keys to delete, owned or not, by slot.
     hidden: BTreeMap<Slot, Vec<String>>,
+    /// Successful checks shared by the pending deletes below each directory.
+    marker_checks: HashMap<Slot, MarkerChecks>,
     /// The keys among `hidden` that the store holds as another object than
     /// the other spellings of their name. Such a key hides its own spelling
     /// only.
@@ -370,6 +375,10 @@ impl Index {
         let keys = self.hidden.entry(name.clone()).or_default();
         if !keys.iter().any(|held| held == key) {
             keys.push(key.to_owned());
+            // The new delete may take the last object that kept a parent alive.
+            for (at, _) in key.match_indices('/') {
+                self.marker_checks.remove(&self.slot(&key[..=at]));
+            }
             self.touched(&name);
         }
     }
@@ -391,6 +400,13 @@ impl Index {
             }
         }
         if changed {
+            for (at, _) in key.match_indices('/') {
+                let marker = &key[..=at];
+                let slot = self.slot(marker);
+                if self.marker_checks.contains_key(&slot) && !self.has_hidden_below(marker) {
+                    self.marker_checks.remove(&slot);
+                }
+            }
             self.touched(&name);
         }
     }
@@ -2025,6 +2041,40 @@ impl Overlay {
 
     pub(super) fn has_hidden_below(&self, dir: &str) -> bool {
         self.lock().has_hidden_below(&dir_prefix(dir))
+    }
+
+    /// A check in flight keeps its own cell if a new delete invalidates it.
+    pub(super) fn marker_check(&self, marker: &str) -> Option<Arc<OnceCell<()>>> {
+        let mut index = self.lock();
+        if index.hides(marker) {
+            return None;
+        }
+        let checks = index.marker_checks.entry(self.slot(marker)).or_default();
+        Some(Arc::clone(checks.entry(marker.to_owned()).or_default()))
+    }
+
+    /// A delete already in flight can finish during LIST. Its key can still
+    /// appear in the reply after it has left the overlay. Other pending keys
+    /// wait for the same marker check before their deletes can start.
+    pub(super) fn deleting_below(&self, marker: &str) -> impl Fn(&str) -> bool {
+        let index = self.lock();
+        let prefix = self.slot(marker);
+        let mut folded = HashSet::new();
+        let mut exact = HashSet::new();
+        for name in index.deleting.keys() {
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let Some(keys) = index.hidden.get(name) else {
+                continue;
+            };
+            if self.fold && keys.iter().any(|key| !index.apart.contains(key)) {
+                folded.insert(name.clone());
+            } else {
+                exact.extend(keys.iter().cloned());
+            }
+        }
+        move |key| exact.contains(key) || (!folded.is_empty() && folded.contains(&self.slot(key)))
     }
 
     /// How many keys below the directory prefix `prefix` are to be deleted.
