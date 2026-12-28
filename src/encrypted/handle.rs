@@ -112,6 +112,14 @@ impl<B: ShareBackend> Handle for EncryptedHandle<B> {
         Ok(info)
     }
 
+    async fn file_size(&self) -> SmbResult<u64> {
+        let Some(file) = self.node.file() else {
+            return self.inner.file_size().await;
+        };
+        let _guard = file.read().await;
+        Ok(logical_size(self.shared.settings.block_shift, self.stored_size().await?).size)
+    }
+
     async fn set_times(&self, times: FileTimes) -> SmbResult<()> {
         self.inner.set_times(times).await
     }

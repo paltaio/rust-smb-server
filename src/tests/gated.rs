@@ -34,6 +34,7 @@ pub(crate) enum Op {
     /// Matched on the source path.
     Rename,
     Stat,
+    FileSize,
     /// `list_dir` and `list_dir_sized`.
     ListDir,
     Read,
@@ -400,6 +401,10 @@ impl Handle for GatedHandle {
         self.around(Op::Stat, self.inner.stat()).await
     }
 
+    async fn file_size(&self) -> SmbResult<u64> {
+        self.around(Op::FileSize, self.inner.file_size()).await
+    }
+
     async fn set_times(&self, times: FileTimes) -> SmbResult<()> {
         self.inner.set_times(times).await
     }
@@ -678,6 +683,7 @@ mod tests {
             }
             Op::Streams => file.streams().await.map(drop),
             Op::Stat => file.stat().await.map(drop),
+            Op::FileSize => file.file_size().await.map(drop),
             Op::ListDir => dir.list_dir(None).await.map(drop),
             Op::Read => file.read(0, 1).await.map(drop),
             Op::Write => file.write(0, b"x").await.map(drop),
@@ -700,6 +706,7 @@ mod tests {
             Op::Streams,
             Op::Rename,
             Op::Stat,
+            Op::FileSize,
             Op::ListDir,
             Op::Read,
             Op::Write,

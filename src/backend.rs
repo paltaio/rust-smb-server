@@ -782,6 +782,12 @@ pub trait Handle: Send + Sync {
     /// Stat: current file info.
     async fn stat(&self) -> SmbResult<FileInfo>;
 
+    /// Return the current byte length of the open file or stream, as
+    /// reported by [`FileInfo::end_of_file`].
+    async fn file_size(&self) -> SmbResult<u64> {
+        self.stat().await.map(|i| i.end_of_file)
+    }
+
     /// Set timestamps on a file or directory. `None` fields leave the
     /// corresponding time alone.
     ///

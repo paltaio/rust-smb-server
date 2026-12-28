@@ -110,6 +110,13 @@ impl Handle for S3Handle {
         })
     }
 
+    async fn file_size(&self) -> SmbResult<u64> {
+        Ok(match &self.node {
+            Node::Root => 0,
+            Node::Entry(held) => held.entry.state().size(),
+        })
+    }
+
     async fn set_times(&self, times: FileTimes) -> SmbResult<()> {
         self.shared.local()?;
         match &self.node {

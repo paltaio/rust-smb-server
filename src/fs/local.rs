@@ -1860,13 +1860,17 @@ pub(super) fn filetime_to_system_time(ft: u64) -> Option<SystemTime> {
 // FileInfo construction
 // ---------------------------------------------------------------------------
 
+fn file_size_from_metadata(md: &Metadata) -> u64 {
+    // Unix hosts report the size of a directory's index; clients expect 0.
+    if md.is_dir() { 0 } else { md.len() }
+}
+
 pub(super) fn file_info_from_metadata(
     name: String,
     md: &Metadata,
     root_dev: Option<u64>,
 ) -> FileInfo {
-    // Unix hosts report the size of a directory's index; clients expect 0.
-    let len = if md.is_dir() { 0 } else { md.len() };
+    let len = file_size_from_metadata(md);
     let modified = md.modified().ok().map(|t| t.into_std());
     let accessed = md.accessed().ok().map(|t| t.into_std());
     let created = md.created().ok().map(|t| t.into_std());
@@ -3717,6 +3721,25 @@ impl Handle for LocalHandle {
         }
     }
 
+    async fn file_size(&self) -> SmbResult<u64> {
+        let metadata = match self {
+            LocalHandle::File { file, .. } => {
+                let file = Arc::clone(file);
+                spawn_blocking(move || Metadata::from_file(&file))
+            }
+            LocalHandle::Dir { dir_handle, .. } => {
+                let dir = Arc::clone(dir_handle);
+                spawn_blocking(move || dir.dir_metadata())
+            }
+        };
+        let md = metadata
+            .await
+            .map_err(join_to_io)
+            .map_err(io_to_smb)?
+            .map_err(io_to_smb)?;
+        Ok(file_size_from_metadata(&md))
+    }
+
     async fn stat(&self) -> SmbResult<FileInfo> {
         match self {
             LocalHandle::File {
@@ -4230,6 +4253,34 @@ pub(super) mod tests {
         let memory = MemFsBackend::new().with_file("m", &[0; 8192]);
         let foreign = memory.open(&p("m"), opts_open_rw()).await.unwrap().0;
         (dir, foreign)
+    }
+
+    #[tokio::test]
+    async fn file_size_follows_the_open_handle() {
+        let td = tempdir().unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let (dir, _) = backend
+            .open(&SmbPath::root(), opts_open_dir())
+            .await
+            .unwrap();
+        let (file, _) = backend.open(&p("f"), opts_create()).await.unwrap();
+        file.write(0, b"data").await.unwrap();
+        std::fs::rename(td.path().join("f"), td.path().join("moved")).unwrap();
+        std::fs::write(td.path().join("f"), b"replacement").unwrap();
+        assert_eq!(dir.file_size().await.unwrap(), 0);
+        assert_eq!(file.file_size().await.unwrap(), 4);
+        file.truncate(2).await.unwrap();
+        assert_eq!(file.file_size().await.unwrap(), 2);
+
+        if backend.capabilities().named_streams {
+            let (stream, _) = backend
+                .open_stream(file, &p("moved"), &"label".parse().unwrap(), opts_create())
+                .await
+                .unwrap();
+            stream.write(0, b"value").await.unwrap();
+            assert_eq!(stream.file_size().await.unwrap(), 5);
+            stream.close().await.unwrap();
+        }
     }
 
     #[tokio::test]

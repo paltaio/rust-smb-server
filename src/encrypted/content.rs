@@ -69,7 +69,7 @@ impl<B: ShareBackend> EncryptedHandle<B> {
     }
 
     pub(super) async fn stored_size(&self) -> SmbResult<u64> {
-        Ok(self.inner.stat().await?.end_of_file)
+        self.inner.file_size().await
     }
 
     /// Takes the lock of the file for reading, and returns it with the size
@@ -260,6 +260,69 @@ mod tests {
         let layer = layer_over(files.clone()).await;
         files.clone().with_file("f", bytes);
         (files, layer)
+    }
+
+    #[tokio::test]
+    async fn warm_read_uses_file_size_without_xattrs_or_full_stat() {
+        let plain = nonzero_pattern(B + 7);
+        let (_, gated, layer) = gated_file(&stored(&plain)).await;
+        let handle = open_file(&layer, "f").await;
+        assert_eq!(handle.read(0, 1).await.unwrap(), plain[..1]);
+
+        let stat = gated.arm(Op::Stat);
+        tokio::select! {
+            () = stat.reached() => panic!("warm read requested full file info"),
+            result = handle.read(B as u64 - 1, 10) => assert_eq!(result.unwrap(), plain[B - 1..]),
+        }
+    }
+
+    #[cfg(all(feature = "localfs", target_os = "linux"))]
+    fn trace_warm_read() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::warm_read_uses_file_size_without_xattrs");
+        let output = std::process::Command::new("strace")
+            .args([
+                "-f",
+                "-qq",
+                "-e",
+                "signal=none",
+                "-e",
+                "trace=flistxattr,listxattr,fgetxattr",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([&test, "--exact", "--nocapture"])
+            .env("SMB_TRACE_WARM_READ", "1")
+            .output();
+        let output = match output {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            result => result.unwrap(),
+        };
+        let trace = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{trace}");
+        let (_, trace) = trace.split_once("BEGIN warm read\n").unwrap();
+        let (calls, _) = trace.split_once("END warm read\n").unwrap();
+        assert!(calls.is_empty(), "{calls}");
+    }
+
+    #[cfg(feature = "localfs")]
+    #[tokio::test]
+    async fn warm_read_uses_file_size_without_xattrs() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = layer_over(crate::LocalFsBackend::new(root.path()).unwrap()).await;
+        let plain = nonzero_pattern(B + 7);
+        std::fs::write(root.path().join("f"), stored(&plain)).unwrap();
+        let handle = open_file(&layer, "f").await;
+        assert_eq!(handle.read(0, 1).await.unwrap(), plain[..1]);
+
+        eprintln!("BEGIN warm read");
+        let bytes = handle.read(B as u64 - 1, 10).await.unwrap();
+        eprintln!("END warm read");
+        assert_eq!(bytes, plain[B - 1..]);
+
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("SMB_TRACE_WARM_READ").is_none() {
+            trace_warm_read();
+        }
     }
 
     #[tokio::test]
@@ -653,7 +716,7 @@ mod tests {
         let handle = Arc::new(open_file(&layer, "f").await);
         assert_eq!(handle.read(0, 10).await.unwrap(), plain[..10]);
 
-        let gate = gated.arm_after(Op::Stat);
+        let gate = gated.arm_after(Op::FileSize);
         let read = tokio::spawn({
             let handle = Arc::clone(&handle);
             async move { handle.read(B as u64, 10).await }
@@ -747,7 +810,9 @@ mod tests {
                 (want, want),
                 "listing of {name}"
             );
-            let info = open_file(&layer, name).await.stat().await.unwrap();
+            let handle = open_file(&layer, name).await;
+            assert_eq!(handle.file_size().await.unwrap(), want, "size of {name}");
+            let info = handle.stat().await.unwrap();
             assert_eq!(
                 (info.end_of_file, info.allocation_size),
                 (want, want),
@@ -896,10 +961,10 @@ mod tests {
         let handle = open_file(&layer, "f").await;
         let file = handle.node().file().unwrap();
 
-        // The first stat is under the shared lock and the second under the
-        // exclusive lock that loads the header.
-        let shared = gated.arm(Op::Stat);
-        let exclusive = gated.arm(Op::Stat);
+        // The size is checked under the shared lock, then again under
+        // the exclusive lock that loads the header.
+        let shared = gated.arm(Op::FileSize);
+        let exclusive = gated.arm(Op::FileSize);
         drop_at(&shared, handle.read(0, 100)).await;
         assert!(file.try_write().is_ok(), "the lock is free");
 
@@ -965,8 +1030,8 @@ mod tests {
         let b = open_file(&layer, "f").await;
         assert!(Arc::ptr_eq(a.node(), b.node()));
 
-        let first = gated.arm(Op::Stat);
-        let second = gated.arm(Op::Stat);
+        let first = gated.arm(Op::FileSize);
+        let second = gated.arm(Op::FileSize);
         let read_a = tokio::spawn(async move { a.read(0, 100).await });
         first.reached().await;
         let read_b = tokio::spawn(async move { b.read(B as u64, 100).await });

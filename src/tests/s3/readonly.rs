@@ -238,11 +238,13 @@ async fn the_handle_of_a_file_and_of_a_directory_answer_what_they_are() {
     let info = file.stat().await.unwrap();
     assert_eq!(info.name, "file.txt");
     assert_eq!((info.end_of_file, info.allocation_size), (4, 4096));
+    assert_eq!(file.file_size().await.unwrap(), info.end_of_file);
     assert!(!info.is_directory && !info.read_only);
     let info = dir.stat().await.unwrap();
     assert_eq!(info.name, "dir");
     assert!(info.is_directory);
     assert_eq!((info.end_of_file, info.allocation_size), (0, 0));
+    assert_eq!(dir.file_size().await.unwrap(), info.end_of_file);
     file.close().await.unwrap();
     dir.close().await.unwrap();
 }
