@@ -1654,3 +1654,195 @@ async fn disposition_after_second_rename_of_file() {
 async fn disposition_after_second_rename_of_link() {
     delete_after_second_rename("dst").await;
 }
+
+#[cfg(unix)]
+mod symlink_disposition {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    fn replace_target(root: &Path) {
+        fs::rename(root.join("target"), root.join("target_old")).unwrap();
+        fs::write(root.join("target"), b"new").unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_link_blocks_create_after_target_replacement() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        fs::write(root.join("target"), b"old").unwrap();
+        symlink("target", root.join("link")).unwrap();
+        let backend = local(root);
+        let streams = backend.capabilities().named_streams;
+        let server = Server::public(backend).await;
+        let mut c = server.client().await;
+        let first = c.open("link", RW | DELETE, SHARE_ALL).await.unwrap();
+        assert_eq!(c.set_delete(first, true).await, 0);
+        replace_target(root);
+        let mut attempts = vec![
+            ("link", FILE_OPEN),
+            ("link", FILE_OVERWRITE),
+            ("link", FILE_SUPERSEDE),
+        ];
+        if streams {
+            attempts.push(("link:s", FILE_OPEN_IF));
+        }
+        for (name, disposition) in attempts {
+            let result = c
+                .create(Create {
+                    name,
+                    disposition,
+                    access: RW | DELETE,
+                    ..Create::default()
+                })
+                .await;
+            assert_eq!(
+                result.unwrap_err(),
+                ntstatus::STATUS_DELETE_PENDING,
+                "{name} disposition {disposition}"
+            );
+        }
+        assert_eq!(fs::read(root.join("target")).unwrap(), b"new");
+        if streams {
+            assert_eq!(
+                c.open("target:s", RW, SHARE_ALL).await.unwrap_err(),
+                ntstatus::STATUS_OBJECT_NAME_NOT_FOUND
+            );
+        }
+        c.close(first).await;
+        assert!(!root.join("link").is_symlink());
+        assert_eq!(fs::read(root.join("target_old")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn failed_create_removes_the_new_referent_when_the_link_is_pending() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        fs::write(root.join("target"), b"old").unwrap();
+        symlink("target", root.join("link")).unwrap();
+        let (backend, counters) = Probe::new(
+            root,
+            Counters {
+                fail_eas_gate: Some(Semaphore::new(0)),
+                ..Counters::default()
+            },
+        );
+        let server = Server::public(backend).await;
+        let mut a = server.client().await;
+        let mut b = server.client().await;
+        let first = a.open("link", RW | DELETE, SHARE_ALL).await.unwrap();
+        fs::rename(root.join("target"), root.join("target_old")).unwrap();
+        let create = Create {
+            name: "link",
+            disposition: FILE_OPEN_IF,
+            ..create_with_eas()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mid = b.send_no_wait(Command::Create, &create.body()).await;
+            counters.ea_started.notified().await;
+            assert_eq!(a.set_delete(first, true).await, 0);
+            a.close(first).await;
+            assert!(root.join("link").is_symlink());
+            counters.fail_eas_gate.as_ref().unwrap().add_permits(1);
+            assert_eq!(
+                b.recv(mid, Command::Create).await.0,
+                ntstatus::STATUS_ACCESS_DENIED
+            );
+        })
+        .await
+        .unwrap();
+        assert!(!root.join("target").exists());
+        assert!(!root.join("link").is_symlink());
+        assert_eq!(fs::read(root.join("target_old")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn both_opens_share_disposition_after_target_replacement() {
+        for clear in [false, true] {
+            let td = tempdir().unwrap();
+            let root = td.path();
+            fs::write(root.join("target"), b"old").unwrap();
+            symlink("target", root.join("link")).unwrap();
+            let server = Server::public(local(root)).await;
+            let mut a = server.client().await;
+            let mut b = server.client().await;
+            let first = a.open("link", RW | DELETE, SHARE_ALL).await.unwrap();
+            replace_target(root);
+            let second = b.open("link", RW | DELETE, SHARE_ALL).await.unwrap();
+            assert_eq!(a.set_delete(first, true).await, 0);
+            let info = b
+                .query_file_info(second, FILE_STANDARD_INFORMATION)
+                .await
+                .unwrap();
+            assert_eq!(info[20], 1);
+            assert_eq!(
+                b.rename(second, "moved", false).await,
+                ntstatus::STATUS_ACCESS_DENIED
+            );
+            a.close(first).await;
+            assert!(root.join("link").is_symlink());
+            if clear {
+                assert_eq!(b.set_delete(second, false).await, 0);
+            }
+            b.close(second).await;
+            assert_eq!(root.join("link").is_symlink(), clear);
+            assert_eq!(fs::read(root.join("target")).unwrap(), b"new");
+            assert_eq!(fs::read(root.join("target_old")).unwrap(), b"old");
+            if !clear {
+                fs::write(root.join("link"), b"replacement").unwrap();
+                let replacement = a.open("link", RW, SHARE_ALL).await.unwrap();
+                a.close(replacement).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_on_close_breaks_the_new_referents_handle_lease() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        fs::write(root.join("target"), b"old").unwrap();
+        symlink("target", root.join("link")).unwrap();
+        let server = Server::public(local(root)).await;
+        let mut a = server.client().await;
+        let mut b = server.client().await;
+        let first = a
+            .open_with_options("link", RW | DELETE, FILE_DELETE_ON_CLOSE)
+            .await
+            .unwrap();
+        replace_target(root);
+        let held = b
+            .create(leased("link", rqls_v1([1; 16], RWH)))
+            .await
+            .unwrap();
+        assert_eq!(lease_reply(&held).unwrap().state, RWH);
+        a.close(first).await;
+        assert!(root.join("link").is_symlink());
+        let notice = b.next_break(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(notice.new_lease_state & 2, 0);
+        assert_eq!(b.ack(notice.lease_key, 0).await, 0);
+        b.close(held.file_id).await;
+        assert!(!root.join("link").is_symlink());
+    }
+
+    #[tokio::test]
+    async fn replacement_entry_is_independent_of_pending_link() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        fs::write(root.join("target"), b"data").unwrap();
+        symlink("target", root.join("link")).unwrap();
+        let server = Server::public(local(root)).await;
+        let mut c = server.client().await;
+        let first = c.open("link", RW | DELETE, SHARE_ALL).await.unwrap();
+        assert_eq!(c.set_delete(first, true).await, 0);
+        fs::rename(root.join("link"), root.join("saved")).unwrap();
+        symlink("target", root.join("link")).unwrap();
+        let second = c.open("link", RW | DELETE, SHARE_ALL).await.unwrap();
+        c.close(first).await;
+        assert!(root.join("link").is_symlink());
+        assert_eq!(c.rename(second, "new", false).await, 0);
+        c.close(second).await;
+        assert!(root.join("new").is_symlink());
+    }
+}
