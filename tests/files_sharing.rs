@@ -1667,6 +1667,107 @@ mod symlink_disposition {
         fs::write(root.join("target"), b"new").unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    fn hard_linked_symlinks(root: &Path) {
+        fs::write(root.join("target"), b"data").unwrap();
+        symlink("target", root.join("link_a")).unwrap();
+        fs::hard_link(root.join("link_a"), root.join("link_b")).unwrap();
+        assert!(root.join("link_b").is_symlink());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hard_linked_symlinks_unlink_on_their_own_last_close() {
+        for (first, last) in [("link_a", "link_b"), ("link_b", "link_a")] {
+            let td = tempdir().unwrap();
+            let root = td.path();
+            hard_linked_symlinks(root);
+            let server = Server::public(local(root)).await;
+            let mut c = server.client().await;
+            let a = c.open("link_a", RW | DELETE, SHARE_ALL).await.unwrap();
+            let b = c.open("link_b", RW | DELETE, SHARE_ALL).await.unwrap();
+            assert_eq!(c.set_delete(a, true).await, 0);
+            assert_eq!(c.set_delete(b, true).await, 0);
+            let (first_id, last_id) = if first == "link_a" { (a, b) } else { (b, a) };
+            c.close(first_id).await;
+            assert!(!root.join(first).is_symlink(), "{first}");
+            assert!(root.join(last).is_symlink(), "{last}");
+            c.close(last_id).await;
+            assert!(!root.join(last).is_symlink(), "{last}");
+            assert_eq!(fs::read(root.join("target")).unwrap(), b"data");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hard_linked_symlinks_merge_opens_on_replacement() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        hard_linked_symlinks(root);
+        let server = Server::public(local(root)).await;
+        let mut c = server.client().await;
+        let a = c.open("link_a", RW | DELETE, SHARE_ALL).await.unwrap();
+        let b = c.open("link_b", RW | DELETE, SHARE_ALL).await.unwrap();
+        assert_eq!(c.rename(a, "moved", false).await, 0);
+        assert!(!root.join("link_a").is_symlink());
+        assert!(root.join("moved").is_symlink());
+        assert_eq!(c.rename(a, "link_b", true).await, 0);
+        assert!(!root.join("moved").is_symlink());
+        assert_eq!(c.set_delete(a, true).await, 0);
+        c.close(a).await;
+        assert!(root.join("link_b").is_symlink());
+        c.close(b).await;
+        assert!(!root.join("link_b").is_symlink());
+        assert_eq!(fs::read(root.join("target")).unwrap(), b"data");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hard_linked_symlinks_distinguish_parents_and_resolve_aliases() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        for dir in ["one", "two"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("target"), b"data").unwrap();
+        symlink("../target", root.join("one/link")).unwrap();
+        fs::hard_link(root.join("one/link"), root.join("two/link")).unwrap();
+        symlink("one", root.join("alias")).unwrap();
+        let server = Server::public(local(root)).await;
+        let mut c = server.client().await;
+        let first = c.open("one\\link", RW | DELETE, SHARE_ALL).await.unwrap();
+        let alias = c.open("alias\\link", RW | DELETE, SHARE_ALL).await.unwrap();
+        assert_eq!(c.set_delete(first, true).await, 0);
+        let sibling = c.open("two\\link", RW | DELETE, SHARE_ALL).await.unwrap();
+        c.close(first).await;
+        assert!(root.join("one/link").is_symlink());
+        c.close(alias).await;
+        assert!(!root.join("one/link").is_symlink());
+        c.close(sibling).await;
+        assert!(root.join("two/link").is_symlink());
+        assert_eq!(fs::read(root.join("target")).unwrap(), b"data");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hard_linked_symlinks_clear_only_the_selected_disposition() {
+        let td = tempdir().unwrap();
+        let root = td.path();
+        hard_linked_symlinks(root);
+        let server = Server::public(local(root)).await;
+        let mut c = server.client().await;
+        let a = c.open("link_a", RW | DELETE, SHARE_ALL).await.unwrap();
+        let b = c.open("link_b", RW | DELETE, SHARE_ALL).await.unwrap();
+        assert_eq!(c.set_delete(a, true).await, 0);
+        assert_eq!(c.set_delete(b, true).await, 0);
+        assert_eq!(c.set_delete(b, false).await, 0);
+        c.close(b).await;
+        c.close(a).await;
+        assert!(!root.join("link_a").is_symlink());
+        assert!(root.join("link_b").is_symlink());
+        assert_eq!(fs::read(root.join("target")).unwrap(), b"data");
+    }
+
     #[tokio::test]
     async fn pending_link_blocks_create_after_target_replacement() {
         let td = tempdir().unwrap();
