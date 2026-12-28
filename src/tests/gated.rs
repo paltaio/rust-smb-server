@@ -39,6 +39,7 @@ pub(crate) enum Op {
     Read,
     /// `write` and `write_owned`.
     Write,
+    Flush,
     Truncate,
 }
 
@@ -392,7 +393,7 @@ impl Handle for GatedHandle {
     }
 
     async fn flush(&self) -> SmbResult<()> {
-        self.inner.flush().await
+        self.around(Op::Flush, self.inner.flush()).await
     }
 
     async fn stat(&self) -> SmbResult<FileInfo> {
@@ -680,6 +681,7 @@ mod tests {
             Op::ListDir => dir.list_dir(None).await.map(drop),
             Op::Read => file.read(0, 1).await.map(drop),
             Op::Write => file.write(0, b"x").await.map(drop),
+            Op::Flush => file.flush().await,
             Op::Truncate => file.truncate(0).await,
         }
     }
@@ -701,6 +703,7 @@ mod tests {
             Op::ListDir,
             Op::Read,
             Op::Write,
+            Op::Flush,
             Op::Truncate,
         ];
         for (n, (after, op)) in [false, true]

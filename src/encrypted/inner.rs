@@ -4,7 +4,7 @@
 use std::io;
 
 use super::format::{BlockShift, HEADER_LEN};
-use super::names::MAX_SIDE_OBJECT_LEN;
+use super::names::{MAX_SIDE_OBJECT_LEN, SideObject};
 use crate::backend::{Handle, OpenAction, OpenIntent, OpenOptions, ShareBackend};
 use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
@@ -57,30 +57,55 @@ async fn side_object_content(handle: &dyn Handle) -> SmbResult<Option<Vec<u8>>> 
     read_full(handle, 0, len).await.map(Some)
 }
 
-/// Makes the side object at `path` hold `content`. A new object gets the
-/// content. An object that is there already is read and left alone when it
-/// holds the same bytes, and rewritten otherwise.
+/// Stores and flushes the name before the caller publishes its entry.
+/// Even matching bytes may come from an interrupted write before its flush.
 pub(super) async fn write_side_object<B: ShareBackend>(
     inner: &B,
-    path: &SmbPath,
-    content: &[u8],
+    dir: &SmbPath,
+    entry: &str,
+    side: &SideObject,
 ) -> SmbResult<()> {
+    let path = dir.join(&side.name)?;
     let opts = OpenOptions {
         write: true,
         non_directory: true,
         intent: OpenIntent::OpenOrCreate,
         ..OpenOptions::default()
     };
-    let (handle, action) = inner.open(path, opts).await?;
-    match fill_side_object(handle.as_ref(), action, content).await {
-        Ok(true) => handle.close().await,
-        Ok(false) => {
-            close_after_reading(handle).await;
-            Ok(())
-        }
+    let (handle, action) = inner.open(&path, opts).await?;
+    let written = match fill_side_object(handle.as_ref(), action, &side.content).await {
+        Ok(written) => written,
         Err(error) => {
             let _ = handle.close().await;
-            Err(error)
+            return Err(error);
+        }
+    };
+    let flushed = handle.flush().await;
+    let closed = handle.close().await;
+    // An existing side object may belong to the entry being replaced.
+    if flushed.is_err()
+        && (action == OpenAction::Created || entry_missing(inner, dir, entry).await)
+        && let Err(error) = inner.unlink(&path).await
+    {
+        tracing::warn!(%path, ?error, "side object was not removed");
+    }
+    flushed?;
+    if written { closed } else { Ok(()) }
+}
+
+async fn entry_missing(inner: &impl ShareBackend, dir: &SmbPath, entry: &str) -> bool {
+    let Ok(path) = dir.join(entry) else {
+        return false;
+    };
+    match inner
+        .open_with_mode(&path, OpenOptions::default(), true)
+        .await
+    {
+        Err(SmbError::NotFound) => true,
+        Err(_) => false,
+        Ok((handle, _)) => {
+            close_after_reading(handle).await;
+            false
         }
     }
 }

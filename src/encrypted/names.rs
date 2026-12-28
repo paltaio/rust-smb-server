@@ -247,10 +247,19 @@ pub(crate) fn side_object_name(entry: &str) -> Option<String> {
 mod tests {
     use aes_siv::siv::Aes128Siv;
 
-    use super::super::testing::{key_schedule, other_key_schedule, unhex};
+    use super::super::testing::{
+        key_schedule, long_name, names_over, names_with, other_key_schedule, seed_file,
+        stored_form, unhex,
+    };
     use super::super::wycheproof_siv::CASES;
     use super::*;
+    use crate::backend::{OpenIntent, ShareBackend};
+    use crate::error::SmbError;
     use crate::tests::data::xorshift;
+    use crate::tests::faulty::Faulty;
+    use crate::tests::gated::{Gated, Op};
+    use crate::tests::memfs::MemFsBackend;
+    use crate::tests::util::{dir_opts, opts, path};
 
     const A_STORED: &str = "grpvuf7g2h5sd5gwg5iwdpyz4fyq";
 
@@ -800,6 +809,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn long_name_side_object_is_synced_before_publish() {
+        let long = long_name("x");
+        let form = stored_form(&long);
+        let side = form.side_object.unwrap();
+        let target = path(&long);
+        let source = path("source");
+        for insensitive in [true, false] {
+            let file = opts(OpenIntent::Create);
+            let dir = dir_opts(OpenIntent::Create);
+            for (options, rename) in [(file, false), (dir, false), (file, true), (dir, true)] {
+                let files = MemFsBackend::new();
+                let faulty = Faulty::new(files.clone());
+                let gated = Gated::new(faulty.clone());
+                let layer = names_with(gated.clone(), |b| b.case_insensitive(insensitive)).await;
+                if rename {
+                    let (handle, _) = layer.open(&source, options).await.unwrap();
+                    handle.close().await.unwrap();
+                }
+                let publish = async || {
+                    if rename {
+                        layer.rename(&source, &target, false).await
+                    } else {
+                        layer.open(&target, options).await?.0.close().await
+                    }
+                };
+                let unpublished = || {
+                    assert_eq!(faulty.renames(), 0);
+                    assert!(!faulty.open_calls().iter().any(|(at, _)| at == &form.entry));
+                    assert_eq!(layer.shared.long_names.get(&form.entry), None);
+                };
+
+                faulty.fail_flush(1, SmbError::DiskFull);
+                let result = publish().await;
+                assert!(
+                    matches!(result, Err(SmbError::DiskFull)),
+                    "side object flush: {result:?}"
+                );
+                unpublished();
+                assert_eq!(files.contents(&side.name), None);
+                assert_eq!(files.open_handles(), 0);
+
+                let flush = gated.arm_after_at(Op::Flush, &side.name);
+                let retry = publish();
+                tokio::pin!(retry);
+                tokio::select! {
+                    result = &mut retry => panic!("finished before the side object flush: {result:?}"),
+                    () = flush.reached() => {}
+                }
+                unpublished();
+                assert_eq!(files.contents(&side.name).as_ref(), Some(&side.content));
+                flush.release();
+                retry.await.unwrap();
+                let stored = path(&form.entry);
+                let (entry, _) = files.open(&stored, Default::default()).await.unwrap();
+                assert_eq!(entry.stat().await.unwrap().is_directory, options.directory);
+                entry.close().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_flush_removes_a_rewritten_orphan() {
+        let files = MemFsBackend::new();
+        let faulty = Faulty::new(files.clone());
+        let layer = names_over(faulty.clone()).await;
+        let long = long_name("x");
+        let form = stored_form(&long);
+        let side = form.side_object.unwrap();
+        files.clone().with_file(&side.name, b"partial");
+
+        faulty.fail_flush(1, SmbError::DiskFull);
+        let result = layer.open(&path(&long), opts(OpenIntent::Create)).await;
+        assert!(matches!(result, Err(SmbError::DiskFull)));
+        assert_eq!(files.contents(&form.entry), None);
+        assert_eq!(files.contents(&side.name), None);
+        assert_eq!(files.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_flush_keeps_the_side_object_of_a_rename_target() {
+        let files = MemFsBackend::new();
+        let faulty = Faulty::new(files.clone());
+        let layer = names_over(faulty.clone()).await;
+        let long = long_name("x");
+        let side = stored_form(&long).side_object.unwrap();
+        seed_file(&files, "source", b"");
+        seed_file(&files, &long, b"");
+
+        faulty.fail_flush(1, SmbError::DiskFull);
+        let result = layer.rename(&path("source"), &path(&long), true).await;
+        assert!(matches!(result, Err(SmbError::DiskFull)), "{result:?}");
+        assert_eq!(faulty.renames(), 0);
+        assert_eq!(files.contents(&side.name), Some(side.content));
+        assert_eq!(files.open_handles(), 0);
     }
 
     #[test]

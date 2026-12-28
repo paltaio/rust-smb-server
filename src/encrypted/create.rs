@@ -141,8 +141,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         stored: &StoredName,
     ) -> SmbResult<()> {
         if let Some(side) = &stored.side_object {
-            let side_at = dir.join(&side.name)?;
-            write_side_object(&self.shared.inner, &side_at, &side.content).await?;
+            write_side_object(&self.shared.inner, dir, &stored.entry, side).await?;
             self.shared.long_names.insert(stored.entry.clone(), name);
         }
         Ok(())
