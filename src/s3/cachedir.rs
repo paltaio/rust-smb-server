@@ -634,12 +634,19 @@ impl CacheDir {
     fn retire(&self, target: &TombstoneRecord) -> io::Result<()> {
         if target.keys.is_empty() {
             self.unlink_record(&target.id)?;
-        } else {
-            self.store_record(&target.id, &target.encode())?;
+            if let Err(e) = self.remove_data(&target.id) {
+                warn!(error = %e, "the replaced data file could not be removed");
+            }
+            return Ok(());
         }
-        if let Err(e) = self.remove_data(&target.id) {
-            warn!(error = %e, "the replaced data file could not be removed");
+        // The committed source carries the deletion list. Leave the old
+        // record in place until its tombstone commits, even if staging fails.
+        {
+            let _reserve = self.retire_guard()?;
+            ignore_missing(fs::remove_file(self.data_path(&target.id)))?;
+            self.write_tombstone(target)?;
         }
+        self.restore_reserve();
         Ok(())
     }
 
@@ -2280,6 +2287,107 @@ mod tests {
         assert!(conflicts(temp.path()).is_empty());
         let again = dir.recover("pre/fix", false).unwrap();
         assert_eq!(keys_of(&again), keys_of(&recovered));
+    }
+
+    fn replacement_cache() -> (tempfile::TempDir, bool) {
+        let mount = std::env::var_os("SMB_TEST_CACHE_VOLUME");
+        let temp = match &mount {
+            Some(root) => tempfile::tempdir_in(root).unwrap(),
+            None => scratch_dir(),
+        };
+        (temp, mount.is_some())
+    }
+
+    fn fill_cache(dir: &CacheDir) {
+        let info = dir.volume_info().unwrap();
+        assert_eq!(
+            info.total_allocation_units * info.allocation_unit(),
+            8 << 20
+        );
+        let mut padding = File::create(dir.root.join("padding")).unwrap();
+        let error = padding.write_all(&vec![1; 8 << 20]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn replacement_retry_can_use_the_reserve_inode() {
+        let (temp, mounted) = replacement_cache();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let mut old = entry("doc", None);
+        old.gone.push("pre/fix/previous".into());
+        store(&dir, &old, None);
+        let target = TombstoneRecord {
+            id: old.id,
+            keys: old.gone,
+            apart: Vec::new(),
+        };
+        let mut new = entry("doc", None);
+        dir.hooks.disk_full.store(true, Ordering::SeqCst);
+        dir.hooks.record_write_skips.store(1, Ordering::SeqCst);
+        dir.hooks.record_writes.store(1, Ordering::SeqCst);
+        dir.replace(&mut new, &target).unwrap();
+        assert!(dir.pending.lock().unwrap().is_some());
+        dir.restore_reserve();
+        if mounted {
+            fill_cache(&dir);
+        }
+        dir.retry_replace(Some(&new.id)).unwrap();
+        assert!(dir.pending.lock().unwrap().is_none());
+        assert_eq!(
+            fs::read_to_string(dir.record_path(&target.id)).unwrap(),
+            target.encode()
+        );
+        drop(dir);
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let recovered = dir.recover("pre/fix", true).unwrap();
+        assert_eq!(recovered.tombstones, [target]);
+        assert_eq!(keys_of(&recovered), ["pre/fix/doc"]);
+    }
+
+    #[test]
+    fn replacement_recovery_reclaims_data_on_a_full_volume() {
+        let (temp, mounted) = replacement_cache();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let mut old = entry("doc", Some(4096));
+        old.gone.push("pre/fix/previous".into());
+        store(&dir, &old, Some(&[1; 4096]));
+        let target = TombstoneRecord {
+            id: old.id.clone(),
+            keys: old.gone,
+            apart: Vec::new(),
+        };
+        let mut new = entry("doc", Some(3));
+        new.replaces = Some(target.clone());
+        store(&dir, &new, Some(b"new"));
+        drop(dir);
+
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        fs::remove_file(temp.path().join("reserve")).unwrap();
+        if mounted {
+            fill_cache(&dir);
+        } else {
+            *dir.hooks.volume.lock().unwrap() = Some(VolumeInfo {
+                caller_available_allocation_units: 0,
+                ..VolumeInfo::default()
+            });
+            dir.hooks.disk_full.store(true, Ordering::SeqCst);
+            dir.hooks.record_writes.store(1, Ordering::SeqCst);
+            assert!(matches!(
+                dir.recover("pre/fix", true),
+                Err(e) if e.kind() == io::ErrorKind::StorageFull
+            ));
+            assert!(!dir.data_path(&old.id).exists());
+        }
+        drop(dir);
+        for _ in 0..2 {
+            let dir = CacheDir::open(temp.path(), &who()).unwrap();
+            let recovered = dir.recover("pre/fix", true).unwrap();
+            assert_eq!(recovered.tombstones, std::slice::from_ref(&target));
+            assert_eq!(keys_of(&recovered), ["pre/fix/doc"]);
+            assert_eq!(fs::read(dir.data_path(&new.id)).unwrap(), b"new");
+            assert!(!dir.data_path(&old.id).exists());
+            assert!(conflicts(temp.path()).is_empty());
+        }
     }
 
     #[test]

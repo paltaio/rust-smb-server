@@ -150,6 +150,16 @@ impl CacheDir {
         Ok(reserve)
     }
 
+    /// A metadata-only replacement has no data inode to free for staging.
+    pub(super) fn retire_guard(&self) -> io::Result<impl Drop + '_> {
+        let mut reserve = self.reserve();
+        if reserve.file.take().is_some() {
+            reserve.len = 0;
+            ignore_missing(fs::remove_file(self.root.join("reserve")))?;
+        }
+        Ok(reserve)
+    }
+
     pub(super) fn journal(
         &self,
         size: usize,
