@@ -10,9 +10,8 @@ use super::locks::{DirLock, lock};
 use super::lru::Lru;
 use super::node::is_at_or_below;
 
-/// Weight limit of the directory name cache, in names counted across
-/// directories, an empty directory counting as one. A directory with more
-/// names than this is kept alone.
+/// Names held outside the largest directory snapshot. An empty directory
+/// counts as one name.
 pub(super) const MAX_CACHED_NAMES: usize = 100_000;
 
 /// Most long entries the long-name cache holds.
@@ -129,12 +128,11 @@ pub(super) struct NameCache {
 }
 
 impl NameCache {
-    /// A cache that keeps a snapshot for `ttl`, up to `limit` names in all.
-    /// One directory over the limit is kept alone.
+    /// The largest snapshot is exempt from `limit` until its listing expires.
     pub(super) fn new(ttl: Duration, limit: usize) -> Self {
         Self {
             ttl,
-            directories: Mutex::new(Lru::new(limit)),
+            directories: Mutex::new(Lru::snapshots(limit, ttl, |names| names.built)),
         }
     }
 
@@ -259,8 +257,13 @@ impl LongNames {
 #[cfg(test)]
 mod tests {
     use super::super::locks::Locks;
-    use super::super::testing::many_names;
+    use super::super::testing::{
+        many_names, names_over, open, seed_dir, seed_file, stored_name, with_name_limit,
+    };
     use super::*;
+    use crate::backend::OpenIntent;
+    use crate::tests::faulty::Faulty;
+    use crate::tests::memfs::MemFsBackend;
 
     fn entry(plain: &str, stored: &str, directory: bool) -> Entry {
         Entry {
@@ -276,6 +279,43 @@ mod tests {
 
     fn install(cache: &NameCache, key: &str, names: Arc<Snapshot>) {
         cache.install_if(key.to_string(), names, || true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alternating_large_dir_avoids_relist_thrash() {
+        let files = MemFsBackend::new();
+        let counted = Faulty::new(files.clone());
+        let layer = with_name_limit(names_over(counted.clone()).await, 10);
+        let cache = &layer.shared.names;
+        seed_dir(&files, "large");
+        seed_dir(&files, "small");
+        for n in 0..11 {
+            seed_file(&files, &format!("large\\f{n}"), b"");
+        }
+
+        let before = counted.list_calls().len();
+        for n in 0..8 {
+            for dir in ["large", "small"] {
+                open(&layer, &format!("{dir}\\new{n}"), OpenIntent::Create).await;
+            }
+        }
+        assert_eq!(
+            counted.list_calls().len() - before,
+            2,
+            "one listing per directory"
+        );
+        assert_eq!(cache.keys(), [stored_name("large"), stored_name("small")]);
+
+        tokio::time::advance(cache.ttl).await;
+        install(cache, "next", many_names(1));
+        assert_eq!(cache.keys(), ["next"]);
+        assert_eq!(cache.weight(), 1);
+
+        install(cache, "big", many_names(15));
+        install(cache, "smaller", many_names(12));
+        assert_eq!(cache.keys(), ["big"]);
+        install(cache, "bigger", many_names(20));
+        assert_eq!(cache.keys(), ["bigger"]);
     }
 
     #[test]
@@ -490,14 +530,15 @@ mod tests {
         let cache = NameCache::new(Duration::from_secs(30), 10);
         let locks = Locks::new();
         let dir = locks.directory("b".to_string());
+        install(&cache, "largest", many_names(7));
         install(&cache, "a", many_names(6));
         install(&cache, "b", many_names(4));
-        assert_eq!(cache.keys(), ["a", "b"]);
-        assert_eq!(cache.weight(), 10);
+        assert_eq!(cache.keys(), ["largest", "a", "b"]);
+        assert_eq!(cache.weight(), 17);
 
         cache.patch(&dir, None, Some(entry("x", "sx", false)));
-        assert_eq!(cache.keys(), ["b"]);
-        assert_eq!(cache.weight(), 5);
+        assert_eq!(cache.keys(), ["largest", "b"]);
+        assert_eq!(cache.weight(), 12);
     }
 
     #[tokio::test(start_paused = true)]
@@ -559,29 +600,33 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_least_recently_used_directory_goes_first_at_the_cap() {
         let cache = NameCache::new(Duration::from_secs(30), 1_000);
+        install(&cache, "largest", many_names(600));
         install(&cache, "a", many_names(400));
         install(&cache, "b", many_names(400));
         assert!(cache.fresh("a").is_some(), "a is the more recent now");
         install(&cache, "c", many_names(300));
-        assert_eq!(cache.keys(), ["a", "c"]);
-        assert_eq!(cache.weight(), 700);
+        assert_eq!(cache.keys(), ["largest", "a", "c"]);
+        assert_eq!(cache.weight(), 1_300);
         assert!(cache.fresh("b").is_none());
 
         install(&cache, "d", many_names(500));
-        assert_eq!(cache.keys(), ["c", "d"], "only a, the oldest, goes");
-        assert_eq!(cache.weight(), 800);
+        assert_eq!(cache.keys(), ["largest", "c", "d"]);
+        assert_eq!(cache.weight(), 1_400);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_directory_over_the_cap_is_kept_alone() {
-        let cache = NameCache::new(Duration::from_secs(30), 1_000);
-        install(&cache, "a", many_names(10));
-        install(&cache, "b", many_names(10));
-        install(&cache, "huge", many_names(1_500));
-        assert_eq!(cache.keys(), ["huge"]);
-        assert!(cache.fresh("huge").is_some(), "built, not dropped");
+    async fn expired_listings_leave_before_live_directories_compete_for_space() {
+        let ttl = Duration::from_secs(30);
+        let cache = NameCache::new(ttl, 10);
+        let slow = many_names(20);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        install(&cache, "small", many_names(4));
+        install(&cache, "slow", slow);
+        install(&cache, "medium", many_names(6));
 
-        install(&cache, "small", many_names(5));
-        assert_eq!(cache.keys(), ["small"], "the next one makes room");
+        tokio::time::advance(ttl - Duration::from_secs(1)).await;
+        install(&cache, "large", many_names(15));
+        assert_eq!(cache.keys(), ["small", "medium", "large"]);
+        assert_eq!(cache.weight(), 25);
     }
 }

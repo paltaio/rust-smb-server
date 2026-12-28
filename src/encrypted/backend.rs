@@ -626,9 +626,10 @@ mod tests {
         for key in ["a", "b"] {
             names.install_if(key.to_string(), many_names(60_000), || true);
         }
-        assert_eq!(names.keys(), ["b"]);
+        assert_eq!(names.keys(), ["a", "b"]);
         names.install_if("big".to_string(), many_names(100_001), || true);
-        assert_eq!(names.keys(), ["big"]);
+        assert_eq!(names.keys(), ["b", "big"]);
+        assert_eq!(names.weight(), 160_001);
     }
 
     #[tokio::test]

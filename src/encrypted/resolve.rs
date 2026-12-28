@@ -1006,7 +1006,7 @@ mod tests {
         let files = MemFsBackend::new();
         let faulty = Faulty::new(files.clone());
         let layer = with_name_limit(names_over(faulty.clone()).await, 50);
-        for (dir, count) in [("A", 20), ("B", 20), ("C", 30), ("D", 60)] {
+        for (dir, count) in [("A", 20), ("B", 20), ("C", 31), ("D", 60)] {
             seed_dir(&files, dir);
             for n in 0..count {
                 seed_file(&files, &format!("{dir}\\f{n}"), b"");
@@ -1028,20 +1028,14 @@ mod tests {
         assert_eq!(cached(), [b.clone(), a.clone()], "A was used last");
 
         assert_eq!(miss("C").await, 2);
-        assert_eq!(
-            cached(),
-            [a.clone(), c.clone()],
-            "B went, the least recently used"
-        );
-        assert_eq!(layer.shared.names.weight(), 50);
-
-        assert_eq!(miss("B").await, 2);
-        assert_eq!(cached(), [c.clone(), b.clone()], "then A");
+        assert_eq!(cached(), [b, a.clone(), c.clone()], "C is the largest");
+        assert_eq!(layer.shared.names.weight(), 71);
 
         assert_eq!(miss("D").await, 2);
-        assert_eq!(cached(), [d], "a directory over the limit is kept alone");
-        assert_eq!(miss("D").await, 1, "and used");
+        assert_eq!(cached(), [c, d.clone()], "D is the largest");
+        assert_eq!(miss("D").await, 1);
         assert_eq!(miss("A").await, 2);
-        assert_eq!(cached(), [a], "the next one pushes it out");
+        assert_eq!(cached(), [d, a]);
+        assert_eq!(miss("D").await, 1, "D stays cached");
     }
 }

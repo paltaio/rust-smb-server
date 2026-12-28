@@ -1,7 +1,10 @@
 //! A map with a weight limit that drops its least recently used entries
 //! first.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 struct Slot<V> {
     value: V,
@@ -10,9 +13,33 @@ struct Slot<V> {
     used: u64,
 }
 
-/// Entries by key, each with a weight. Inserting past the limit drops the
-/// least recently used entries until the total fits, or only the new entry
-/// is left: an entry heavier than the limit is kept alone.
+/// Listings can finish out of order. Index their start times separately
+/// from recency, and break weight ties in favor of the most recent use.
+struct Snapshots<V> {
+    ttl: Duration,
+    built: fn(&V) -> Instant,
+    by_start: BTreeSet<(Instant, u64)>,
+    by_weight: BTreeSet<(usize, u64)>,
+}
+
+impl<V> Snapshots<V> {
+    fn expired(&self) -> Option<u64> {
+        let &(built, used) = self.by_start.first()?;
+        (built.elapsed() >= self.ttl).then_some(used)
+    }
+
+    fn insert(&mut self, slot: &Slot<V>) {
+        self.by_start.insert(((self.built)(&slot.value), slot.used));
+        self.by_weight.insert((slot.weight, slot.used));
+    }
+
+    fn remove(&mut self, slot: &Slot<V>) {
+        self.by_start
+            .remove(&((self.built)(&slot.value), slot.used));
+        self.by_weight.remove(&(slot.weight, slot.used));
+    }
+}
+
 pub(super) struct Lru<V> {
     limit: usize,
     weight: usize,
@@ -20,6 +47,7 @@ pub(super) struct Lru<V> {
     slots: HashMap<String, Slot<V>>,
     /// Keys by tick of last use, oldest first.
     order: BTreeMap<u64, String>,
+    snapshots: Option<Snapshots<V>>,
 }
 
 impl<V: Clone> Lru<V> {
@@ -30,23 +58,44 @@ impl<V: Clone> Lru<V> {
             clock: 0,
             slots: HashMap::new(),
             order: BTreeMap::new(),
+            snapshots: None,
+        }
+    }
+
+    /// The heaviest live snapshot is exempt from the weight limit.
+    pub(super) fn snapshots(limit: usize, ttl: Duration, built: fn(&V) -> Instant) -> Self {
+        Self {
+            snapshots: Some(Snapshots {
+                ttl,
+                built,
+                by_start: BTreeSet::new(),
+                by_weight: BTreeSet::new(),
+            }),
+            ..Self::new(limit)
         }
     }
 
     /// The value at `key`, which becomes the most recently used entry.
     pub(super) fn get(&mut self, key: &str) -> Option<V> {
-        self.touch(key).map(|slot| slot.value.clone())
+        self.touch(key, |slot| slot.value.clone())
     }
 
-    /// The slot at `key`, which becomes the most recently used entry.
-    fn touch(&mut self, key: &str) -> Option<&mut Slot<V>> {
+    fn touch<R>(&mut self, key: &str, change: impl FnOnce(&mut Slot<V>) -> R) -> Option<R> {
         let slot = self.slots.get_mut(key)?;
-        self.clock += 1;
-        if let Some(key) = self.order.remove(&slot.used) {
-            self.order.insert(self.clock, key);
+        if let Some(index) = &mut self.snapshots {
+            index.remove(slot);
         }
+        let before = slot.weight;
+        let result = change(slot);
+        self.weight = self.weight - before + slot.weight;
+        self.clock += 1;
+        let key = self.order.remove(&slot.used).expect("every slot has a key");
         slot.used = self.clock;
-        Some(slot)
+        self.order.insert(slot.used, key);
+        if let Some(index) = &mut self.snapshots {
+            index.insert(slot);
+        }
+        Some(result)
     }
 
     /// Stores `value` at `key` as the most recently used entry, replacing
@@ -56,46 +105,59 @@ impl<V: Clone> Lru<V> {
         self.clock += 1;
         self.weight += weight;
         self.order.insert(self.clock, key.clone());
-        self.slots.insert(
-            key,
-            Slot {
-                value,
-                weight,
-                used: self.clock,
-            },
-        );
-        self.evict();
-    }
-
-    /// Changes the value at `key` in place. `change` returns the entry's new
-    /// weight. The entry becomes the most recently used one, and older entries
-    /// go as for an insert. Returns false when `key` holds nothing.
-    pub(super) fn modify(&mut self, key: &str, change: impl FnOnce(&mut V) -> usize) -> bool {
-        let Some(slot) = self.touch(key) else {
-            return false;
+        let slot = Slot {
+            value,
+            weight,
+            used: self.clock,
         };
-        let weight = change(&mut slot.value);
-        let before = slot.weight;
-        slot.weight = weight;
-        self.weight = self.weight - before + weight;
+        if let Some(index) = &mut self.snapshots {
+            index.insert(&slot);
+        }
+        self.slots.insert(key, slot);
         self.evict();
-        true
     }
 
-    /// Drops the least recently used entries until the total fits, or one
-    /// entry is left.
+    /// Changes the value in place and counts the change as a use.
+    /// `change` returns the new weight.
+    pub(super) fn modify(&mut self, key: &str, change: impl FnOnce(&mut V) -> usize) -> bool {
+        let changed = self.touch(key, |slot| slot.weight = change(&mut slot.value));
+        self.evict();
+        changed.is_some()
+    }
+
     fn evict(&mut self) {
-        while self.weight > self.limit && self.order.len() > 1 {
-            let (_, oldest) = self.order.pop_first().expect("more than one key is held");
-            let slot = self.slots.remove(&oldest).expect("every key has a slot");
-            self.weight -= slot.weight;
+        while let Some(used) = self.snapshots.as_ref().and_then(Snapshots::expired) {
+            self.remove_tick(used);
+        }
+
+        let exempt = self
+            .snapshots
+            .as_ref()
+            .and_then(|s| s.by_weight.last().copied());
+        let exempt_weight = exempt.map_or(0, |(weight, _)| weight);
+        while self.weight - exempt_weight > self.limit && self.order.len() > 1 {
+            let used = self
+                .order
+                .keys()
+                .copied()
+                .find(|&tick| exempt.is_none_or(|(_, protected)| tick != protected))
+                .expect("at most one exempt entry");
+            self.remove_tick(used);
         }
     }
 
+    fn remove_tick(&mut self, used: u64) {
+        let key = self.order.remove(&used).expect("every tick has a key");
+        let slot = self.slots.remove(&key).expect("every key has a slot");
+        if let Some(index) = &mut self.snapshots {
+            index.remove(&slot);
+        }
+        self.weight -= slot.weight;
+    }
+
     pub(super) fn remove(&mut self, key: &str) {
-        if let Some(slot) = self.slots.remove(key) {
-            self.order.remove(&slot.used);
-            self.weight -= slot.weight;
+        if let Some(slot) = self.slots.get(key) {
+            self.remove_tick(slot.used);
         }
     }
 
