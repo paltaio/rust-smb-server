@@ -118,7 +118,9 @@ A file is uploaded `upload_delay` after its last modification, whether open or c
 
 The list also includes recovered files waiting for disk space and deletes whose records could not be saved. The backend keeps retrying both while it runs.
 
-Files moved to `conflicts` and objects the store refuses to delete after a file is removed cause `sync()` to fail without appearing in `failures()`.
+If the bucket object changes or disappears and the backend moves the file to `conflicts`, a `sync()` call waiting for that upload fails. It also fails if the store refuses to delete an object after its file is removed. Neither error appears in `failures()`.
+
+When `build()` moves an unreadable cache file or delete marker to `conflicts`, it logs the error. That error does not cause `sync()` to fail.
 
 Dropping the last clone of the backend stops background uploads. Call `sync()` after `serve()` returns, even if `serve()` failed:
 
