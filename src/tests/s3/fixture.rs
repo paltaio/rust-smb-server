@@ -45,6 +45,14 @@ impl TestBucket {
         }
     }
 
+    pub(crate) async fn contains_key(&self, key: &str) -> bool {
+        match self.client.head_object(key, foreground()).await {
+            Ok(_) => true,
+            Err(e) if e.is_no_such_key() => false,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
     /// A client for this bucket that connects to `addr`, with `adjust` applied
     /// to its settings.
     pub(super) fn client_at(

@@ -57,10 +57,10 @@ pub(super) fn copies(rig: &Rig) -> usize {
 
 /// The bytes of the object `key` in the bucket, if it is there.
 pub(super) async fn remote(rig: &Rig, key: &str) -> Option<Vec<u8>> {
-    match rig.store().head_object(key, foreground()).await {
-        Ok(_) => Some(stored(rig, key).await.0),
-        Err(e) if e.is_no_such_key() => None,
-        Err(e) => panic!("{e}"),
+    if rig.bucket.contains_key(key).await {
+        Some(stored(rig, key).await.0)
+    } else {
+        None
     }
 }
 
@@ -91,7 +91,7 @@ pub(super) async fn make_unrecorded(rig: &mut Rig, name: &str, data: &[u8]) {
 /// file system that ignores case does.
 pub(super) async fn folds_case(rig: &Rig) -> bool {
     put(rig.store(), "Mixed.case", b"x").await;
-    remote(rig, "mixed.case").await.is_some()
+    rig.bucket.contains_key("mixed.case").await
 }
 
 pub(super) async fn exists(rig: &mut Rig, name: &str) -> bool {

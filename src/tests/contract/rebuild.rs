@@ -157,10 +157,8 @@ async fn a_full_block_write_keeps_case_twins_independent() {
     put(&layer, "README", &upper).await;
     store.hold_uploads(false);
     sync(&store).await.unwrap();
-    // Some gateways store keys on a case-insensitive filesystem.
-    #[cfg(any(windows, target_os = "macos"))]
-    if let Ok((alias, _)) = store.open(&path("readme"), Default::default()).await {
-        alias.close().await.unwrap();
+    // A cached listing can hide that the gateway treats both spellings as one key.
+    if bucket.contains_key("readme").await {
         drop((layer, store));
         worker_ended(exited).await;
         return;
