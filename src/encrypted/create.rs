@@ -120,6 +120,9 @@ impl<B: ShareBackend> EncryptedBackend<B> {
                 stored: stored.entry.clone(),
                 directory: handle.node.is_directory(),
             };
+            if listed && entry.directory {
+                self.invalidate(&path_key(&at, NameMatch::Exact));
+            }
             self.shared.names.patch(lock, None, Some(entry));
         } else if listed {
             self.invalidate(lock.key());

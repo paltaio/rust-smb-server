@@ -42,8 +42,8 @@ impl<B: ShareBackend> EncryptedHandle<B> {
     /// Lists the whole directory and keeps the entries whose names match
     /// `pattern`. Two stored names for one name leave the canonical one, else
     /// the smaller. With case-insensitive names, the names go to the name
-    /// cache when no change was counted since the listing began and every
-    /// side object was read.
+    /// cache when the node still names this directory, no change was counted
+    /// since the listing began and every side object was read.
     ///
     /// A directory that has moved by the time the names are decoded is listed
     /// again at its new path, and the first listing is kept by nobody. If it
@@ -75,7 +75,8 @@ impl<B: ShareBackend> EncryptedHandle<B> {
             if now == dir {
                 if shared.settings.case_insensitive {
                     let entries = decoded.iter().map(|decoded| decoded.entry.clone());
-                    shared.keep_names(&lock, began, Hold::Nothing, listing.complete, entries);
+                    let hold = Hold::Handle(&self.node, &dir);
+                    shared.keep_names(&lock, began, hold, listing.complete, entries);
                 }
                 break decoded;
             }
@@ -124,7 +125,7 @@ impl<B: ShareBackend> EncryptedHandle<B> {
         let mut found = self.list_stored(at, &form.entry).await?;
         if found.is_none() && self.shared.settings.case_insensitive {
             let variant = {
-                let Some(names) = layer.names_of(dir, Hold::Nothing).await? else {
+                let Some(names) = layer.names_of(dir, Hold::Handle(&self.node, dir)).await? else {
                     return Ok(Vec::new());
                 };
                 names.entry(name, &form.entry)
@@ -337,7 +338,7 @@ mod tests {
     use super::super::node::{Found, Origin};
     use super::super::testing::{
         Hiding, PRIVATE_WORD, Script, change, drop_at, fail_open_of, injected, key_schedule, layer,
-        names, names_over, names_settings, names_with, open, open_dir, open_file,
+        names, names_over, names_settings, names_with, open, open_dir, open_dir_as, open_file,
         other_key_schedule, parked, read_all, renamed, sealed_invalid_names, seed_dir, seed_file,
         seed_hidden_names, seed_orphan, stored_at, stored_bytes, stored_form, stored_name, summary,
     };
@@ -347,7 +348,7 @@ mod tests {
     use crate::error::SmbError;
     use crate::tests::faulty::Faulty;
     use crate::tests::file_ids::FileIds;
-    use crate::tests::gated::Gated;
+    use crate::tests::gated::{Gated, Op};
     use crate::tests::logs::Logs;
     use crate::tests::memfs::MemFsBackend;
     use crate::tests::recorder::Recorder;
@@ -888,12 +889,89 @@ mod tests {
 
     // Keeping the names
 
-    /// Lists the root in a task, which parks at the gate.
+    #[tokio::test]
+    async fn detached_listing_does_not_poison_name_cache() {
+        let (files, layer) = layer().await;
+        seed_dir(&files, "Docs");
+        let old = open_dir(&layer, "Docs").await;
+        layer.unlink(&path("Docs")).await.unwrap();
+        assert!(old.node().is_detached());
+
+        let key = stored_at("Docs");
+        assert!(listed(&old, None).await.is_empty());
+        assert!(
+            layer.shared.names.fresh(&key).is_none(),
+            "unlinked directory"
+        );
+
+        let (new, _) = open_dir_as(&layer, "Docs", OpenIntent::Create).await;
+        seed_file(&files, "Docs\\New.txt", b"");
+        assert!(listed(&old, Some("missing")).await.is_empty());
+        assert!(layer.shared.names.fresh(&key).is_none(), "literal lookup");
+        assert_eq!(listed(&new, Some("new.txt")).await, ["New.txt"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detached_listing_does_not_poison_name_cache_after_clone_replaces_directory() {
+        let files = MemFsBackend::new();
+        let layer = names_over(Gated::new(files.clone())).await;
+        let other = layer.clone();
+        seed_file(&files, "Docs\\Old.txt", b"");
+        seed_file(&files, "Next\\New.txt", b"");
+        let old = Arc::new(open_dir(&layer, "Docs").await);
+        let key = stored_at("Docs");
+        let gate = layer.shared.inner.arm_after_at(Op::ListDir, &key);
+        let listing = list_in_task(&old);
+        gate.reached().await;
+
+        // The outside move and the rename into Docs leave its change count untouched.
+        files
+            .rename(&path(&key), &path(&stored_at("Away")), false)
+            .await
+            .unwrap();
+        other
+            .rename(&path("Next"), &path("Docs"), false)
+            .await
+            .unwrap();
+        assert!(old.node().is_detached());
+        let new = open_dir(&other, "Docs").await;
+        assert_eq!(listed(&new, None).await, ["New.txt"]);
+        let replacement = layer.shared.names.fresh(&key).unwrap();
+        gate.release();
+
+        assert_eq!(names(&listing.await.unwrap().unwrap()), ["Old.txt"]);
+        assert_eq!(listed(&new, Some("new.txt")).await, ["New.txt"]);
+        let kept = layer.shared.names.fresh(&key).unwrap();
+        assert!(Arc::ptr_eq(&kept, &replacement));
+    }
+
+    #[tokio::test]
+    async fn detached_listing_does_not_poison_name_cache_with_a_new_file_id() {
+        let files = MemFsBackend::new();
+        let layer = names_over(FileIds::new(files.clone())).await;
+        seed_file(&files, "Docs\\Old.txt", b"");
+        let old = open_dir(&layer, "Docs").await;
+        assert_eq!(listed(&old, None).await, ["Old.txt"]);
+
+        let key = stored_at("Docs");
+        files
+            .rename(&path(&key), &path(&stored_at("Away")), false)
+            .await
+            .unwrap();
+        let (new, _) = open_dir_as(&layer, "Docs", OpenIntent::Create).await;
+        assert!(layer.shared.names.fresh(&key).is_none());
+        assert!(listed(&old, None).await.is_empty());
+        assert!(layer.shared.names.fresh(&key).is_none());
+        assert!(old.node().is_detached());
+        assert!(!new.node().is_detached());
+    }
+
+    /// Lists the directory in a task, which parks at the gate.
     fn list_in_task(
-        root: &Arc<EncryptedHandle<Gated<MemFsBackend>>>,
+        dir: &Arc<EncryptedHandle<Gated<MemFsBackend>>>,
     ) -> JoinHandle<SmbResult<Vec<DirEntry>>> {
-        let root = Arc::clone(root);
-        tokio::spawn(async move { root.list_dir(None).await })
+        let dir = Arc::clone(dir);
+        tokio::spawn(async move { dir.list_dir(None).await })
     }
 
     #[tokio::test]

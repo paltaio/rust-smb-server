@@ -12,7 +12,7 @@ use super::cache::{Entry, Snapshot};
 use super::inner::{close_after_reading, is_missing, read_side_object};
 use super::locks::DirLock;
 use super::names::{StoredKind, classify, decode_long, decode_short, side_object_name};
-use super::node::{NameMatch, path_key};
+use super::node::{NameMatch, Node, path_key};
 use crate::backend::{DirEntry, FileInfo, OpenOptions, ShareBackend};
 use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
@@ -84,8 +84,8 @@ impl<B> Shared<B> {
 }
 
 /// What the caller of a listing holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Hold {
+#[derive(Clone, Copy)]
+pub(super) enum Hold<'a> {
     /// The lock of the directory, or the tree lock exclusively. Nothing
     /// changes the names of the directory meanwhile, so the listing is kept
     /// as it is.
@@ -93,6 +93,8 @@ pub(super) enum Hold {
     /// Neither. The listing is kept only if the names of the directory did
     /// not change while it was read.
     Nothing,
+    /// An open directory whose path can move or pass to another node.
+    Handle(&'a Node, &'a SmbPath),
 }
 
 /// The time and the count of changes of a directory when a listing of it
@@ -114,16 +116,13 @@ impl Began {
 }
 
 impl<B> Shared<B> {
-    /// The snapshot of `entries`, the names of the directory of `lock` as a
-    /// listing that `began` read them. The name cache keeps it, unless an
-    /// entry was left out for want of its side object (`complete` is false),
-    /// or `hold` is `Nothing` and a change was counted since the listing
-    /// began.
+    /// Returns the listing to its caller even when it is incomplete or the
+    /// directory has changed and the cache cannot keep it.
     pub(super) fn keep_names(
         &self,
         lock: &DirLock,
         began: Began,
-        hold: Hold,
+        hold: Hold<'_>,
         complete: bool,
         entries: impl Iterator<Item = Entry>,
     ) -> Arc<Snapshot> {
@@ -131,7 +130,12 @@ impl<B> Shared<B> {
         if complete {
             let key = lock.key().to_string();
             self.names.install_if(key, Arc::clone(&names), || {
-                hold == Hold::Lock || lock.changes() == began.changes
+                match hold {
+                    Hold::Lock => return true,
+                    Hold::Handle(node, dir) if !node.is_attached_at(dir) => return false,
+                    _ => {}
+                }
+                lock.changes() == began.changes
             });
         }
         names
@@ -206,7 +210,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     pub(super) async fn names_of(
         &self,
         dir: &SmbPath,
-        hold: Hold,
+        hold: Hold<'_>,
     ) -> SmbResult<Option<Arc<Snapshot>>> {
         Ok(self
             .lookup_names(dir, hold)
@@ -215,7 +219,11 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     }
 
     /// `names_of`, with whether this call built the names.
-    pub(super) async fn lookup_names(&self, dir: &SmbPath, hold: Hold) -> SmbResult<Option<Names>> {
+    pub(super) async fn lookup_names(
+        &self,
+        dir: &SmbPath,
+        hold: Hold<'_>,
+    ) -> SmbResult<Option<Names>> {
         let key = path_key(dir, NameMatch::Exact);
         if let Some(snapshot) = self.shared.names.fresh(&key) {
             return Ok(Some(Names {
@@ -378,7 +386,7 @@ mod tests {
     /// listing, until the gate is released.
     fn build(
         layer: &GatedLayer,
-        hold: Hold,
+        hold: Hold<'static>,
     ) -> tokio::task::JoinHandle<SmbResult<Option<Arc<Snapshot>>>> {
         let layer = layer.clone();
         tokio::spawn(async move { layer.names_of(&root(), hold).await })

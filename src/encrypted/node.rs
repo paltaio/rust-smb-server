@@ -143,6 +143,17 @@ impl NodeTable {
     /// one. A create takes the key over from a node that is already there. So
     /// does a directory where a file was, or a file where a directory was.
     pub(super) fn attach(self: &Arc<Self>, found: &Found<'_>) -> Arc<Node> {
+        // A directory recreated after an outside move can have a new file
+        // id. Replacing the entry at that id misses the old directory.
+        if found.directory && found.origin == Origin::Created && found.file_index != 0 {
+            for node in self.live() {
+                if node.is_directory()
+                    && same_path(&node.path(), found.path, found.names.is_exact())
+                {
+                    node.detach();
+                }
+            }
+        }
         let key = NodeKey::new(found.file_index, found.path, found.names);
         let (node, replaced) = {
             let mut entries = lock(&self.entries);
@@ -155,14 +166,16 @@ impl NodeTable {
                 }
                 replaced => {
                     let node = Arc::new(Node::new(self, found));
+                    if let Some(old) = &replaced {
+                        old.detached.store(true, Ordering::Release);
+                    }
                     entries.insert(key, Arc::downgrade(&node));
                     (node, replaced)
                 }
             }
         };
-        if let Some(replaced) = replaced {
-            replaced.detached.store(true, Ordering::Release);
-        }
+        // Dropping the last reference takes the table lock again.
+        drop(replaced);
         node
     }
 
@@ -313,8 +326,11 @@ impl Node {
         }
     }
 
+    pub(super) fn is_attached_at(&self, path: &SmbPath) -> bool {
+        *lock(&self.path) == *path && !self.is_detached()
+    }
+
     /// The node left the table, because its file was unlinked or replaced.
-    #[cfg(test)]
     pub(super) fn is_detached(&self) -> bool {
         self.detached.load(Ordering::Acquire)
     }
