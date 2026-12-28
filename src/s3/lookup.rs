@@ -166,15 +166,6 @@ impl Shared {
         }
     }
 
-    /// A hold on the entry of the overlay that `path` names: one that holds
-    /// changes, else one for what the bucket has there.
-    pub(super) async fn locate(self: &Arc<Self>, path: &SmbPath, retry: &Retry) -> SmbResult<Held> {
-        match self.locate_name(path, None, retry).await? {
-            Located::Present(held, _) => Ok(held),
-            Located::Missing(_, _) => Err(SmbError::NotFound),
-        }
-    }
-
     pub(super) async fn locate_name(
         self: &Arc<Self>,
         path: &SmbPath,
