@@ -66,9 +66,13 @@ pub(super) async fn remote(rig: &Rig, key: &str) -> Option<Vec<u8>> {
 
 /// Makes the file `name` through the share with `data`, and closes it.
 pub(super) async fn make(rig: &mut Rig, name: &str, data: &[u8]) {
-    let file = rig.smb.create(name, create_file()).await.unwrap();
-    fill(&mut rig.smb, file.id, data).await;
-    rig.smb.close(file.id).await;
+    write_file(&mut rig.smb, name, data).await;
+}
+
+async fn write_file(smb: &mut Smb, name: &str, data: &[u8]) {
+    let file = smb.create(name, create_file()).await.unwrap();
+    fill(smb, file.id, data).await;
+    smb.close(file.id).await;
 }
 
 /// [`make`] for a file that has no record afterwards: the save at its close
@@ -480,19 +484,199 @@ async fn a_file_marked_for_deletion_through_the_share_is_deleted_when_it_closes(
     assert_eq!(remote(&rig, "gone.txt").await, None);
 }
 
+async fn stale_renames(a: &mut Smb, b: &mut Smb, raw: &mut Smb) -> Vec<(String, Vec<u8>)> {
+    let (file, target, dir) = ("f".repeat(200), "t".repeat(200), "d".repeat(200));
+    write_file(b, &file, b"original").await;
+    write_file(b, &target, b"target").await;
+    let made = b.create(&dir, create_dir()).await.unwrap();
+    b.close(made.id).await;
+    let mut stale = Vec::new();
+    for (name, spec, moved) in [(&file, Spec::FILE, "saved"), (&dir, Spec::DIR, "saved-dir")] {
+        let spec = spec.access(READ | DELETE);
+        stale.push(a.create(name, spec).await.unwrap().id);
+        let source = b.create(name, spec).await.unwrap();
+        assert_eq!(b.rename(source.id, moved).await, 0);
+        b.close(source.id).await;
+    }
+    write_file(b, &file, b"replacement").await;
+    let made = b.create(&dir, create_dir()).await.unwrap();
+    b.close(made.id).await;
+    write_file(b, &format!("{dir}\\child"), b"child").await;
+
+    let root = raw.open_dir("").await.unwrap();
+    let mut sides = Vec::new();
+    for entry in raw.list(root.id, "*").await {
+        if entry.name.ends_with(".n") {
+            sides.push((entry.name.clone(), raw.contents(&entry.name, 512).await));
+        }
+    }
+    raw.close(root.id).await;
+    assert_eq!(
+        [
+            a.rename(stale[0], &file).await,
+            a.rename_with(stale[0], &target, true).await,
+            a.rename(stale[1], "wrong-dir").await,
+        ],
+        [STATUS_OBJECT_NAME_NOT_FOUND; 3]
+    );
+    a.close_all().await;
+    sides
+}
+
+async fn check_replacements(smb: &mut Smb) {
+    assert_eq!(smb.contents("saved", 32).await, b"original");
+    assert_eq!(smb.contents(&"f".repeat(200), 32).await, b"replacement");
+    assert_eq!(smb.contents(&"t".repeat(200), 32).await, b"target");
+    let child = format!("{}\\child", "d".repeat(200));
+    assert_eq!(smb.contents(&child, 32).await, b"child");
+    assert!(smb.open_dir("saved-dir").await.is_ok());
+    assert_eq!(
+        smb.open_dir("wrong-dir").await.err(),
+        Some(STATUS_OBJECT_NAME_NOT_FOUND)
+    );
+}
+
+#[tokio::test]
+async fn stale_rename_preserves_another_shares_replacements() {
+    let mut rig = Rig::writable_with(held).await;
+    {
+        let mut a = Smb::new(rig.backend.clone()).await;
+        let mut b = Smb::new(rig.backend.clone()).await;
+        stale_renames(&mut a, &mut b, &mut rig.smb).await;
+    }
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    check_replacements(&mut rig.restart().await.smb).await;
+}
+
+#[cfg(feature = "encryption")]
+async fn stale_encrypted_rename(encrypt_names: bool) {
+    use crate::encrypted::testing::{clear_over, names_over};
+
+    let configure = |builder| held(builder).case_insensitive(!encrypt_names);
+    let mut rig = Rig::writable_with(configure).await;
+    let layer = async |inner| {
+        if encrypt_names {
+            names_over(inner).await
+        } else {
+            clear_over(inner).await
+        }
+    };
+    let sides = {
+        let backend = layer(rig.backend.clone()).await;
+        let mut a = Smb::over(backend.clone(), rig.backend.saves()).await;
+        let mut b = Smb::over(backend, rig.backend.saves()).await;
+        stale_renames(&mut a, &mut b, &mut rig.smb).await
+    };
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    let mut rig = rig.restart_with(configure).await;
+    assert_eq!(sides.len(), if encrypt_names { 3 } else { 0 });
+    for (name, data) in sides {
+        assert_eq!(rig.smb.contents(&name, 512).await, data);
+    }
+    let backend = layer(rig.backend.clone()).await;
+    let mut share = Smb::over(backend, rig.backend.saves()).await;
+    check_replacements(&mut share).await;
+}
+
+#[cfg(feature = "encryption")]
+#[tokio::test]
+async fn stale_rename_preserves_replacements_with_plaintext_names() {
+    stale_encrypted_rename(false).await;
+}
+
+#[cfg(feature = "encryption")]
+#[tokio::test]
+async fn stale_rename_preserves_replacements_and_their_long_names() {
+    stale_encrypted_rename(true).await;
+}
+
+#[tokio::test]
+async fn rename_keeps_the_open_path_of_a_case_twin() {
+    let mut rig = Rig::writable_with(held).await;
+    if folds_case(&rig).await {
+        return;
+    }
+    assert!(!rig.backend.capabilities().case_sensitive);
+    put(rig.store(), "README", "upper").await;
+    put(rig.store(), "readme", "lower").await;
+    let spec = Spec::FILE.access(READ | DELETE);
+    let upper = rig.smb.create("README", spec).await.unwrap();
+    let lower = rig.smb.create("readme", spec).await.unwrap();
+    assert_eq!(rig.smb.rename(upper.id, "OTHER").await, 0);
+    let share = rig.smb.state.find_share("home").await.unwrap();
+    assert!(share.files.path_is_open(&path("readme"), true));
+    assert_eq!(rig.smb.rename(lower.id, "lower").await, 0);
+    rig.smb.close_all().await;
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(remote(&rig, "OTHER").await.unwrap(), b"upper");
+    assert_eq!(remote(&rig, "lower").await.unwrap(), b"lower");
+}
+
+#[tokio::test]
+async fn rename_keeps_the_open_path_and_delete_mark_of_a_displaced_file() {
+    let mut rig = Rig::writable_with(held).await;
+    let mut other = Smb::new(rig.backend.clone()).await;
+    let spec = Spec::FILE.access(READ | DELETE);
+    write_file(&mut other, "file", b"original").await;
+    let stale = rig.smb.create("file", spec).await.unwrap();
+    let source = other.create("file", spec).await.unwrap();
+    assert_eq!(other.rename(source.id, "saved").await, 0);
+    other.close(source.id).await;
+    write_file(&mut other, "file", b"replacement").await;
+    let current = rig.smb.create("file", spec).await.unwrap();
+    assert_eq!(rig.smb.set_delete(stale.id).await, 0);
+    assert_eq!(rig.smb.rename(current.id, "new").await, 0);
+    let share = rig.smb.state.find_share("home").await.unwrap();
+    assert!(share.files.path_is_open(&path("file"), true));
+    let marked = |name| {
+        share
+            .files
+            .delete_pending_at(&crate::files::LinkPath::from(&path(name)))
+    };
+    assert!(marked("file"));
+    assert!(!marked("new"));
+    rig.smb.close_all().await;
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(remote(&rig, "new").await.unwrap(), b"replacement");
+    assert_eq!(remote(&rig, "saved").await.unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn rename_rechecks_the_source_after_target_lookup() {
+    for directory in [false, true] {
+        let rig = Rig::writable_with(held).await;
+        let key = if directory { "from/child" } else { "from" };
+        put(rig.store(), key, "original").await;
+        let (ready, resume) = rig.backend.pause_after_target();
+        let (from, to, moved) = (path("from"), path("to"), path("moved"));
+        let (result, ()) = tokio::join!(rig.backend.rename(&from, &to, false), async {
+            tokio::time::timeout(Duration::from_secs(5), ready.notified())
+                .await
+                .unwrap();
+            rig.backend.rename(&from, &moved, false).await.unwrap();
+            resume.notify_one();
+        });
+        assert!(matches!(result, Err(SmbError::NotFound)), "{result:?}");
+        rig.backend.hold_uploads(false);
+        sync(&rig.backend).await.unwrap();
+        let key = if directory { "moved/child" } else { "moved" };
+        assert_eq!(remote(&rig, key).await.unwrap(), b"original");
+    }
+}
+
 async fn replace_from_another_share(a: &mut Smb, b: &mut Smb, name: &str) {
-    let file = b.create(name, create_file()).await.unwrap();
-    fill(b, file.id, b"original").await;
-    b.close(file.id).await;
+    write_file(b, name, b"original").await;
     let spec = Spec::FILE.access(READ | DELETE);
     let marked = a.create(name, spec).await.unwrap();
     assert_eq!(a.set_delete(marked.id).await, 0);
     let source = b.create(name, spec).await.unwrap();
     assert_eq!(b.rename(source.id, "moved").await, 0);
     b.close(source.id).await;
-    let replacement = b.create(name, create_file()).await.unwrap();
-    fill(b, replacement.id, b"replacement").await;
-    b.close(replacement.id).await;
+    write_file(b, name, b"replacement").await;
     a.close(marked.id).await;
 }
 

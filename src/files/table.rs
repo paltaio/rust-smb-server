@@ -50,7 +50,7 @@ const SHARED_ACCESS: u32 = READ_ACCESS | WRITE_ACCESS | DELETE;
 
 /// A persistent file ID, a live entry held through close, or the path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum FileKey {
+pub(crate) enum FileKey {
     Index(u64),
     Live(u64),
     Path(String),
@@ -1777,7 +1777,7 @@ impl FileTable {
         &self,
         from: &LinkPath,
         to: &LinkPath,
-        index: u64,
+        source: FileKey,
         directory: bool,
         case_sensitive: bool,
     ) -> Vec<(SmbPath, SmbPath)> {
@@ -1791,7 +1791,7 @@ impl FileTable {
             from,
             to,
             dir_index: if directory && from.symlink_index.is_none() {
-                index
+                source.file_index()
             } else {
                 0
             },
@@ -1812,9 +1812,8 @@ impl FileTable {
         let mut counts = HashMap::new();
         for node in files.nodes.values() {
             let mut state = node.state();
-            let same_file = index == 0
-                || state.key == FileKey::Index(index)
-                || (directory && matches!(state.key, FileKey::Path(_)));
+            let same_file = state.key == source
+                || (directory && matches!(state.key, FileKey::Path(_) | FileKey::Live(_)));
             let watch = directory && state.is_directory;
             let mut moved_open = false;
             for entry in &mut state.opens {
@@ -2340,6 +2339,14 @@ impl FileRef {
     /// The file id the backend reported for the file, `0` if none.
     pub(crate) fn file_index(&self) -> u64 {
         self.node.state().key.file_index()
+    }
+
+    pub(crate) fn live_index(&self) -> Option<u64> {
+        self.node.identity.as_ref().map(|id| id.index)
+    }
+
+    pub(crate) fn key(&self) -> FileKey {
+        self.node.state().key.clone()
     }
 
     pub(crate) fn identity_unconfirmed(&self) -> bool {
@@ -3433,8 +3440,13 @@ mod tests {
                 .0;
             assert!(!replacement.delete_pending());
             assert!(replacement.release(false).is_none());
-            s.files
-                .rename_paths(&link("dir"), &link("moved"), 0, true, true);
+            s.files.rename_paths(
+                &link("dir"),
+                &link("moved"),
+                FileKey::Path("dir".into()),
+                true,
+                true,
+            );
             assert_eq!(
                 pending.link_target(),
                 Some((p("moved\\link"), 200, true, vec![]))
@@ -3458,7 +3470,7 @@ mod tests {
         };
         let source = register(100, &from);
         let pending = register(200, &to).release(true).unwrap();
-        s.files.rename_paths(&from, &to, 10, false, true);
+        s.files.rename_paths(&from, &to, source.key(), false, true);
         assert!(pending.link_target().is_none());
         drop(pending);
         assert!(source.delete_pending());
@@ -3485,12 +3497,12 @@ mod tests {
         let source = register(&a);
         let sibling = register(&b);
         source.set_delete_pending(true);
-        s.files.rename_paths(&a, &moved, 10, false, false);
+        s.files.rename_paths(&a, &moved, source.key(), false, false);
         assert!(!s.files.delete_pending_at(&a));
         assert!(s.files.delete_pending_at(&moved));
         assert!(!sibling.delete_pending());
         let closing = sibling.release(true).unwrap();
-        s.files.rename_paths(&moved, &b, 10, false, false);
+        s.files.rename_paths(&moved, &b, source.key(), false, false);
         assert!(closing.link_target().is_none());
         drop(closing);
         assert!(source.delete_pending());
@@ -3576,8 +3588,13 @@ mod tests {
         let target = open(&s, "target", DELETE, ALL).unwrap();
         let _rename = s.files.rename_lock().await;
         let pending = target.release(true).unwrap();
-        s.files
-            .rename_paths(&link("source"), &link("target"), 0, false, false);
+        s.files.rename_paths(
+            &link("source"),
+            &link("target"),
+            FileKey::Index(7),
+            false,
+            false,
+        );
         drop(pending);
         assert!(source.delete_pending());
         let last = source.release(false).expect("last close owns the removal");
@@ -3593,8 +3610,13 @@ mod tests {
         let target = open(&s, "target", DELETE, ALL).unwrap();
         let guard = s.files.rename_lock().await;
         let pending = target.release(true).unwrap();
-        s.files
-            .rename_paths(&link("source"), &link("target"), 0, false, false);
+        s.files.rename_paths(
+            &link("source"),
+            &link("target"),
+            FileKey::Index(7),
+            false,
+            false,
+        );
         source.set_delete_pending(false);
         assert!(!source.delete_pending());
         drop(guard);
@@ -3614,7 +3636,7 @@ mod tests {
         let guard = s.files.rename_lock().await;
         source.set_delete_pending(true);
         s.files
-            .rename_paths(&link("a"), &link("b"), 0, false, false);
+            .rename_paths(&link("a"), &link("b"), FileKey::Index(7), false, false);
         drop(guard);
         assert!(target.release(false).is_none());
         source.release(false).unwrap().run().await;
@@ -3632,7 +3654,7 @@ mod tests {
         let first = target.release(true).unwrap();
         let second = source.release(true).unwrap();
         s.files
-            .rename_paths(&link("a"), &link("b"), 0, false, false);
+            .rename_paths(&link("a"), &link("b"), FileKey::Index(7), false, false);
         drop(guard);
         let (owner, superseded) = if first.link_target().is_some() {
             (first, second)
@@ -3665,7 +3687,13 @@ mod tests {
         };
         let child = pending(via, 7);
         let other = pending(direct, 8);
-        s.files.rename_paths(&from, &link("moved"), 0, true, true);
+        s.files.rename_paths(
+            &from,
+            &link("moved"),
+            FileKey::Path("dir\\link".into()),
+            true,
+            true,
+        );
         assert_eq!(
             child.link_target(),
             Some((p("moved\\f"), 7, false, vec![2]))
@@ -3725,9 +3753,15 @@ mod tests {
         let pending = stream.release(true).unwrap();
         let mut to = link("parent\\moved");
         to.ancestors = vec![9];
-        s.files.rename_paths(&link("dir"), &to, 2, true, true);
         s.files
-            .rename_paths(&link("parent"), &link("other"), 9, true, true);
+            .rename_paths(&link("dir"), &to, FileKey::Index(2), true, true);
+        s.files.rename_paths(
+            &link("parent"),
+            &link("other"),
+            FileKey::Index(9),
+            true,
+            true,
+        );
         let moved = p("other\\moved\\sub\\file");
         assert_eq!(
             pending.stream_target(&"s".parse().unwrap()),
@@ -3757,7 +3791,13 @@ mod tests {
         let (stream, _) = FileRef::register(&s, &info(7), &p("d\\b"), request).unwrap();
         let guard = s.files.rename_lock().await;
         let pending = stream.release(true).unwrap();
-        s.files.rename_paths(&link("d"), &link("e"), 0, true, false);
+        s.files.rename_paths(
+            &link("d"),
+            &link("e"),
+            FileKey::Path("d".into()),
+            true,
+            false,
+        );
         drop(guard);
         pending.run().await;
         assert!(files.stream_names("e\\b").is_empty());
@@ -3775,7 +3815,13 @@ mod tests {
         let second = b.release(true).unwrap();
         assert!(s.files.delete_pending_at(&link("d\\a")));
         assert!(s.files.delete_pending_at(&link("d\\b")));
-        s.files.rename_paths(&link("d"), &link("e"), 0, true, false);
+        s.files.rename_paths(
+            &link("d"),
+            &link("e"),
+            FileKey::Path("d".into()),
+            true,
+            false,
+        );
         drop(first);
         assert!(!s.files.delete_pending_at(&link("e\\a")));
         assert!(s.files.delete_pending_at(&link("E\\B")));
@@ -3922,6 +3968,41 @@ mod tests {
     }
 
     #[test]
+    fn live_directory_rename_rebases_open_children_and_delete_marks() {
+        let s = share();
+        let register = |name, index, directory| {
+            let mut entry = info(0);
+            entry.is_directory = directory;
+            let identity = OpenIdentity {
+                index,
+                _hold: Box::new(()),
+            };
+            FileRef::register_with_claim(
+                &s,
+                &entry,
+                link(name),
+                OpenRequest::default(),
+                None,
+                Some(identity),
+            )
+            .unwrap()
+            .0
+        };
+        let dir = register("dir", 1, true);
+        let child = register("dir\\child", 2, false);
+        child.set_delete_pending(true);
+        s.files
+            .rename_paths(&dir.link(), &link("moved"), dir.key(), true, false);
+        assert_eq!(dir.path(), p("moved"));
+        assert_eq!(child.path(), p("moved\\child"));
+        let pending = child.release(false).unwrap();
+        assert_eq!(
+            pending.link_target(),
+            Some((p("moved\\child"), 2, false, vec![]))
+        );
+    }
+
+    #[test]
     fn renames_move_names_and_path_keys() {
         let s = share();
         let a = FileRef::register(
@@ -3936,7 +4017,13 @@ mod tests {
         )
         .unwrap()
         .0;
-        s.files.rename_paths(&link("d"), &link("e"), 0, true, false);
+        s.files.rename_paths(
+            &link("d"),
+            &link("e"),
+            FileKey::Path("d".into()),
+            true,
+            false,
+        );
         assert!(s.files.path_is_open(&p("E\\F"), false));
         assert!(!s.files.path_is_open(&p("d\\f"), false));
         let conflict = FileRef::register(

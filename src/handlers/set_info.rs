@@ -627,7 +627,11 @@ async fn prepare_rename<'a>(
     }
     // FAT can change the ID on rename. Check the live handle once, then
     // keep that ID across retries. A symlink handle describes its referent.
-    let from_id = match rename.expected_source_index.or(source.symlink_index) {
+    let from_id = match rename
+        .expected_source_index
+        .or(source.symlink_index)
+        .or_else(|| file.live_index())
+    {
         Some(index) => index,
         None => match handle.stat().await {
             Ok(info) if info.file_index != 0 => {
@@ -739,17 +743,17 @@ async fn commit_rename(rename: &Rename, ready: PreparedRename<'_>) -> Result<(),
     } else {
         None
     };
-    let moved = share.files.rename_paths(
-        &source,
-        refreshed.as_ref().unwrap_or(&destination),
-        source.symlink_index.unwrap_or(open_index),
-        is_directory,
-        case_sensitive,
-    );
-    for (old, new) in moved {
-        share.watches.rename(&old, &new, open_index);
-    }
     if let Some(file) = &open.file {
+        let moved = share.files.rename_paths(
+            &source,
+            refreshed.as_ref().unwrap_or(&destination),
+            file.key(),
+            is_directory,
+            case_sensitive,
+        );
+        for (old, new) in moved {
+            share.watches.rename(&old, &new, open_index);
+        }
         // A path lookup after the move could describe a host replacement.
         if outcome == RenameOutcome::Moved
             && source.symlink_index.is_none()

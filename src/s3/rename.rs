@@ -39,13 +39,19 @@ impl Shared {
         from: &SmbPath,
         to: &SmbPath,
         replace: bool,
+        expected_source_index: u64,
     ) -> SmbResult<()> {
         self.local()?;
         if from.is_root() || to.is_root() {
             return Err(SmbError::AccessDenied);
         }
         let retry = self.retry();
-        let source = self.locate(from, &retry).await?;
+        let Located::Present(source, from_key) = self.locate_name(from, None, &retry).await? else {
+            return Err(SmbError::NotFound);
+        };
+        if expected_source_index != 0 && source.entry.index != expected_source_index {
+            return Err(SmbError::NotFound);
+        }
         let parent = self.parent_dir(to, &retry).await?;
         let name = to.file_name().ok_or(SmbError::NameInvalid)?;
         let key = child_key(&parent.key, name)?;
@@ -53,13 +59,10 @@ impl Shared {
         // the directory itself, and the lookup would give the entry that
         // spelling: the name stays that of the directory.
         let fold = self.case_insensitive;
-        if source.entry.is_dir() {
-            let held_key = source.entry.state().key.clone();
-            if slot(&key, fold) == slot(&held_key, fold) {
-                self.refuse_case_duplicate(&parent.key, &held_key, &key, &retry)
-                    .await?;
-                return self.rename_dir(source, key, &retry, None).await;
-            }
+        if source.entry.is_dir() && slot(&key, fold) == slot(&from_key, fold) {
+            self.refuse_case_duplicate(&parent.key, &from_key, &key, &retry)
+                .await?;
+            return self.rename_dir(source, from_key, key, &retry, None).await;
         }
         let mut attempts = 0;
         loop {
@@ -78,12 +81,19 @@ impl Shared {
             super::jobs::pause(&self.jobs.pause_target).await;
             let check = missing.clone();
             let done = if source.entry.is_dir() {
-                self.rename_dir(source.another(), key.clone(), &retry, missing)
-                    .await
+                self.rename_dir(
+                    source.another(),
+                    from_key.clone(),
+                    key.clone(),
+                    &retry,
+                    missing,
+                )
+                .await
             } else {
                 let (shared, moving, key) = (Arc::clone(self), source.another(), key.clone());
+                let from = from_key.clone();
                 spawn_blocking(move || {
-                    rename_file(&shared, &moving, &key, target, missing.as_deref())
+                    rename_file(&shared, &moving, &from, &key, target, missing.as_deref())
                 })
                 .await
                 .map_err(|e| SmbError::Io(io::Error::other(e)))?
@@ -174,6 +184,7 @@ struct Replaced<'a> {
 fn rename_file(
     shared: &Shared,
     source: &Held,
+    from: &str,
     to: &str,
     replaced: Option<(Held, String)>,
     missing: Option<&KeyRead>,
@@ -190,6 +201,9 @@ fn rename_file(
 
     let gone = {
         let state = entry.state();
+        if state.detached || state.key != from {
+            return Err(SmbError::NotFound);
+        }
         state.editable()?;
         if state.key == to {
             return Ok(());

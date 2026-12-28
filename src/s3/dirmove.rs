@@ -301,12 +301,13 @@ impl Shared {
     pub(super) async fn rename_dir(
         self: &Arc<Self>,
         source: Held,
+        from: String,
         to: String,
         retry: &Retry,
         missing: Option<Arc<KeyRead>>,
     ) -> SmbResult<()> {
         let (shared, retry) = (Arc::clone(self), retry.clone());
-        tokio::spawn(async move { shared.move_dir(source, &to, &retry, missing).await })
+        tokio::spawn(async move { shared.move_dir(source, &from, &to, &retry, missing).await })
             .await
             .map_err(|e| SmbError::Io(io::Error::other(e)))?
     }
@@ -314,22 +315,28 @@ impl Shared {
     async fn move_dir(
         self: &Arc<Self>,
         source: Held,
+        from: &str,
         to: &str,
         retry: &Retry,
         missing: Option<Arc<KeyRead>>,
     ) -> SmbResult<()> {
-        let from = source.entry.state().key.clone();
-        if from == to {
-            return Ok(());
+        {
+            let state = source.entry.state();
+            if state.detached || state.key != from {
+                return Err(SmbError::NotFound);
+            }
+            if from == to {
+                return Ok(());
+            }
         }
         let fold = self.case_insensitive;
-        if slot(to, fold).starts_with(&slot(&dir_prefix(&from), fold)) {
+        if slot(to, fold).starts_with(&slot(&dir_prefix(from), fold)) {
             return Err(SmbError::InvalidParameter);
         }
-        let mut subtree = self.overlay.hold_below(&from)?;
+        let mut subtree = self.overlay.hold_below(from)?;
         self.await_deletes(&subtree, retry).await?;
         for _ in 0..ATTEMPTS {
-            let objects = self.list_below(&from, retry).await?;
+            let objects = self.list_below(from, retry).await?;
             let same = self.compare_spellings(&objects, retry).await?;
             #[cfg(test)]
             super::jobs::pause(&self.jobs.pause_listed).await;
@@ -344,7 +351,7 @@ impl Shared {
                 aliases,
             };
             let (shared, held) = (Arc::clone(self), source.another());
-            let (name, target) = (from.clone(), to.to_owned());
+            let (name, target) = (from.to_owned(), to.to_owned());
             let missing = missing.clone();
             let moved = spawn_blocking(move || {
                 commit_dir(
@@ -918,10 +925,9 @@ fn commit_dir(
     let locks = Entry::lock_all(&order);
     {
         let state = root.state();
-        if state.key != from {
+        if state.detached || state.key != from {
             return Err(SmbError::NotFound);
         }
-        state.attached()?;
     }
     let existing = shared.overlay.move_entries(from, held_entries)?;
     let tombs = shared.overlay.lock_tombs();
