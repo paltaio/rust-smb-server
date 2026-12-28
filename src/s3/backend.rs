@@ -728,7 +728,11 @@ impl ShareBackend for S3Backend {
     }
 
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
-        self.shared.unlink(path).await
+        self.shared.unlink(path, 0).await
+    }
+
+    async fn unlink_open(&self, path: &SmbPath, expected_index: u64) -> SmbResult<()> {
+        self.shared.unlink(path, expected_index).await
     }
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {

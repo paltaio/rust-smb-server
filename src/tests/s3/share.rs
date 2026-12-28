@@ -523,6 +523,10 @@ pub(super) struct Smb {
 impl Smb {
     pub(super) async fn new(backend: S3Backend) -> Self {
         let saves = backend.saves();
+        Self::over(backend, saves).await
+    }
+
+    pub(super) async fn over(backend: impl ShareBackend, saves: watch::Receiver<usize>) -> Self {
         let server = SmbServer::builder()
             .listen("127.0.0.1:0".parse().unwrap())
             .share(Share::new("home", backend).public())

@@ -267,6 +267,8 @@ pub struct LocalFsBackend {
     /// Runs between lookup and the operation on the entry.
     #[cfg(test)]
     after_locate: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(all(test, unix, feature = "encryption"))]
+    sync_target: Option<Arc<dyn Fn(LocalFile) -> LocalFile + Send + Sync>>,
 }
 
 impl LocalFsBackend {
@@ -329,6 +331,8 @@ impl LocalFsBackend {
             trash: Arc::new(super::windows_trash::Trash::new(root_key, case_sensitive)),
             #[cfg(test)]
             after_locate: None,
+            #[cfg(all(test, unix, feature = "encryption"))]
+            sync_target: None,
         })
     }
 
@@ -338,6 +342,15 @@ impl LocalFsBackend {
             after_locate: Some(Arc::new(f)),
             ..self
         }
+    }
+
+    #[cfg(all(test, unix, feature = "encryption"))]
+    pub(crate) fn with_sync_target(
+        mut self,
+        f: impl Fn(LocalFile) -> LocalFile + Send + Sync + 'static,
+    ) -> Self {
+        self.sync_target = Some(Arc::new(f));
+        self
     }
 
     /// Makes the backend delete as on a volume that refuses POSIX deletes.
@@ -3020,6 +3033,27 @@ impl ShareBackend for LocalFsBackend {
             return Err(SmbError::PathNotFound);
         }
         result
+    }
+
+    #[cfg(unix)]
+    async fn sync_parent(&self, path: &SmbPath) -> SmbResult<()> {
+        let located = self.locate_for_unlink(path).await?;
+        #[cfg(all(test, feature = "encryption"))]
+        let sync_target = self.sync_target.clone();
+        spawn_blocking(move || {
+            let (parent, _) = parent_and_name(&located.base, &located.rel)?;
+            let dir = dir_as_file(&parent)?;
+            #[cfg(all(test, feature = "encryption"))]
+            let dir = match sync_target {
+                Some(target) => target(dir),
+                None => dir,
+            };
+            dir.sync_all()
+        })
+        .await
+        .map_err(join_to_io)
+        .map_err(SmbError::Io)?
+        .map_err(SmbError::Io)
     }
 
     #[cfg(unix)]

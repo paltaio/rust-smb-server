@@ -12,7 +12,7 @@ use super::node::{NameMatch, Node};
 use super::size::logical_size;
 use crate::backend::{
     DirChange, DirChangeKind, DirEntry, DirWatch, FileInfo, FileTimes, Handle, OpenAction,
-    ShareBackend,
+    OpenIdentity, ShareBackend,
 };
 use crate::error::SmbResult;
 use crate::path::SmbPath;
@@ -84,6 +84,10 @@ impl<B: ShareBackend> EncryptedHandle<B> {
 
 #[async_trait]
 impl<B: ShareBackend> Handle for EncryptedHandle<B> {
+    fn open_identity(&self) -> Option<OpenIdentity> {
+        self.inner.open_identity()
+    }
+
     async fn read(&self, offset: u64, len: u32) -> SmbResult<Bytes> {
         match self.node.file() {
             Some(file) => self.read_file(file, offset, len).await,

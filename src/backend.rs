@@ -475,6 +475,12 @@ pub trait ShareBackend: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Persist the directory entry for a file whose data has been flushed.
+    #[doc(hidden)]
+    async fn sync_parent(&self, _path: &SmbPath) -> SmbResult<()> {
+        Ok(())
+    }
+
     /// Delete a file or an empty directory.
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()>;
 
@@ -754,6 +760,14 @@ pub trait ShareBackend: Send + Sync + 'static {
     }
 }
 
+/// Holds an entry in a backend that only assigns IDs while the entry is live.
+/// The file table keeps the hold through the last close and any pending unlink.
+#[doc(hidden)]
+pub struct OpenIdentity {
+    pub(crate) index: u64,
+    pub(crate) _hold: Box<dyn Send + Sync>,
+}
+
 /// A live open file or directory handle.
 ///
 /// One handle per `CREATE`. `close` runs when CLOSE arrives, and when the
@@ -763,6 +777,11 @@ pub trait ShareBackend: Send + Sync + 'static {
 /// it; see the crate docs.
 #[async_trait]
 pub trait Handle: Send + Sync {
+    #[doc(hidden)]
+    fn open_identity(&self) -> Option<OpenIdentity> {
+        None
+    }
+
     /// Read up to `len` bytes at `offset`. May return fewer.
     async fn read(&self, offset: u64, len: u32) -> SmbResult<bytes::Bytes>;
 

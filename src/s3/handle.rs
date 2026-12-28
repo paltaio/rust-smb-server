@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use crate::backend::{DirEntry, FileInfo, FileTimes, Handle};
+use crate::backend::{DirEntry, FileInfo, FileTimes, Handle, OpenIdentity};
 use crate::error::{SmbError, SmbResult};
 
 use super::backend::Shared;
@@ -78,6 +78,16 @@ impl S3Handle {
 
 #[async_trait]
 impl Handle for S3Handle {
+    fn open_identity(&self) -> Option<OpenIdentity> {
+        match &self.node {
+            Node::Root => None,
+            Node::Entry(held) => Some(OpenIdentity {
+                index: held.entry.index,
+                _hold: Box::new(held.another()),
+            }),
+        }
+    }
+
     async fn read(&self, offset: u64, len: u32) -> SmbResult<Bytes> {
         self.file()?.entry.read(&self.shared, offset, len).await
     }

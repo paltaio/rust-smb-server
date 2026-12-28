@@ -715,7 +715,7 @@ impl Reserved {
         let handle =
             probe_existing(share, &self.file.link(), args.stream.as_ref(), args.opts).await?;
         let result = match handle.stat().await {
-            Ok(info) if self.file.is_for(&info, &args.path) => checks
+            Ok(info) if self.file.is_for(&info, &args.path, handle.open_identity()) => checks
                 .validate(handle.as_ref(), &info, args.opts, args.sharing.access)
                 .await
                 .map(|_| true)
@@ -1385,7 +1385,13 @@ async fn attempt(
     }
     let mut file = match reserved {
         // Base file overwrites verified the handle before truncating it.
-        Some(file) if registered || stream.is_none() || file.is_for(&info, path) => file,
+        Some(file)
+            if registered
+                || stream.is_none()
+                || file.is_for(&info, path, handle.open_identity()) =>
+        {
+            file
+        }
         // The stream changed between the two opens, or the file did not exist.
         reserved => {
             drop(reserved);
@@ -1411,6 +1417,7 @@ async fn attempt(
                 link,
                 open_request(sharing, overwrite),
                 creation,
+                handle.open_identity(),
             ) {
                 Ok((file, None)) => {
                     if overwrite {
@@ -2039,8 +2046,15 @@ async fn reserve_existing(
             .validate(handle.as_ref(), &info, opts, req.sharing.access)
             .await
         {
-            Ok(_) => FileRef::register(share, &info, link.clone(), req)
-                .map(|(file, wait)| Probe::Reserved(file, wait)),
+            Ok(_) => FileRef::register_with_claim(
+                share,
+                &info,
+                link.clone(),
+                req,
+                None,
+                handle.open_identity(),
+            )
+            .map(|(file, wait)| Probe::Reserved(file, wait)),
             Err(status) => Err(status.into()),
         },
         Err(e) => Err(e.to_nt_status().into()),
@@ -2226,7 +2240,7 @@ async fn overwrite_file<'a>(
         if info.is_directory {
             return Err(Failed::Backend(SmbError::IsDirectory));
         }
-        if !file.is_for(&info, &args.path) {
+        if !file.is_for(&info, &args.path, target.open_identity()) {
             return Err(Failed::Backend(SmbError::NotFound));
         }
         let streams = checks

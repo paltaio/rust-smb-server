@@ -132,7 +132,7 @@ impl<B> EncryptedBackend<B> {
     }
 
     #[cfg(test)]
-    pub(super) fn node_count(&self) -> usize {
+    pub(crate) fn node_count(&self) -> usize {
         self.shared.nodes.len()
     }
 }

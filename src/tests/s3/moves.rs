@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use super::fixture::{MIB, TestBucket, foreground, pattern, put};
 use super::proxy::{Fault, Proxy, Reply, Seen};
 use super::share::{
-    DELETE, FILE_DELETE_ON_CLOSE, READ, Rig, Spec, WRITE_ATTRIBUTES, is_data_read, names,
+    DELETE, FILE_DELETE_ON_CLOSE, READ, Rig, Smb, Spec, WRITE_ATTRIBUTES, is_data_read, names,
     open_handle, wait_for_requests, wait_until, wait_until_async,
 };
 use super::uploads::{
@@ -478,6 +478,82 @@ async fn a_file_marked_for_deletion_through_the_share_is_deleted_when_it_closes(
     assert!(!exists(&mut rig, "gone.txt").await);
     sync(&rig.backend).await.unwrap();
     assert_eq!(remote(&rig, "gone.txt").await, None);
+}
+
+async fn replace_from_another_share(a: &mut Smb, b: &mut Smb, name: &str) {
+    let file = b.create(name, create_file()).await.unwrap();
+    fill(b, file.id, b"original").await;
+    b.close(file.id).await;
+    let spec = Spec::FILE.access(READ | DELETE);
+    let marked = a.create(name, spec).await.unwrap();
+    assert_eq!(a.set_delete(marked.id).await, 0);
+    let source = b.create(name, spec).await.unwrap();
+    assert_eq!(b.rename(source.id, "moved").await, 0);
+    b.close(source.id).await;
+    let replacement = b.create(name, create_file()).await.unwrap();
+    fill(b, replacement.id, b"replacement").await;
+    b.close(replacement.id).await;
+    a.close(marked.id).await;
+}
+
+#[tokio::test]
+async fn delete_on_close_preserves_another_shares_replacement() {
+    let mut rig = Rig::writable_with(held).await;
+    let mut other = Smb::new(rig.backend.clone()).await;
+    replace_from_another_share(&mut rig.smb, &mut other, "file").await;
+    drop(other);
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    let mut rig = rig.restart().await;
+    assert_eq!(rig.smb.contents("moved", 32).await, b"original");
+    assert_eq!(rig.smb.contents("file", 32).await, b"replacement");
+}
+
+#[cfg(feature = "encryption")]
+async fn replace_encrypted(encrypt_names: bool) {
+    use crate::encrypted::testing::{clear_over, names_over};
+
+    let configure = |builder| held(builder).case_insensitive(!encrypt_names);
+    let rig = Rig::writable_with(configure).await;
+    let name = "x".repeat(200);
+    let layer = async |inner| {
+        if encrypt_names {
+            names_over(inner).await
+        } else {
+            clear_over(inner).await
+        }
+    };
+    {
+        let backend = layer(rig.backend.clone()).await;
+        let mut a = Smb::over(backend.clone(), rig.backend.saves()).await;
+        let mut b = Smb::over(backend, rig.backend.saves()).await;
+        replace_from_another_share(&mut a, &mut b, &name).await;
+    }
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    let mut rig = rig.restart_with(configure).await;
+    if encrypt_names {
+        let dir = rig.smb.open_dir("").await.unwrap();
+        let entries = rig.smb.list(dir.id, "*").await;
+        assert!(entries.iter().any(|entry| entry.name.ends_with(".n")));
+        rig.smb.close(dir.id).await;
+    }
+    let backend = layer(rig.backend.clone()).await;
+    let mut share = Smb::over(backend, rig.backend.saves()).await;
+    assert_eq!(share.contents("moved", 32).await, b"original");
+    assert_eq!(share.contents(&name, 32).await, b"replacement");
+}
+
+#[cfg(feature = "encryption")]
+#[tokio::test]
+async fn delete_on_close_preserves_a_replacement_with_plaintext_names() {
+    replace_encrypted(false).await;
+}
+
+#[cfg(feature = "encryption")]
+#[tokio::test]
+async fn delete_on_close_preserves_a_replacement_and_its_long_name() {
+    replace_encrypted(true).await;
 }
 
 #[tokio::test]

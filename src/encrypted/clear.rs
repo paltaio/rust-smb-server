@@ -159,7 +159,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             let (handle, action) = inner.open(path, inner_options(opts)).await?;
             return Ok((self.wrap(handle, path, action, names).await?, action));
         }
-        let node = self.node_of(path, &info, Origin::Opened, names);
+        let node = self.node_of(path, check.as_ref(), &info, Origin::Opened, names);
         let mut file = acquire_some(node.file(), |file| file.write()).await;
         let opened = inner.open(path, inner_options(opts)).await;
         if opened.is_ok()
@@ -197,7 +197,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         } else {
             Origin::Opened
         };
-        let node = self.node_of(path, &info, origin, names);
+        let node = self.node_of(path, inner.as_ref(), &info, origin, names);
         if action == OpenAction::Overwritten {
             node.forget_header().await;
         }
@@ -207,17 +207,23 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     fn node_of(
         &self,
         path: &SmbPath,
+        handle: &dyn Handle,
         info: &FileInfo,
         origin: Origin,
         names: NameMatch,
     ) -> Arc<Node> {
-        let (node, replaced) = self.shared.nodes.attach(&Found {
+        let identity = handle.open_identity();
+        let found = Found {
             path,
-            file_index: info.file_index,
+            file_index: identity.as_ref().map_or(info.file_index, |id| id.index),
             directory: info.is_directory,
             origin,
             names,
-        });
+        };
+        if identity.is_some() && names == NameMatch::Folded && !info.is_directory {
+            return self.shared.nodes.live_file(&found);
+        }
+        let (node, replaced) = self.shared.nodes.attach(&found);
         if replaced && self.shared.settings.case_insensitive {
             self.forget_below(path);
         }

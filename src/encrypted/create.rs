@@ -475,6 +475,59 @@ mod tests {
         assert!(matches!(error, SmbError::Exists), "{error:?}");
     }
 
+    #[cfg(all(unix, feature = "localfs"))]
+    #[tokio::test]
+    async fn a_long_name_waits_for_its_parent_directory_sync_even_on_retry() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join(stored_name("docs"));
+        let long = long_name("x");
+        let name = format!("docs\\{long}");
+        let form = stored_form(&long);
+        let side = form.side_object.unwrap();
+        let entry = parent.join(form.entry);
+        let at = parent.join(side.name);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let content = side.content.clone();
+        let backend = crate::LocalFsBackend::new(root.path())
+            .unwrap()
+            .with_sync_target({
+                let calls = calls.clone();
+                let at = at.clone();
+                let entry = entry.clone();
+                move |dir| {
+                    assert_eq!(
+                        dir.metadata().unwrap().ino(),
+                        parent.metadata().unwrap().ino()
+                    );
+                    assert!(!entry.exists());
+                    assert_eq!(std::fs::read(&at).unwrap(), side.content);
+                    if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                        // A pipe rejects fsync.
+                        return OwnedFd::from(std::io::pipe().unwrap().1).into();
+                    }
+                    dir
+                }
+            });
+        let layer = names_over(backend).await;
+        open_dir_as(&layer, "docs", OpenIntent::Create).await;
+        for retry in [false, true] {
+            if retry {
+                std::fs::write(&at, &content).unwrap();
+            }
+            let result = layer.open(&path(&name), opts(OpenIntent::Create)).await;
+            assert!(matches!(result, Err(SmbError::Io(_))));
+            assert!(!entry.exists());
+            assert!(!at.exists());
+        }
+        open(&layer, &name, OpenIntent::Create).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(entry.exists());
+    }
+
     #[tokio::test]
     async fn the_long_name_cache_has_a_long_entry_before_the_inner_create() {
         let files = MemFsBackend::new();

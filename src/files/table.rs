@@ -17,7 +17,7 @@ use crate::access_mask::{
     DELETE, FILE_APPEND_DATA, FILE_EXECUTE, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
     FILE_WRITE_EA,
 };
-use crate::backend::{FileInfo, PathResolution};
+use crate::backend::{FileInfo, OpenIdentity, PathResolution};
 use crate::conn::outbound::Outbound;
 use crate::error::SmbError;
 use crate::ntstatus;
@@ -48,11 +48,11 @@ const WRITE_ACCESS: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA;
 /// these never conflicts.
 const SHARED_ACCESS: u32 = READ_ACCESS | WRITE_ACCESS | DELETE;
 
-/// Identity of a file in a [`FileTable`]: the backend's file id, or the
-/// path when the backend reports none.
+/// A persistent file ID, a live entry held through close, or the path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FileKey {
     Index(u64),
+    Live(u64),
     Path(String),
 }
 
@@ -65,11 +65,23 @@ impl FileKey {
         }
     }
 
-    /// The file id the key holds, `0` for a file known by its path.
+    fn opened(
+        info: &FileInfo,
+        path: &SmbPath,
+        case_sensitive: bool,
+        identity: Option<&OpenIdentity>,
+    ) -> Self {
+        match identity {
+            Some(id) => Self::Live(id.index),
+            None => Self::new(info.file_index, path, case_sensitive),
+        }
+    }
+
+    /// Only persistent IDs can be compared with directory listings.
     fn file_index(&self) -> u64 {
         match self {
             Self::Index(index) => *index,
-            Self::Path(_) => 0,
+            Self::Live(_) | Self::Path(_) => 0,
         }
     }
 }
@@ -199,6 +211,7 @@ impl Drop for CreateClaim<'_> {
 }
 
 pub(super) struct FileNode {
+    identity: Option<OpenIdentity>,
     state: Mutex<FileState>,
     /// Held across a read, check and set of the file's extended
     /// attributes, so sets through different opens run one at a time.
@@ -1823,31 +1836,33 @@ pub(crate) struct FileRef {
 }
 
 impl FileRef {
-    /// Adds the open `req` describes of the file `info` describes, reached
-    /// through `path`, holding the lease it asks for. Fails with
-    /// STATUS_DELETE_PENDING or STATUS_SHARING_VIOLATION when the opens
-    /// already on the file do not allow it. Overwrites and opens beyond
-    /// attribute access break conflicting leases and wait for other
-    /// clients to write back cached data.
+    #[cfg(test)]
     pub(crate) fn register(
         share: &Arc<ShareBindings>,
         info: &FileInfo,
         path: impl Into<LinkPath>,
         req: OpenRequest,
     ) -> Result<(Self, Option<BreakWait>), Refused> {
-        Self::register_with_claim(share, info, path.into(), req, None)
+        Self::register_with_claim(share, info, path.into(), req, None, None)
     }
 
+    /// Adds the open `req` describes of the file `info` describes, reached
+    /// through `path`, holding the lease it asks for. Fails with
+    /// STATUS_DELETE_PENDING or STATUS_SHARING_VIOLATION when the opens
+    /// already on the file do not allow it. Overwrites and opens beyond
+    /// attribute access break conflicting leases and wait for other
+    /// clients to write back cached data.
     pub(crate) fn register_with_claim(
         share: &Arc<ShareBindings>,
         info: &FileInfo,
         link: LinkPath,
         req: OpenRequest,
         claim: Option<&CreateClaim<'_>>,
+        identity: Option<OpenIdentity>,
     ) -> Result<(Self, Option<BreakWait>), Refused> {
         let path = &link.path;
         let case_sensitive = share.backend.capabilities().case_sensitive;
-        let key = FileKey::new(info.file_index, path, case_sensitive);
+        let key = FileKey::opened(info, path, case_sensitive, identity.as_ref());
         let table = &share.files;
         let mut files = table.files();
         if files.symlink_deleted(&link) {
@@ -1869,6 +1884,7 @@ impl FileRef {
             .entry(key.clone())
             .or_insert_with(|| {
                 Arc::new_cyclic(|me| FileNode {
+                    identity,
                     state: Mutex::new(FileState {
                         me: me.clone(),
                         key,
@@ -2342,9 +2358,14 @@ impl FileRef {
 
     /// True if this is an entry for the file `info` describes, reached
     /// through `path`.
-    pub(crate) fn is_for(&self, info: &FileInfo, path: &SmbPath) -> bool {
+    pub(crate) fn is_for(
+        &self,
+        info: &FileInfo,
+        path: &SmbPath,
+        identity: Option<OpenIdentity>,
+    ) -> bool {
         let case_sensitive = self.share.backend.capabilities().case_sensitive;
-        FileKey::new(info.file_index, path, case_sensitive) == self.node.state().key
+        FileKey::opened(info, path, case_sensitive, identity.as_ref()) == self.node.state().key
     }
 
     pub(crate) fn delete_pending(&self) -> bool {
@@ -2990,7 +3011,11 @@ impl PendingDelete {
         }
         let at = state.closing_link(owner)?;
         let link = &state.pending_links[at].link;
-        let index = state.key.file_index();
+        let index = self
+            .node
+            .identity
+            .as_ref()
+            .map_or_else(|| state.key.file_index(), |id| id.index);
         if state.rollback.as_ref().is_some_and(|r| r.owner == owner) {
             let path = link.rollback_path(index)?;
             let ancestors = if path == &link.path {

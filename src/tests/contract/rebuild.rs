@@ -7,7 +7,7 @@ use std::path::Path;
 use super::helpers::{BLOCK, Backend, assert_bytes, contents, mkdir, open_dir, put, shown, size};
 use super::instances::s3_backend;
 use crate::S3BackendBuilder;
-use crate::encrypted::testing::names_over;
+use crate::encrypted::testing::{clear_over, names_over};
 use crate::tests::data::pattern;
 use crate::tests::s3::fixture::TestBucket;
 use crate::tests::s3::share::worker_ended;
@@ -134,6 +134,70 @@ async fn read_back(
     let (store, exited) = s3_backend(bucket, cache, exact).await.unwrap();
     let layer = names_over(store).await;
     assert_tree(&layer, dirs, files).await;
+    drop(layer);
+    worker_ended(exited).await;
+}
+
+#[tokio::test]
+async fn a_full_block_write_keeps_case_twins_independent() {
+    use super::helpers::{open_file, read_all, write};
+    use crate::ShareBackend;
+    use crate::tests::util::path;
+
+    let bucket = TestBucket::new().await;
+    let cache = scratch_dir();
+    let upper = pattern(BLOCK, 1);
+    let replacement = pattern(BLOCK, 3);
+    let (store, exited) = s3_backend(&bucket, cache.path(), |builder| {
+        held(builder).case_insensitive(false)
+    })
+    .await
+    .unwrap();
+    let layer = clear_over(store.clone()).await;
+    put(&layer, "README", &upper).await;
+    store.hold_uploads(false);
+    sync(&store).await.unwrap();
+    // Some gateways store keys on a case-insensitive filesystem.
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Ok((alias, _)) = store.open(&path("readme"), Default::default()).await {
+        alias.close().await.unwrap();
+        drop((layer, store));
+        worker_ended(exited).await;
+        return;
+    }
+    put(&layer, "readme", &pattern(BLOCK, 2)).await;
+    sync(&store).await.unwrap();
+    drop(layer);
+    drop(store);
+    worker_ended(exited).await;
+
+    let cache = scratch_dir();
+    let (store, exited) = s3_backend(&bucket, cache.path(), held).await.unwrap();
+    let layer = clear_over(store.clone()).await;
+    let first = open_file(&layer, "README").await;
+    let alias = open_file(&layer, "ReAdMe").await;
+    assert_eq!(layer.node_count(), 1);
+    alias.close().await.unwrap();
+    let second = open_file(&layer, "readme").await;
+    assert_bytes(&read_all(&*first).await, &upper, "README");
+    write(&*second, 0, &replacement).await;
+    second.close().await.unwrap();
+    first.close().await.unwrap();
+    store.hold_uploads(false);
+    sync(&store).await.unwrap();
+    drop(layer);
+    drop(store);
+    worker_ended(exited).await;
+
+    let (store, exited) = s3_backend(&bucket, cache.path(), held).await.unwrap();
+    let layer = clear_over(store).await;
+    assert_bytes(&contents(&layer, "README").await, &upper, "README");
+    let remaining = open_file(&layer, "readme").await;
+    assert_bytes(&read_all(&*remaining).await, &replacement, "readme");
+    layer.unlink(&path("README")).await.unwrap();
+    assert_eq!(layer.node_count(), 1, "the other file keeps its lock");
+    remaining.close().await.unwrap();
+    assert_eq!(layer.node_count(), 0);
     drop(layer);
     worker_ended(exited).await;
 }

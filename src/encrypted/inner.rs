@@ -80,7 +80,10 @@ pub(super) async fn write_side_object<B: ShareBackend>(
             return Err(error);
         }
     };
-    let flushed = handle.flush().await;
+    let flushed = match handle.flush().await {
+        Ok(()) => inner.sync_parent(&path).await,
+        Err(error) => Err(error),
+    };
     let closed = handle.close().await;
     // An existing side object may belong to the entry being replaced.
     if flushed.is_err()

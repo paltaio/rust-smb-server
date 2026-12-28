@@ -15,6 +15,7 @@ use super::cachedir::CacheDir;
 use super::data::disk_error;
 use super::dirmove::{Batch, Left};
 use super::entry::{RecordUpdate, State};
+use super::lookup::Located;
 use super::overlay::{Held, TombsHeld};
 use super::record::{RecordId, TombstoneRecord};
 
@@ -159,16 +160,24 @@ impl Shared {
     /// `Sharing` if the directory, or one above or below it, is being renamed
     /// or deleted. The wait for the requests that delete keys below the
     /// directory fails with `Io` if it outlasts the deadline.
-    pub(super) async fn unlink(self: &Arc<Self>, path: &SmbPath) -> SmbResult<()> {
+    pub(super) async fn unlink(
+        self: &Arc<Self>,
+        path: &SmbPath,
+        expected_index: u64,
+    ) -> SmbResult<()> {
         self.local()?;
         if path.is_root() {
             return Err(SmbError::AccessDenied);
         }
         let retry = self.retry();
-        let held = self.locate(path, &retry).await?;
+        let Located::Present(held, key) = self.locate_name(path, None, &retry).await? else {
+            return Err(SmbError::NotFound);
+        };
+        if expected_index != 0 && held.entry.index != expected_index {
+            return Err(SmbError::NotFound);
+        }
         let mut fence = None;
         if held.entry.is_dir() {
-            let key = held.entry.state().key.clone();
             let below = self.overlay.hold_below(&key)?;
             self.await_deletes(&below, &retry).await?;
             if !self.is_empty(&key, &retry).await? {
@@ -178,7 +187,7 @@ impl Shared {
         }
         let shared = Arc::clone(self);
         spawn_blocking(move || {
-            let done = unlink_entry(&shared, &held);
+            let done = unlink_entry(&shared, &held, &key);
             drop(fence);
             done
         })
@@ -193,25 +202,24 @@ impl Shared {
 /// overlay was made below since the check stays. The keys to delete of a
 /// directory include its marker key, which hides the directory even where the
 /// bucket has no marker object.
-fn unlink_entry(shared: &Shared, held: &Held) -> SmbResult<()> {
+fn unlink_entry(shared: &Shared, held: &Held, key: &str) -> SmbResult<()> {
     let cache = shared.local()?;
     let entry = &held.entry;
     let _io = entry.lock_io();
     let _seal = entry.lock_seal();
     let tombs = shared.overlay.lock_tombs();
-    if entry.is_dir() {
-        let key = {
-            let state = entry.state();
-            state.attached()?;
-            state.key.clone()
-        };
-        if shared.overlay.spelling(&key).is_some() {
-            return Err(SmbError::NotEmpty);
+    // A concurrent rename can move the held entry after lookup.
+    {
+        let state = entry.state();
+        if state.detached || state.key != key {
+            return Err(SmbError::NotFound);
         }
+    }
+    if entry.is_dir() && shared.overlay.spelling(key).is_some() {
+        return Err(SmbError::NotEmpty);
     }
     let (id, recorded, batch, has_data) = {
         let mut state = entry.state();
-        state.attached()?;
         // A failed unlink must not make a flush seal the uploaded bytes
         // as a new generation. A pending record has no upload to stop.
         if state.pending_record.is_none() {

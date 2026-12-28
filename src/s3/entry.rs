@@ -2,6 +2,7 @@
 //! for.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -740,6 +741,8 @@ pub(super) enum Progress {
 /// A file or directory with a handle open on it, or with changes the bucket
 /// does not have.
 pub(super) struct Entry {
+    /// Identifies this entry across renames and uploads while a hold exists.
+    pub(super) index: u64,
     /// Whether the entry is a directory. It never changes.
     is_dir: bool,
     /// Held across the disk operations that change the data file, so they
@@ -756,7 +759,9 @@ pub(super) struct Entry {
 
 impl Entry {
     pub(super) fn from_state(state: State) -> Arc<Entry> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Entry {
+            index: NEXT.fetch_add(1, Ordering::Relaxed),
             is_dir: state.is_dir(),
             io: Mutex::new(()),
             seal: Mutex::new(()),

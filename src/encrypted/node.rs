@@ -140,7 +140,7 @@ struct Branch {
 
 struct Entry {
     node: Weak<Node>,
-    branch: u64,
+    branch: Option<u64>,
     directory: bool,
 }
 
@@ -213,7 +213,7 @@ impl Entries {
             NodeKey::new(node.file_index, id),
             Entry {
                 node: Arc::downgrade(node),
-                branch: id,
+                branch: Some(id),
                 directory: node.is_directory(),
             },
         );
@@ -221,7 +221,9 @@ impl Entries {
 
     fn remove(&mut self, key: NodeKey) -> Weak<Node> {
         let entry = self.nodes.remove(&key).expect("listed node");
-        let id = entry.branch;
+        let Some(id) = entry.branch else {
+            return entry.node;
+        };
         let branch = self.branches.get_mut(&id).expect("listed path");
         branch.here -= 1;
         if entry.directory {
@@ -260,8 +262,8 @@ impl Entries {
             .nodes
             .iter()
             .filter_map(|(&key, entry)| {
-                ((entry.branch == id && entry.directory) || self.below(entry.branch, id))
-                    .then_some(key)
+                let branch = entry.branch?;
+                ((branch == id && entry.directory) || self.below(branch, id)).then_some(key)
             })
             .collect();
         for key in victims {
@@ -291,6 +293,30 @@ pub(super) struct NodeTable {
 impl NodeTable {
     pub(super) fn new() -> Arc<Self> {
         Arc::default()
+    }
+
+    /// Folded paths can name several live entries. A rename or unlink by
+    /// path cannot tell which file lock to retire. The last handle does.
+    pub(super) fn live_file(self: &Arc<Self>, found: &Found<'_>) -> Arc<Node> {
+        let mut entries = lock(&self.entries);
+        let key = NodeKey::Index(found.file_index);
+        if let Some(node) = entries
+            .nodes
+            .get(&key)
+            .and_then(|entry| entry.node.upgrade())
+        {
+            return node;
+        }
+        let node = Arc::new(Node::new(self, found));
+        entries.nodes.insert(
+            key,
+            Entry {
+                node: Arc::downgrade(&node),
+                branch: None,
+                directory: false,
+            },
+        );
+        node
     }
 
     /// Returns the open node and whether this open replaced a directory tree.
@@ -372,6 +398,9 @@ impl NodeTable {
         let mut live = Vec::with_capacity(entries.nodes.len());
         let mut expired = Vec::new();
         for (&key, entry) in &entries.nodes {
+            if entry.branch.is_none() {
+                continue;
+            }
             if let Some(node) = entry.node.upgrade() {
                 live.push(node);
             } else {
