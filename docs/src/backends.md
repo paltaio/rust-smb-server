@@ -61,7 +61,7 @@ let share = Share::new("s3", s3.clone()).user("alice", Access::ReadWrite);
 | `read_only()` | Off | See [read-only](#read-only) |
 | `path_style(bool)` | Automatic | Places the bucket in the URL path (`true`) or host name (`false`). Automatic uses the host name for `amazonaws.com` endpoints with a DNS-label bucket name, and the path otherwise |
 | `case_insensitive(bool)` | `true` | Matches names without regard to case. See [names and listings](limitations.md#names-and-listings) |
-| `request_timeout(duration)` | 30 s | Time limit on store requests for a single client request, retries included |
+| `request_timeout(duration)` | 30 s | Time limit shared by all store requests and retries in one foreground S3 backend operation |
 | `metadata_ttl(duration)` | 30 s | How long the server trusts a listing or object metadata read from the store |
 | `listing_metadata_max(n)` | 1000 | Maximum entries per listing whose stored times are fetched (one request each). `0` fetches none |
 | `upload_delay(duration)` | 5 s | Delay after the last change before uploading to the bucket |
@@ -98,7 +98,9 @@ Before downgrading to `smb-server` 0.12.2, stop writes and wait for `sync()` to 
 
 ### Retries
 
-For each store request a client waits on, the backend makes at most five attempts. All attempts share the client request's `request_timeout` (30 seconds by default). Background uploads and copies have no such deadline or attempt limit.
+Each foreground S3 backend operation has its own `request_timeout` (30 seconds by default). All store requests and retries in that operation share the deadline, with at most five attempts per store request. One SMB request can invoke several operations. For example, the server can open and list the parent directory before it renames a file.
+
+Background uploads and copies have no such deadline or attempt limit.
 
 - The backend retries transport errors, idle timeouts, and HTTP 408, 429, 500, 502, 503, and 504.
 - It also retries `SlowDown`, `InternalError`, `ServiceUnavailable`, and `OperationAborted` with any status, and `RequestTimeout` with HTTP 400. Only background requests retry HTTP 403 with `RequestTimeTooSkewed`.

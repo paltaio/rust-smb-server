@@ -213,8 +213,9 @@ impl S3BackendBuilder {
         self
     }
 
-    /// Sets how long the store requests for one call from a client may take in
-    /// all, retries included. The default is 30 seconds.
+    /// Sets the deadline shared by all store requests and retries in one
+    /// foreground S3 backend operation. One SMB request can call the backend
+    /// several times. The default is 30 seconds per operation.
     #[must_use]
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;

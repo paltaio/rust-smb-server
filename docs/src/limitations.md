@@ -86,7 +86,7 @@ See [backends](backends.md#s3backend) for how `S3Backend` works and for the sett
 
 ### Reads and the store
 
-- Store requests for a single client request stop at `request_timeout`. Slow responses fail with `STATUS_UNEXPECTED_IO_ERROR`. Background copies can [retry indefinitely](backends.md#retries) if the store sends no data for 60 seconds on each attempt.
+- All store requests and retries in one foreground S3 backend operation share the `request_timeout` deadline. A single SMB request can take longer if it calls the backend several times, for example to look up encrypted names. Slow responses fail with `STATUS_UNEXPECTED_IO_ERROR`. Background copies can [retry indefinitely](backends.md#retries) if the store sends no data for 60 seconds on each attempt.
 - Changes made outside the server do not trigger change notifications and can take up to `metadata_ttl` to become visible.
 - If an object is replaced outside the server, an open handle keeps reading cached chunks of the old version (up to 4 chunks per version, 128 MiB total) until it requests an uncached chunk, which fetches the new version.
 - For versioned buckets, see [lifecycle rules](backends.md#lifecycle-rules).
