@@ -333,13 +333,16 @@ impl Shared {
             #[cfg(test)]
             super::jobs::pause(&self.jobs.pause_listed).await;
             subtree.freeze(to, self.max_dir_rename_objects)?;
+            let entries = subtree.entries();
+            let aliases = self.moved_prefixes(&entries, &objects, retry).await?;
             let heads = self.cached_heads(&objects);
             let listed = Listed {
                 objects,
                 heads,
                 same,
+                aliases,
             };
-            let (shared, held, entries) = (Arc::clone(self), source.another(), subtree.entries());
+            let (shared, held) = (Arc::clone(self), source.another());
             let (name, target) = (from.clone(), to.to_owned());
             let missing = missing.clone();
             let moved = spawn_blocking(move || {
@@ -493,6 +496,45 @@ impl Shared {
         }
     }
 
+    /// A store that folds case can list descendants under the old spelling
+    /// of a renamed directory. Keep the listed keys as copy sources.
+    async fn moved_prefixes(
+        &self,
+        entries: &[Arc<Entry>],
+        objects: &[ListedObject],
+        retry: &Retry,
+    ) -> SmbResult<HashMap<String, String>> {
+        let mut candidates = HashMap::new();
+        if self.case_insensitive {
+            for entry in entries.iter().filter(|entry| entry.is_dir()) {
+                let state = entry.state();
+                let marker = state.write_key();
+                for old in &state.gone {
+                    if slot(old, true) == slot(&marker, true) && !state.apart.contains(old) {
+                        candidates.insert(old.clone(), marker.clone());
+                    }
+                }
+            }
+        }
+        let mut aliases = HashMap::new();
+        for object in objects {
+            if candidates.is_empty() {
+                break;
+            }
+            for (at, _) in object.key.trim_end_matches('/').match_indices('/') {
+                let prefix = &object.key[..=at];
+                if let Some(marker) = candidates.remove(prefix)
+                    && self
+                        .same_directory(&object.key[..at], marker.trim_end_matches('/'), retry)
+                        .await?
+                {
+                    aliases.insert(prefix.to_owned(), marker);
+                }
+            }
+        }
+        Ok(aliases)
+    }
+
     /// The keys of `listed` that are the object of a key to delete that spells
     /// them in another case. A store that ignores case holds one object under
     /// both spellings, and a store that keeps case holds two. A key to delete
@@ -531,6 +573,7 @@ struct Listed {
     /// The keys among `objects` that are the object of a key to delete that
     /// spells them in another case.
     same: HashSet<String>,
+    aliases: HashMap<String, String>,
 }
 
 /// What a move made: the batch record that holds the entries until they have
@@ -787,7 +830,16 @@ fn steps_for(
     taken.insert(slot(to, fold));
     let mut place = |key: &str| -> SmbResult<String> {
         let name = below(key, &prefix).ok_or(SmbError::Sharing)?;
-        let new = join_key(to, name);
+        let mut new = join_key(to, name);
+        if !listed.aliases.is_empty() {
+            for (at, _) in key.rmatch_indices('/') {
+                if let Some(marker) = listed.aliases.get(&key[..=at]) {
+                    let parent = below(marker, &prefix).ok_or(SmbError::Sharing)?;
+                    new = join_key(to, &format!("{parent}{}", &key[at + 1..]));
+                    break;
+                }
+            }
+        }
         if dir_prefix(&new).len() > MAX_KEY_LEN {
             return Err(SmbError::NameInvalid);
         }

@@ -11,7 +11,38 @@ use super::moves::make;
 use super::proxy::{Fault, Reply};
 use super::share::{Rig, filetime, heads, listings, open_handle, put_with, wait_until};
 use super::uploads::{held, sync};
-use crate::{S3Error, SmbError};
+use super::writes::create_options;
+use crate::{S3Error, ShareBackend, SmbError};
+
+#[tokio::test]
+async fn a_name_claim_does_not_wait_for_a_browse_row_head() {
+    for name in ["file", "FILE"] {
+        let rig = Rig::writable_with(|b| held(b).metadata_ttl(Duration::from_secs(60))).await;
+        put(rig.store(), "file", b"x").await;
+        let root = open_handle(&rig.backend, "").await;
+        let release = Arc::new(Notify::new());
+        rig.proxy.inject(
+            |seen| seen.method == "HEAD",
+            Fault::Hold(Arc::clone(&release)),
+            1,
+        );
+        let browse = tokio::spawn(async move { root.list_dir(None).await });
+        wait_until("the browse requested the row", || heads(&rig.proxy) == 1).await;
+        let claim = tokio::time::timeout(
+            Duration::from_secs(5),
+            rig.backend
+                .open(&name.parse().unwrap(), create_options(false)),
+        )
+        .await;
+        release.notify_one();
+        assert_eq!(browse.await.unwrap().unwrap().len(), 1);
+        assert!(matches!(
+            claim.expect("claim waited for the browse"),
+            Err(SmbError::Exists)
+        ));
+        assert_eq!(heads(&rig.proxy), 2);
+    }
+}
 
 #[tokio::test]
 async fn concurrent_cold_browse_coalesces_requests() {

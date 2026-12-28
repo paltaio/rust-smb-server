@@ -1971,6 +1971,41 @@ async fn a_directory_is_renamed_through_the_share() {
 }
 
 #[tokio::test]
+async fn a_parent_move_preserves_the_new_case_of_a_nested_directory() {
+    let mut rig = Rig::writable_with(held).await;
+    put(rig.store(), "Top/sub/child/", b"").await;
+    rig.backend
+        .rename(&path("Top/sub/child"), &path("Top/sub/CHILD"), true)
+        .await
+        .unwrap();
+    make_dir(&rig, "Top/sub/CHILD/nested").await;
+    make_file(&rig, "Top/sub/CHILD/nested/file", b"data").await;
+    super::share::answer_listing(
+        &rig.proxy,
+        "Top/sub/",
+        listing_reply(&[], &["Top/sub/child/"]),
+    );
+    rig.proxy.inject(
+        is_whole_listing("Top"),
+        Fault::Reply(listing_reply(
+            &[("Top/sub/child/", 0), ("Top/sub/child/nested/", 0)],
+            &[],
+        )),
+        1,
+    );
+    rig.backend
+        .rename(&path("Top"), &path("top"), true)
+        .await
+        .unwrap();
+    assert_eq!(listed(&mut rig, "top\\sub").await, ["CHILD"]);
+    assert_eq!(listed(&mut rig, "top\\sub\\CHILD").await, ["nested"]);
+    assert_eq!(
+        rig.smb.contents("top\\sub\\CHILD\\nested\\file", 4).await,
+        b"data"
+    );
+}
+
+#[tokio::test]
 async fn a_directory_renamed_to_another_case_keeps_its_objects_and_opens_its_subdirectories() {
     let mut rig = Rig::writable_with(held).await;
     put(rig.store(), "Docs/a.txt", b"a").await;

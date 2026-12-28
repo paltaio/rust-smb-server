@@ -616,7 +616,14 @@ async fn a_failed_variant_write_retries_without_another_put() {
     let rig = Rig::writable_with(|b| b.upload_delay(Duration::ZERO)).await;
     rig.backend.hold_sweeps(true);
     put(rig.store(), "DOC", b"old").await;
-    rig.backend.unlink(&path("DOC")).await.unwrap();
+    // Keep another key in the tombstone. On a store that folds case,
+    // settling DOC would otherwise remove the record instead of rewriting it.
+    put(rig.store(), "other", b"other").await;
+    rig.backend
+        .rename(&path("DOC"), &path("other"), true)
+        .await
+        .unwrap();
+    rig.backend.unlink(&path("other")).await.unwrap();
     let file = edit(&rig, "doc", OpenIntent::Create).await;
     file.write(0, b"new").await.unwrap();
     fail_record_after_store(&rig).await;

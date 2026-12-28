@@ -270,7 +270,7 @@ impl Shared {
         Err(SmbError::Sharing)
     }
 
-    async fn same_directory(&self, a: &str, b: &str, retry: &Retry) -> SmbResult<bool> {
+    pub(super) async fn same_directory(&self, a: &str, b: &str, retry: &Retry) -> SmbResult<bool> {
         let (a, b) = (dir_prefix(a), dir_prefix(b));
         for prefix in [&a, &b] {
             if self
@@ -297,7 +297,7 @@ impl Shared {
         key: &str,
         retry: &Retry,
     ) -> SmbResult<Option<DirRef>> {
-        if !self.overlay.has_pending_dir(key) {
+        if self.overlay.pending_dir_key(key).is_none() {
             return Ok(None);
         }
         let above = match path.parent().filter(|parent| !parent.is_root()) {
@@ -341,6 +341,16 @@ impl Shared {
         match self.lookup(&parent, retry).await {
             Ok(Found::Dir(dir)) => {
                 if let Some(entry) = self.overlay.peek(&dir.key)
+                    && entry.is_dir()
+                {
+                    return Ok(entry.state().dir_ref());
+                }
+                // A store can echo the requested prefix under an old spelling
+                // while a directory move holds its children under the new one.
+                if let Some(other) = self.overlay.pending_dir_key(&dir.key)
+                    && other != dir.key
+                    && self.same_directory(&dir.key, &other, retry).await?
+                    && let Some(entry) = self.overlay.peek(&other)
                     && entry.is_dir()
                 {
                     return Ok(entry.state().dir_ref());
@@ -429,7 +439,11 @@ impl Shared {
         if !is_valid_component(name) {
             return Err(SmbError::NotFound);
         }
-        let found = if let Some(found) = self.exact(&dir.key, name, retry, probe).await? {
+        // A literal listing must report the stored spelling. Some stores
+        // answer HEAD for every spelling of the same name.
+        let found = if self.case_insensitive && matches!(probe, Probe::Read) {
+            self.fold_in(&dir.key, name, retry, probe).await
+        } else if let Some(found) = self.exact(&dir.key, name, retry, probe).await? {
             Ok(found)
         } else if self.case_insensitive {
             self.fold_in(&dir.key, name, retry, probe).await
@@ -500,7 +514,7 @@ impl Shared {
             return Err(SmbError::NotFound);
         };
         let key = child_key(dir, &row.name)?;
-        let known = self.known_from_row(&key, row, retry).await?;
+        let known = self.known_from_row(&key, row, retry, probe).await?;
         found(key, &row.name, known)
             .and_then(|found| self.visible(found))
             .ok_or(SmbError::NotFound)
@@ -538,7 +552,7 @@ impl Shared {
             (Some(known), _) => known,
             (None, Some(listing)) => match listing.find_exact(name) {
                 Some(row) if self.row_visible(&key, row) => {
-                    self.known_from_row(&key, row, retry).await?
+                    self.known_from_row(&key, row, retry, probe).await?
                 }
                 // A lookup past a pending delete may have cached this listing
                 // before another client added a sibling.
@@ -570,19 +584,12 @@ impl Shared {
     ) -> SmbResult<Known> {
         let read = Arc::new(self.read_key(key));
         let prefix = dir_prefix(key);
-        // A create or rename must be able to claim a name while a previous
-        // probe is still waiting for its answer.
-        let head = async {
-            match probe {
-                Probe::Read => self.head_if_any(key, None, &read, retry).await,
-                Probe::Claim => object_head(&self.client, key, retry.clone()).await,
-            }
-        };
+        let head = self.head_if_any(key, None, &read, retry, probe);
         let (head, first) = tokio::join!(head, self.first_key_below(&prefix, retry));
         let known = match first.map_err(S3Error::into_smb_error)? {
             Some(first) => {
                 let marker = if first == prefix {
-                    self.head_if_any(&prefix, None, &read, retry)
+                    self.head_if_any(&prefix, None, &read, retry, probe)
                         .await
                         .map_err(S3Error::into_smb_error)?
                 } else {
@@ -605,22 +612,21 @@ impl Shared {
         key: &str,
         row: &Row,
         retry: &Retry,
+        probe: Probe,
     ) -> SmbResult<Known> {
         let read = Arc::new(self.read_key(key));
         let head = self
-            .head_if_any(key, Some(&row.kind), &read, retry)
+            .head_if_any(key, Some(&row.kind), &read, retry, probe)
             .await
             .map_err(S3Error::into_smb_error)?;
-        Ok(match row.kind {
+        let known = match row.kind {
             RowKind::Dir => Known::Dir(head),
-            RowKind::File(_) => head.map_or_else(
-                || {
-                    read.publish(key, Known::Missing);
-                    Known::Missing
-                },
-                Known::File,
-            ),
-        })
+            RowKind::File(_) => head.map_or(Known::Missing, Known::File),
+        };
+        if matches!(probe, Probe::Claim) || matches!(known, Known::Missing) {
+            read.publish(key, known.clone());
+        }
+        Ok(known)
     }
 
     pub(super) async fn row_head(
@@ -630,7 +636,8 @@ impl Shared {
         retry: &Retry,
     ) -> Result<Option<Arc<ObjectHead>>, S3Error> {
         let read = Arc::new(self.read_key(key));
-        self.head_if_any(key, Some(kind), &read, retry).await
+        self.head_if_any(key, Some(kind), &read, retry, Probe::Read)
+            .await
     }
 
     /// The first key below `prefix`, if there is any.
@@ -664,12 +671,17 @@ impl Shared {
         kind: Option<&RowKind>,
         read: &Arc<KeyRead>,
         retry: &Retry,
+        probe: Probe,
     ) -> Result<Option<Arc<ObjectHead>>, S3Error> {
         let at = if matches!(kind, Some(RowKind::Dir)) {
             dir_prefix(key)
         } else {
             key.to_owned()
         };
+        // A collision check must finish independently of earlier browses.
+        if matches!(probe, Probe::Claim) {
+            return object_head(&self.client, &at, retry.clone()).await;
+        }
         let version = match kind {
             Some(RowKind::File(stamp)) => {
                 Some((stamp.etag.clone(), stamp.size, stamp.last_modified))

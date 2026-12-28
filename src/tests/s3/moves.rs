@@ -3079,6 +3079,8 @@ async fn failed_folded_replace_releases_the_remote_target() {
         let mut rig = Rig::writable_with(|b| held(b).metadata_ttl(Duration::ZERO)).await;
         put(rig.store(), "src", b"source").await;
         put(rig.store(), "DST", b"old").await;
+        // Force the folded lookup even when HEAD accepts either spelling.
+        rig.hide("dst");
         let hooks = rig.backend.hooks();
         hooks.record_write_skips.store(1, SeqCst);
         hooks.record_writes.store(1, SeqCst);

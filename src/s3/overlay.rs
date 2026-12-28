@@ -1759,11 +1759,12 @@ impl Overlay {
         }
     }
 
-    pub(super) fn has_pending_dir(&self, key: &str) -> bool {
+    pub(super) fn pending_dir_key(&self, key: &str) -> Option<String> {
         let index = self.lock();
-        index
-            .at(&index.slot(key))
-            .any(|entry| entry.is_dir() && entry.state().pending())
+        index.at(&index.slot(key)).find_map(|entry| {
+            let state = entry.state();
+            (entry.is_dir() && state.pending()).then(|| state.key.clone())
+        })
     }
 
     /// Once the store has no match, a pending sibling can supply the
