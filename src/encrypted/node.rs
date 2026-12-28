@@ -12,6 +12,7 @@ use tokio::sync::RwLock;
 use super::block::FileCipher;
 use super::header::Header;
 use super::locks::lock;
+use crate::backend::RenameOutcome;
 use crate::path::{SmbPath, rebase, same_path};
 
 /// What identifies a file in the table: the inner backend's file id when it
@@ -176,21 +177,29 @@ impl NodeTable {
 
     /// Moves the nodes at or below `from` to `to` after a rename, and detaches
     /// the nodes of the file it replaced.
-    pub(super) fn renamed(&self, from: &SmbPath, to: &SmbPath, names: NameMatch) {
+    pub(super) fn renamed(
+        &self,
+        from: &SmbPath,
+        to: &SmbPath,
+        names: NameMatch,
+        outcome: RenameOutcome,
+    ) {
         let exact = names.is_exact();
-        let same_entry = same_path(from, to, exact);
+        let replaced = outcome == RenameOutcome::Moved && !same_path(from, to, exact);
         let mut moves = Vec::new();
         for node in self.live() {
             let at = node.path();
             if let Some(new_path) = rebase(&at, from, to, exact) {
                 if node.file_index != 0 {
                     node.set_path(new_path);
+                } else if outcome == RenameOutcome::KeptDestination {
+                    node.detach();
                 } else {
                     let old_key = node.key();
                     node.set_path(new_path);
                     moves.push((old_key, node.key(), node));
                 }
-            } else if !same_entry && same_path(&at, to, exact) {
+            } else if replaced && same_path(&at, to, exact) {
                 node.detach();
             }
         }
@@ -326,6 +335,7 @@ impl Drop for Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::RenameOutcome::Moved;
     use crate::tests::util::path;
 
     fn found(at: &SmbPath, file_index: u64) -> Found<'_> {
@@ -489,7 +499,7 @@ mod tests {
         let below = open(&table, "d\\x\\f", 0);
         let indexed = open(&table, "d\\g", 4);
         let outside = open(&table, "e\\f", 0);
-        table.renamed(&path("d"), &path("n"), NameMatch::Folded);
+        table.renamed(&path("d"), &path("n"), NameMatch::Folded, Moved);
         assert_eq!(dir.path(), path("n"));
         assert_eq!(below.path(), path("n\\x\\f"));
         assert_eq!(indexed.path(), path("n\\g"));
@@ -511,7 +521,7 @@ mod tests {
         let table = NodeTable::new();
         let below = open(&table, "d\\f", 0);
         let near = open(&table, "dx\\f", 0);
-        table.renamed(&path("d"), &path("n"), NameMatch::Folded);
+        table.renamed(&path("d"), &path("n"), NameMatch::Folded, Moved);
         assert_eq!(below.path(), path("n\\f"));
         assert_eq!(near.path(), path("dx\\f"));
         assert!(Arc::ptr_eq(&open(&table, "dx\\f", 0), &near));
@@ -523,7 +533,7 @@ mod tests {
             let table = NodeTable::new();
             let source = open(&table, "a", file_index_source);
             let target = open(&table, "b", file_index_target);
-            table.renamed(&path("a"), &path("b"), NameMatch::Folded);
+            table.renamed(&path("a"), &path("b"), NameMatch::Folded, Moved);
             assert!(target.is_detached());
             assert!(!source.is_detached());
             assert_eq!(source.path(), path("b"));
@@ -533,10 +543,25 @@ mod tests {
     }
 
     #[test]
+    fn keeping_the_destination_preserves_its_node_and_drops_the_source_path() {
+        let table = NodeTable::new();
+        let source = open(&table, "a", 0);
+        let target = open(&table, "b", 0);
+        table.renamed(
+            &path("a"),
+            &path("b"),
+            NameMatch::Exact,
+            RenameOutcome::KeptDestination,
+        );
+        assert!(source.is_detached());
+        assert!(Arc::ptr_eq(&open(&table, "b", 0), &target));
+    }
+
+    #[test]
     fn a_rename_that_only_changes_case_keeps_the_node_and_takes_the_new_spelling() {
         let table = NodeTable::new();
         let node = open(&table, "report", 0);
-        table.renamed(&path("report"), &path("REPORT"), NameMatch::Folded);
+        table.renamed(&path("report"), &path("REPORT"), NameMatch::Folded, Moved);
         assert!(!node.is_detached());
         assert_eq!(node.path(), path("REPORT"));
         assert!(Arc::ptr_eq(&open(&table, "Report", 0), &node));
@@ -555,7 +580,7 @@ mod tests {
         };
         let lower = exact("a");
         let upper = exact("A");
-        table.renamed(&path("a"), &path("A"), NameMatch::Exact);
+        table.renamed(&path("a"), &path("A"), NameMatch::Exact, Moved);
         assert!(upper.is_detached());
         assert!(!lower.is_detached());
         assert_eq!(lower.path(), path("A"));
@@ -565,7 +590,7 @@ mod tests {
     fn a_node_dropped_after_a_rename_removes_its_new_entry() {
         let table = NodeTable::new();
         let node = open(&table, "a", 0);
-        table.renamed(&path("a"), &path("b"), NameMatch::Folded);
+        table.renamed(&path("a"), &path("b"), NameMatch::Folded, Moved);
         drop(node);
         assert_eq!(table.len(), 0);
     }

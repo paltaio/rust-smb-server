@@ -8,7 +8,6 @@
 use tracing::warn;
 
 use super::backend::EncryptedBackend;
-use super::inner::is_missing;
 use super::names::{StoredKind, classify, side_object_name};
 use super::node::{NameMatch, path_key};
 use super::resolve::Dir;
@@ -60,12 +59,10 @@ impl<B: ShareBackend> EncryptedBackend<B> {
 
     /// Deletes `name` from the directory `dir`, holding the lock of `dir`.
     ///
-    /// With `case_insensitive` on, the entry is the one the names of the
-    /// directory give, and an entry that was added from outside is found by
-    /// building the names again. A name that the names hold and the inner
-    /// backend lacks drops them, which are built again and asked once more. A
-    /// second such answer fails with `Sharing`. With it off, the stored name
-    /// `name` encrypts to is unlinked as it is.
+    /// Case-insensitive lookups use the directory's cached names and refresh
+    /// them on a miss. A path unlink retries a missing entry once
+    /// after a fresh listing. For an open, `NotFound` can mean the name now
+    /// belongs to another file, so its cached entry stays.
     ///
     /// Once the inner backend has unlinked the entry, the cached names and the
     /// nodes follow. A directory also drops the cached names below it. The
@@ -116,7 +113,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
                     contradicted = true;
                 }
                 Err(error) => {
-                    if listed && is_missing(&error) {
+                    if listed && matches!(error, SmbError::PathNotFound | SmbError::NotADirectory) {
                         self.invalidate(lock.key());
                     }
                     return Err(error);
@@ -180,6 +177,54 @@ mod tests {
     use crate::tests::logs::Logs;
     use crate::tests::memfs::MemFsBackend;
     use crate::tests::util::path;
+
+    #[tokio::test]
+    async fn unlink_open_removes_only_the_matching_file_in_both_name_modes() {
+        for encrypted in [false, true] {
+            let files = MemFsBackend::new();
+            let inner = FileIds::new(files.clone());
+            let layer = names_with(inner, |builder| builder.encrypt_names(encrypted)).await;
+            let name = long_name("x");
+            let at = path(&name);
+            let (original, _) = open(&layer, &name, OpenIntent::Create).await;
+            let old = original.stat().await.unwrap().file_index;
+            assert_ne!(old, 0);
+            Box::new(original).close().await.unwrap();
+            layer.rename(&at, &path("saved"), false).await.unwrap();
+            let (replacement, _) = open(&layer, &name, OpenIntent::Create).await;
+            replacement.write(0, b"new").await.unwrap();
+            let current = replacement.stat().await.unwrap().file_index;
+            assert_ne!(current, old);
+            assert_ne!(current, 0);
+
+            assert_err(layer.unlink_open(&at, old).await, SmbError::NotFound);
+            assert!(!replacement.node().is_detached());
+            let reopened = open_file(&layer, &name).await;
+            assert_eq!(reopened.read(0, 3).await.unwrap().as_ref(), b"new");
+            let form = stored_form(&name);
+            let side = form.side_object.unwrap();
+            if encrypted {
+                assert_eq!(files.contents(&side.name), Some(side.content));
+                let names = layer
+                    .shared
+                    .names
+                    .fresh("")
+                    .expect("replacement stays cached");
+                assert!(names.entry(&name, &form.entry).is_some());
+            }
+
+            layer.unlink_open(&at, current).await.unwrap();
+            assert!(replacement.node().is_detached());
+            if encrypted {
+                assert_eq!(files.contents(&form.entry), None);
+                assert_eq!(files.contents(&side.name), None);
+                let names = layer.shared.names.fresh("").unwrap();
+                assert!(names.entry(&name, &form.entry).is_none());
+            } else {
+                assert_eq!(files.contents(&name), None);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_file_is_unlinked_under_any_spelling_and_is_gone_from_the_names_and_the_nodes() {

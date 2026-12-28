@@ -283,7 +283,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             .inner
             .rename_open_entry(from, to, replace_if_exists, expected_source_index)
             .await?;
-        self.shared.nodes.renamed(from, to, names);
+        self.shared.nodes.renamed(from, to, names, outcome);
         Ok(outcome)
     }
 }

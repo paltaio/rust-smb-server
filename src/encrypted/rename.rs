@@ -130,7 +130,16 @@ impl<B: ShareBackend> EncryptedBackend<B> {
                 .is_some_and(|held| held.stored == source.stored);
         let replaced = existing.filter(|_| !same_entry);
         if same_entry && source.plain == to_name {
-            return Ok(Attempt::Done(RenameOutcome::Moved));
+            if expected_source_index == 0 {
+                return Ok(Attempt::Done(RenameOutcome::Moved));
+            }
+            let at = from_dir.join(&source.stored)?;
+            return self
+                .shared
+                .inner
+                .rename_open_entry(&at, &at, replace, expected_source_index)
+                .await
+                .map(Attempt::Done);
         }
         if let Some(held) = &replaced {
             if !replace {
@@ -235,7 +244,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             .await?;
         self.shared
             .nodes
-            .renamed(&from_at, &to_at, self.shared.name_match());
+            .renamed(&from_at, &to_at, self.shared.name_match(), outcome);
         let kept = (&to_dir, to_form.entry.as_str());
         self.drop_side_object(&from_dir, &from_form.entry, kept)
             .await;
@@ -266,16 +275,16 @@ impl<B: ShareBackend> EncryptedBackend<B> {
             .rename_open_entry(&from_at, &to_at, replace, expected_source_index)
             .await;
         changing.disarm();
-        if let Err(error) = renamed {
-            if is_missing(&error) {
+        let outcome = renamed.inspect_err(|error| {
+            let stale_open = expected_source_index != 0 && matches!(error, SmbError::NotFound);
+            if is_missing(error) && !stale_open {
                 self.invalidate(&path_key(from_dir, NameMatch::Exact));
                 self.invalidate(&path_key(to_dir, NameMatch::Exact));
             }
-            return Err(error);
-        }
+        })?;
         self.shared
             .nodes
-            .renamed(&from_at, &to_at, self.shared.name_match());
+            .renamed(&from_at, &to_at, self.shared.name_match(), outcome);
         let locks = &self.shared.locks;
         let names = &self.shared.names;
         let source = locks.directory(path_key(from_dir, NameMatch::Exact));
@@ -289,7 +298,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         if from.directory {
             self.forget_below(&from_at);
         }
-        renamed
+        Ok(outcome)
     }
 
     /// Removes the side object of the long entry `stored` of the stored
@@ -379,6 +388,26 @@ mod tests {
         let again = open_dir(&layer, "docs").await;
         assert!(shares_node(&docs, &again));
         assert_eq!(again.stat().await.unwrap().name, "Docs");
+    }
+
+    #[tokio::test]
+    async fn a_rename_to_the_same_name_checks_the_open_file_id() {
+        let layer = names_over(FileIds::new(MemFsBackend::new())).await;
+        let (file, _) = open(&layer, "Foo", OpenIntent::Create).await;
+        let index = file.stat().await.unwrap().file_index;
+        let from = path("FOO");
+        let to = path("Foo");
+        assert_err(
+            layer.rename_open_entry(&from, &to, false, index + 1).await,
+            SmbError::NotFound,
+        );
+        assert_eq!(
+            layer
+                .rename_open_entry(&from, &to, false, index)
+                .await
+                .unwrap(),
+            RenameOutcome::Moved
+        );
     }
 
     #[tokio::test]

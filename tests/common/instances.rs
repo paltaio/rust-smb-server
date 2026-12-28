@@ -101,7 +101,8 @@ impl Instance for Encrypted {
 macro_rules! instances {
     (
         both: [$($both:ident),* $(,)?],
-        plain_only: [$($(#[$plain_meta:meta])* $plain:ident),* $(,)?] $(,)?
+        plain_only: [$($(#[$plain_meta:meta])* $plain:ident),* $(,)?]
+        $(, encrypted_only: [$($encrypted:ident),* $(,)?])? $(,)?
     ) => {
         mod plain {
             $(
@@ -127,6 +128,12 @@ macro_rules! instances {
                     super::$both::<$crate::common::instances::Encrypted>().await
                 }
             )*
+            $($(
+                #[tokio::test]
+                async fn $encrypted() {
+                    super::$encrypted().await
+                }
+            )*)?
         }
     };
 }

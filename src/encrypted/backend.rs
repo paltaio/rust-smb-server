@@ -343,6 +343,33 @@ mod tests {
         build(files, |builder| builder).await.unwrap()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn rename_entry_propagates_the_retry_marker_in_both_name_modes() {
+        use crate::backend::RetryRename;
+        use crate::tests::faulty::Faulty;
+
+        for encrypted in [false, true] {
+            let inner = Faulty::new(MemFsBackend::new());
+            let backend = EncryptedBackend::builder(inner.clone(), key())
+                .encrypt_names(encrypted)
+                .build()
+                .await
+                .unwrap();
+            let from = path("source");
+            let to = path("target");
+            let (file, _) = backend.open(&from, opts(OpenIntent::Create)).await.unwrap();
+            file.close().await.unwrap();
+            let refuse = || inner.fail_rename(1, SmbError::Io(std::io::Error::other(RetryRename)));
+            refuse();
+            let error = backend.rename_entry(&from, &to, false).await.unwrap_err();
+            assert!(RetryRename::matches(&error));
+            assert_eq!(inner.renames(), 1);
+            refuse();
+            backend.rename(&from, &to, false).await.unwrap();
+            assert_eq!(inner.renames(), 3);
+        }
+    }
+
     #[cfg(feature = "localfs")]
     #[tokio::test]
     async fn rename_reports_the_surviving_entry_in_both_name_modes() {
@@ -376,6 +403,10 @@ mod tests {
             let link = root.path().join(stored("link"));
             std::fs::write(root.path().join(&file), b"data").unwrap();
             symlink(&file, &link).unwrap();
+            let (destination, _) = backend
+                .open_handle(&path("file"), opts(OpenIntent::Open))
+                .await
+                .unwrap();
             let to = if folded { "FILE" } else { "file" };
             let from = path("link");
             let outcome = if checked {
@@ -389,6 +420,9 @@ mod tests {
             }
             .unwrap();
             assert_eq!(outcome, RenameOutcome::KeptDestination);
+            assert!(!destination.node().is_detached());
+            assert_eq!(destination.node().path(), path(&stored(to)));
+            Box::new(destination).close().await.unwrap();
             assert!(!link.is_symlink());
             assert!(root.path().join(stored(to)).is_file());
             let outcome = backend

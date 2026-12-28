@@ -15,6 +15,53 @@ use crate::instances;
 
 const ACCESS: u32 = RW | DELETE;
 
+#[cfg(feature = "encryption")]
+async fn cloned_encrypted_unlink_open_preserves_replacement() {
+    use smb_server::ShareBackend;
+
+    let td = tempdir().unwrap();
+    let (inner, counters) = Probe::new(td.path(), Counters::default());
+    let backend = encrypted_over(inner).await;
+    let server = Server::start(
+        SmbServer::builder()
+            .share(Share::new("share", backend.clone()).public())
+            .share(Share::new("other", backend.clone()).public()),
+    )
+    .await;
+    let mut a = server.client().await;
+    let mut b = Client::connect_with(server.addr, None, [2; 16], "other").await;
+    let name = "x".repeat(150);
+    let create = Create {
+        name: &name,
+        access: ACCESS,
+        disposition: FILE_CREATE,
+        ..Create::default()
+    };
+    let original = a.create(create.clone()).await.unwrap().file_id;
+    assert_eq!(a.set_delete(original, true).await, 0);
+
+    let other = b.open(&name, ACCESS, SHARE_ALL).await.unwrap();
+    assert_eq!(b.rename(other, "saved", false).await, 0);
+    b.close(other).await;
+    let replacement = b.create(create).await.unwrap().file_id;
+    assert_eq!(b.write(replacement, 0, b"new").await.unwrap(), 3);
+    b.close(replacement).await;
+    a.close(original).await;
+
+    let opens = Counters::get(&counters.opens);
+    let alias = name.to_uppercase().parse().unwrap();
+    let entry = backend.resolve_path(&alias).await.unwrap();
+    assert_ne!(entry.entry_index, 0);
+    let relisted = Counters::get(&counters.opens) != opens;
+    let reopened = a.open(&name, RW, SHARE_ALL).await.unwrap();
+    assert_eq!(a.read(reopened, 0, 3).await.unwrap(), b"new");
+    a.close(reopened).await;
+    assert!(
+        !relisted,
+        "a stale close discarded the replacement's cached name"
+    );
+}
+
 async fn single_share_rename_vs_closing_delete() {
     let td = tempdir().unwrap();
     let root = td.path();
@@ -613,5 +660,8 @@ instances! {
         delete_on_close_of_a_read_only_file_leaves_it_whole,
         #[cfg(unix)] deletion_rechecks_the_parent_after_open,
         #[cfg(target_os = "linux")] delete_on_close_keeps_a_directory_with_hidden_entries,
+    ],
+    encrypted_only: [
+        cloned_encrypted_unlink_open_preserves_replacement,
     ],
 }
