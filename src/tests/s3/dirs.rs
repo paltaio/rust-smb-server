@@ -1980,6 +1980,12 @@ async fn a_parent_move_preserves_the_new_case_of_a_nested_directory() {
         .unwrap();
     make_dir(&rig, "Top/sub/CHILD/nested").await;
     make_file(&rig, "Top/sub/CHILD/nested/file", b"data").await;
+    let file = rig
+        .smb
+        .create("Top\\sub\\CHILD\\nested\\file", open_rw())
+        .await
+        .unwrap();
+    assert_eq!(rig.smb.write(file.id, 0, b"edit").await, Ok(4));
     super::share::answer_listing(
         &rig.proxy,
         "Top/sub/",
@@ -1988,7 +1994,63 @@ async fn a_parent_move_preserves_the_new_case_of_a_nested_directory() {
     rig.proxy.inject(
         is_whole_listing("Top"),
         Fault::Reply(listing_reply(
-            &[("Top/sub/child/", 0), ("Top/sub/child/nested/", 0)],
+            &[
+                ("Top/sub/child/", 0),
+                ("Top/sub/child/nested/", 0),
+                ("Top/sub/child/nested/file", 4),
+            ],
+            &[],
+        )),
+        1,
+    );
+    rig.backend
+        .rename(&path("Top"), &path("top"), true)
+        .await
+        .unwrap();
+    assert_eq!(rig.smb.read(file.id, 0, 4).await.unwrap(), b"edit");
+    rig.smb.close(file.id).await;
+    assert_eq!(listed(&mut rig, "top\\sub").await, ["CHILD"]);
+    assert_eq!(listed(&mut rig, "top\\sub\\CHILD").await, ["nested"]);
+    assert_eq!(
+        rig.smb.contents("top\\sub\\CHILD\\nested\\file", 4).await,
+        b"edit"
+    );
+}
+
+#[tokio::test]
+async fn a_parent_move_keeps_an_edited_file_under_chained_directory_aliases() {
+    let mut rig = Rig::writable_with(held).await;
+    put(rig.store(), "Top/sub/child/", b"").await;
+    rig.backend
+        .rename(&path("Top/sub/child"), &path("Top/sub/CHILD"), true)
+        .await
+        .unwrap();
+    make_dir(&rig, "Top/sub/CHILD/nested").await;
+    rig.backend
+        .rename(
+            &path("Top/sub/CHILD/nested"),
+            &path("Top/sub/CHILD/NESTED"),
+            true,
+        )
+        .await
+        .unwrap();
+    make_dir(&rig, "Top/sub/CHILD/NESTED/inner").await;
+    let file = rig
+        .smb
+        .create("Top\\sub\\CHILD\\NESTED\\inner\\file", create_file())
+        .await
+        .unwrap();
+    assert_eq!(rig.smb.write(file.id, 0, b"edit").await, Ok(4));
+    for (prefix, old) in [
+        ("Top/sub/", "Top/sub/child/"),
+        ("Top/sub/CHILD/", "Top/sub/CHILD/nested/"),
+    ] {
+        super::share::answer_listing(&rig.proxy, prefix, listing_reply(&[], &[old]));
+    }
+    rig.proxy.inject(
+        is_whole_listing("Top"),
+        Fault::Reply(listing_reply(
+            &[("Top/sub/child/nested/inner/file", 4)],
             &[],
         )),
         1,
@@ -1998,10 +2060,14 @@ async fn a_parent_move_preserves_the_new_case_of_a_nested_directory() {
         .await
         .unwrap();
     assert_eq!(listed(&mut rig, "top\\sub").await, ["CHILD"]);
-    assert_eq!(listed(&mut rig, "top\\sub\\CHILD").await, ["nested"]);
+    assert_eq!(listed(&mut rig, "top\\sub\\CHILD").await, ["NESTED"]);
+    assert_eq!(rig.smb.read(file.id, 0, 4).await.unwrap(), b"edit");
+    rig.smb.close(file.id).await;
     assert_eq!(
-        rig.smb.contents("top\\sub\\CHILD\\nested\\file", 4).await,
-        b"data"
+        rig.smb
+            .contents("top\\sub\\CHILD\\NESTED\\inner\\file", 4)
+            .await,
+        b"edit"
     );
 }
 

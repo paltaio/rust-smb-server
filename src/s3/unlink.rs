@@ -56,6 +56,18 @@ pub(super) fn leave_batch(
     recorded: bool,
 ) -> SmbResult<Option<Left>> {
     if record.keys.is_empty() {
+        if batch.is_none() {
+            // No bucket key needs protection from a pending delete, but an
+            // older batch must not bring the local file back.
+            shared
+                .overlay
+                .flush_batches(cache, &[&record.id])
+                .map_err(disk_error)?;
+            if recorded {
+                cache.remove_record(&record.id).map_err(disk_error)?;
+            }
+            return Ok(None);
+        }
         return drop_record(shared, cache, tombs, batch, Some(&record.id), recorded);
     }
     cache

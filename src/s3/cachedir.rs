@@ -745,7 +745,7 @@ impl CacheDir {
             }
         }
 
-        self.finish_replacements(&mut found, prefix, fold, &mut live)?;
+        self.finish_replacements(&mut found, prefix, fold, &mut live, &mut recovered)?;
         let markers = self.recover_deletes(&mut found, prefix)?;
         let (batches, found): (Vec<_>, Vec<_>) = found
             .into_iter()
@@ -824,6 +824,12 @@ impl CacheDir {
             tombstone.keys.retain(|key| !exact.contains(key));
             tombstone.apart.retain(|key| !exact.contains(key));
             let id = &tombstone.id;
+            if recovered.pending_deletes.contains_key(id) {
+                if !tombstone.keys.is_empty() {
+                    recovered.tombstones.push(tombstone);
+                }
+                continue;
+            }
             if tombstone.keys.is_empty() {
                 if covered.contains(id) {
                     recovered.pending_deletes.insert(id.clone(), None);
@@ -932,7 +938,7 @@ impl CacheDir {
             };
             if let Some((_, _, Record::Entry(own))) =
                 found.iter().find(|(_, other, _)| *other == id)
-                && own.generation > entry.generation
+                && own.generation >= entry.generation
             {
                 entry = (**own).clone();
             }
@@ -973,6 +979,7 @@ impl CacheDir {
         prefix: &str,
         fold: bool,
         live: &mut HashSet<RecordId>,
+        recovered: &mut Recovered,
     ) -> io::Result<()> {
         let mut targets = HashMap::new();
         for (at, (_, _, record)) in found.iter().enumerate() {
@@ -1007,12 +1014,20 @@ impl CacheDir {
                 removed.insert(source_id.clone());
                 continue;
             }
-            self.retire(target)?;
-            if target.keys.is_empty() {
+            if let Err(error) = self.retire(target) {
+                if error.kind() != io::ErrorKind::StorageFull {
+                    return Err(error);
+                }
+                *self.pending.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((source_id.clone(), target.clone()));
+                recovered
+                    .pending_deletes
+                    .insert(id.clone(), Some(cache_error(error)));
+            } else if target.keys.is_empty() {
                 removed.insert(id.clone());
-            } else {
-                found[at].2 = Record::Tombstone(target.clone());
+                continue;
             }
+            found[at].2 = Record::Tombstone(target.clone());
         }
         found.retain(|(_, id, _)| !removed.contains(id));
         Ok(())
@@ -2372,10 +2387,9 @@ mod tests {
             });
             dir.hooks.disk_full.store(true, Ordering::SeqCst);
             dir.hooks.record_writes.store(1, Ordering::SeqCst);
-            assert!(matches!(
-                dir.recover("pre/fix", true),
-                Err(e) if e.kind() == io::ErrorKind::StorageFull
-            ));
+            let recovered = dir.recover("pre/fix", true).unwrap();
+            assert!(recovered.pending_deletes.contains_key(&target.id));
+            assert_eq!(recovered.tombstones, std::slice::from_ref(&target));
             assert!(!dir.data_path(&old.id).exists());
         }
         drop(dir);

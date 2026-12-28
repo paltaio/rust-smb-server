@@ -3,6 +3,7 @@
 //! answers. The entries then copy their objects and delete the old keys in
 //! the background, once records of their own have replaced the batch.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -516,18 +517,34 @@ impl Shared {
                 }
             }
         }
-        let mut aliases = HashMap::new();
+        let mut aliases = HashMap::<String, String>::new();
         for object in objects {
             if candidates.is_empty() {
                 break;
             }
+            // A nested move can name its old directory under the new parent.
+            let mut resolved = String::new();
+            let mut start = 0;
             for (at, _) in object.key.trim_end_matches('/').match_indices('/') {
                 let prefix = &object.key[..=at];
-                if let Some(marker) = candidates.remove(prefix)
+                resolved.push_str(&object.key[start..=at]);
+                start = at + 1;
+                if let Some(marker) = aliases.get(prefix) {
+                    resolved.clone_from(marker);
+                    continue;
+                }
+                if let Some((old, marker)) = candidates
+                    .remove_entry(prefix)
+                    .or_else(|| candidates.remove_entry(&resolved))
                     && self
-                        .same_directory(&object.key[..at], marker.trim_end_matches('/'), retry)
+                        .same_directory(
+                            old.trim_end_matches('/'),
+                            marker.trim_end_matches('/'),
+                            retry,
+                        )
                         .await?
                 {
+                    resolved.clone_from(&marker);
                     aliases.insert(prefix.to_owned(), marker);
                 }
             }
@@ -574,6 +591,19 @@ struct Listed {
     /// spells them in another case.
     same: HashSet<String>,
     aliases: HashMap<String, String>,
+}
+
+impl Listed {
+    fn resolved_key<'a>(&self, key: &'a str) -> Cow<'a, str> {
+        if !self.aliases.is_empty() {
+            for (at, _) in key.rmatch_indices('/') {
+                if let Some(marker) = self.aliases.get(&key[..=at]) {
+                    return Cow::Owned(format!("{marker}{}", &key[at + 1..]));
+                }
+            }
+        }
+        Cow::Borrowed(key)
+    }
 }
 
 /// What a move made: the batch record that holds the entries until they have
@@ -794,12 +824,13 @@ fn steps_for(
         if !can_open(rest) {
             return Err(SmbError::AccessDenied);
         }
+        let key = listed.resolved_key(&object.key);
         keys.push(object.key.clone());
         // An entry that holds the key stands for the object. Another spelling
         // of the key in a held slot is a different object, which would land
         // on the name the entry takes.
-        match held_keys.get(&slot(&object.key, fold)) {
-            Some(held) if *held == object.key => continue,
+        match held_keys.get(&slot(&key, fold)) {
+            Some(held) if *held == key => continue,
             Some(_) => return Err(SmbError::AccessDenied),
             None => {}
         }
@@ -829,17 +860,9 @@ fn steps_for(
     let mut taken: HashSet<Slot> = HashSet::new();
     taken.insert(slot(to, fold));
     let mut place = |key: &str| -> SmbResult<String> {
-        let name = below(key, &prefix).ok_or(SmbError::Sharing)?;
-        let mut new = join_key(to, name);
-        if !listed.aliases.is_empty() {
-            for (at, _) in key.rmatch_indices('/') {
-                if let Some(marker) = listed.aliases.get(&key[..=at]) {
-                    let parent = below(marker, &prefix).ok_or(SmbError::Sharing)?;
-                    new = join_key(to, &format!("{parent}{}", &key[at + 1..]));
-                    break;
-                }
-            }
-        }
+        let key = listed.resolved_key(key);
+        let name = below(&key, &prefix).ok_or(SmbError::Sharing)?;
+        let new = join_key(to, name);
         if dir_prefix(&new).len() > MAX_KEY_LEN {
             return Err(SmbError::NameInvalid);
         }

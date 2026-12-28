@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use super::fixture::{MIB, TestBucket, put};
+use super::moves::{all_records, crash, make, make_unrecorded, remote};
 use super::proxy::Proxy;
 use super::share::{Rig, reads, wait_until};
 use super::uploads::{is_put_of, left, stored, sync};
@@ -411,6 +412,214 @@ async fn a_delete_without_a_tombstone_stays_visible_until_the_worker_deletes_the
             .unwrap_err()
             .is_no_such_key()
     );
+}
+
+#[tokio::test]
+async fn replay_of_a_batch_delete_keeps_later_key_ownership() {
+    let mut rig = Rig::writable_with(|b| b.upload_delay(Duration::ZERO)).await;
+    if super::dirs::folds(&rig).await {
+        return;
+    }
+    put(rig.store(), "d/", b"").await;
+    put(rig.store(), "live", b"old").await;
+    put(rig.store(), "other", b"old").await;
+    let file = edit(&rig, "live", OpenIntent::Open).await;
+    file.write(0, b"new").await.unwrap();
+    file.close().await.unwrap();
+    for (from, to) in [("live", "other"), ("other", "d/file")] {
+        rig.backend
+            .rename(&path(from), &path(to), true)
+            .await
+            .unwrap();
+    }
+    let (reached, resume) = rig.backend.pause_after_batch();
+    rig.backend
+        .rename(&path("d"), &path("e"), false)
+        .await
+        .unwrap();
+    reached.notified().await;
+    let member = all_records(&rig)
+        .into_iter()
+        .find_map(|record| match record {
+            Record::Batch(batch) => batch.members.into_iter().find(|m| m.key == "e/file"),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(member.gone, ["live", "other"]);
+    assert!(member.apart.is_empty());
+    make(&mut rig, "live", b"replacement").await;
+    make(&mut rig, "OTHER", b"distinct").await;
+    rig.backend.hold_uploads(false);
+    wait_until("both new owners settle while the batch waits", || {
+        matches!(records(&rig).as_slice(), [own] if own.id == member.id && own.apart == ["other"])
+    })
+    .await;
+    let own = records(&rig).pop().unwrap();
+    assert_eq!(own.generation, member.generation);
+    assert_eq!(own.gone, ["other"]);
+    rig.backend.hold_uploads(true);
+    let hooks = rig.backend.hooks();
+    hooks.disk_full.store(true, SeqCst);
+    hooks.record_writes.store(usize::MAX, SeqCst);
+    rig.backend.unlink(&path("e/file")).await.unwrap();
+    assert_eq!(left(&rig, "tmp"), 1);
+    let (bucket, proxy, cache) = crash(rig, resume).await;
+    let rig = Rig::start(bucket, proxy, cache, |b| b).await;
+    let tomb = all_records(&rig)
+        .into_iter()
+        .find_map(|record| match record {
+            Record::Tombstone(tomb) if tomb.id == member.id => Some(tomb),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(tomb.keys, ["other"]);
+    assert_eq!(tomb.apart, ["other"]);
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(remote(&rig, "live").await.unwrap(), b"replacement");
+    assert_eq!(remote(&rig, "OTHER").await.unwrap(), b"distinct");
+    assert_eq!(remote(&rig, "other").await, None);
+}
+
+async fn unlink_local_with_pending_delete(recorded: bool) {
+    let (mut rig, mounted) = start().await;
+    put(rig.store(), "base", b"old").await;
+    let file = edit(&rig, "base", OpenIntent::Open).await;
+    file.write(0, b"new").await.unwrap();
+    file.flush().await.unwrap();
+    file.close().await.unwrap();
+    if recorded {
+        make(&mut rig, "local", &[1; 8192]).await;
+    } else {
+        make_unrecorded(&mut rig, "local", &[1; 8192]).await;
+    }
+    let hooks = rig.backend.hooks();
+    *hooks.volume.lock().unwrap() = (!mounted).then(|| volume(0));
+    hooks.disk_full.store(true, SeqCst);
+    hooks.record_writes.store(usize::MAX, SeqCst);
+    rig.backend.unlink(&path("base")).await.unwrap();
+    assert_eq!(left(&rig, "tmp"), 1);
+    assert_eq!(left(&rig, "records"), usize::from(recorded));
+    assert_eq!(left(&rig, "data"), 1);
+    let _padding = mounted.then(|| fill_volume(rig.cache_dir()));
+    rig.backend.unlink(&path("local")).await.unwrap();
+    assert_eq!(left(&rig, "data"), 0);
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(rig.backend.reserved_bytes(), 0);
+    if mounted {
+        let info = rig.backend.volume_info().await.unwrap();
+        assert!(info.caller_available_allocation_units > 0);
+    } else {
+        *hooks.volume.lock().unwrap() = Some(volume(8192));
+    }
+    hooks.record_writes.store(0, SeqCst);
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(left(&rig, "tmp"), 0);
+    assert!(rig.backend.failures().is_empty());
+    assert_eq!(remote(&rig, "base").await, None);
+    assert_eq!(remote(&rig, "local").await, None);
+}
+
+#[tokio::test]
+async fn a_recorded_local_file_can_free_space_for_a_pending_delete() {
+    unlink_local_with_pending_delete(true).await;
+}
+
+#[tokio::test]
+async fn an_unrecorded_local_file_can_free_space_for_a_pending_delete() {
+    unlink_local_with_pending_delete(false).await;
+}
+
+#[tokio::test]
+async fn settling_a_recovered_directory_keeps_the_file_tombstone() {
+    let rig = Rig::writable().await;
+    put(rig.store(), "d", b"file").await;
+    let file = edit(&rig, "d", OpenIntent::Open).await;
+    file.write(0, b"x").await.unwrap();
+    file.flush().await.unwrap();
+    file.close().await.unwrap();
+    let mut dir = records(&rig).pop().unwrap();
+    let (bucket, proxy, cache) = rig.stop().await;
+    let root = cache.path();
+    fs::rename(
+        root.join("records").join(dir.id.as_str()),
+        root.join("tmp").join(format!("{}.deleted", dir.id)),
+    )
+    .unwrap();
+    dir.id = crate::s3::cachedir::new_id().unwrap();
+    dir.is_dir = true;
+    dir.local = None;
+    dir.meta_pending = false;
+    dir.base = None;
+    fs::write(root.join("records").join(dir.id.as_str()), dir.encode()).unwrap();
+    let rig = Rig::start(bucket, proxy, cache, |mut b| {
+        b.fail_record_writes = true;
+        b
+    })
+    .await;
+    assert_eq!(records(&rig), [dir]);
+    rig.backend.hold_sweeps(true);
+    rig.backend.hooks().record_writes.store(0, SeqCst);
+    rig.backend.hold_uploads(false);
+    wait_until("the directory record settles", || records(&rig).is_empty()).await;
+    assert!(matches!(all_records(&rig).as_slice(), [Record::Tombstone(t)] if t.keys == ["d"]));
+    rig.backend.hold_sweeps(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(remote(&rig, "d").await, None);
+}
+
+#[tokio::test]
+async fn a_full_volume_defers_retiring_a_replaced_file_without_data() {
+    let (rig, mounted) = start().await;
+    put(rig.store(), "old", b"target").await;
+    put(rig.store(), "src", b"replacement").await;
+    rig.backend
+        .rename(&path("old"), &path("dst"), false)
+        .await
+        .unwrap();
+    let hooks = rig.backend.hooks();
+    hooks.disk_full.store(true, SeqCst);
+    hooks.record_write_skips.store(1, SeqCst);
+    hooks.record_writes.store(usize::MAX, SeqCst);
+    rig.backend
+        .rename(&path("src"), &path("dst"), true)
+        .await
+        .unwrap();
+    let before = records(&rig);
+    assert_eq!(before.len(), 2);
+    let target = before.iter().find_map(|r| r.replaces.as_ref()).unwrap();
+    assert_eq!(target.keys, ["old"]);
+    assert!(
+        !rig.cache_dir()
+            .join("data")
+            .join(target.id.as_str())
+            .exists()
+    );
+    let (bucket, proxy, cache) = rig.stop().await;
+    let padding = mounted.then(|| fill_volume(cache.path()));
+    let rig = Rig::start(bucket, proxy, cache, |mut b| {
+        b.cache_volume = (!mounted).then(|| volume(0));
+        b.fail_record_writes = !mounted;
+        b
+    })
+    .await;
+    assert_eq!(rig.backend.failures().len(), 1);
+    assert_eq!(rig.backend.failures()[0].0, "old");
+    if let Some(file) = padding {
+        file.set_len(0).unwrap();
+    } else {
+        let hooks = rig.backend.hooks();
+        *hooks.volume.lock().unwrap() = Some(volume(2 << 20));
+        hooks.record_writes.store(0, SeqCst);
+    }
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(remote(&rig, "dst").await.unwrap(), b"replacement");
+    assert_eq!(remote(&rig, "old").await, None);
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(left(&rig, "conflicts"), 0);
+    assert!(rig.backend.failures().is_empty());
 }
 
 #[tokio::test]

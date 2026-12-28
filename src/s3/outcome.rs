@@ -329,7 +329,7 @@ fn update_record(shared: &Shared, entry: &Arc<Entry>) -> SmbResult<()> {
     if update != RecordUpdate::Remove {
         return persist_held(shared, entry, true);
     }
-    let key = entry.state().key.clone();
+    let key = entry.state().write_key();
     let tombs = shared.overlay.lock_tombs();
     shared
         .overlay
