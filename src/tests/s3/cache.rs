@@ -6,16 +6,17 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use super::fixture::{MIB, TestBucket, put};
-use super::moves::{all_records, crash, make, make_unrecorded, remote};
+use super::moves::{all_records, crash, is_delete, make, make_unrecorded, remote};
 use super::proxy::Proxy;
-use super::share::{Rig, reads, wait_until};
+use super::share::{Rig, reads, wait_until, writable_builder};
 use super::uploads::{is_put_of, left, stored, sync};
 use super::writes::records;
 use crate::s3::cachedir::RecordOp;
-use crate::s3::record::{BatchRecord, Record, RecordId};
+use crate::s3::record::{BatchRecord, EntryRecord, Record, RecordId};
 use crate::tests::util::scratch_dir;
 use crate::{
-    FileTimes, Handle, OpenIntent, OpenOptions, ShareBackend, SmbError, SmbPath, VolumeInfo,
+    FileTimes, Handle, OpenIntent, OpenOptions, S3Error, ShareBackend, SmbError, SmbPath,
+    VolumeInfo,
 };
 
 fn volume(free: u64) -> VolumeInfo {
@@ -652,6 +653,112 @@ async fn restart_finishes_unlink_on_either_side_of_data_removal() {
         assert_eq!(super::moves::remote(&rig, "doc").await, None);
         assert_eq!(left(&rig, "tmp"), 0);
     }
+}
+
+#[tokio::test]
+async fn a_delete_marker_without_identity_cannot_change_buckets() {
+    let rig = blocked().await;
+    let id = records(&rig).pop().unwrap().id;
+    let hooks = rig.backend.hooks();
+    hooks.disk_full.store(true, SeqCst);
+    hooks.record_writes.store(usize::MAX, SeqCst);
+    rig.backend.unlink(&path("base")).await.unwrap();
+    assert_eq!(left(&rig, "records"), 0);
+    assert_eq!(left(&rig, "data"), 0);
+    let (_, proxy, cache) = rig.stop().await;
+    let marker = cache.path().join("tmp").join(format!("{id}.deleted"));
+    let bytes = fs::read(&marker).unwrap();
+    let identity = cache.path().join("identity");
+    fs::remove_file(&identity).unwrap();
+
+    let other = TestBucket::new().await;
+    put(&other.client, "base", b"other bucket").await;
+    let built = writable_builder(&other, proxy.addr, cache.path())
+        .held_uploads(false)
+        .build()
+        .await;
+    if let Ok(backend) = &built {
+        sync(backend).await.unwrap();
+    }
+    assert_eq!(proxy.count(is_delete), 0);
+    assert!(matches!(built, Err(S3Error::InvalidArgument(why)) if why.contains("no identity")));
+    assert!(!identity.exists());
+    assert_eq!(fs::read(marker).unwrap(), bytes);
+}
+
+async fn recover_damaged_marker(damage: impl FnOnce(EntryRecord) -> Vec<u8>) {
+    let mut rig = Rig::writable().await;
+    put(rig.store(), "doc", b"old").await;
+    let file = edit(&rig, "doc", OpenIntent::Open).await;
+    file.write(0, b"new").await.unwrap();
+    file.flush().await.unwrap();
+    file.close().await.unwrap();
+    let mut doc = records(&rig).pop().unwrap();
+    make(&mut rig, "keep", b"pending").await;
+    let (bucket, proxy, cache) = rig.stop().await;
+    let root = cache.path().to_owned();
+    let marker = root.join("tmp").join(format!("{}.deleted", doc.id));
+    let damaged = damage(doc.clone());
+    fs::write(&marker, &damaged).unwrap();
+    fs::remove_file(root.join("records").join(doc.id.as_str())).unwrap();
+    doc.local = None;
+    doc.gone.push("obsolete".into());
+    let batch = BatchRecord {
+        id: crate::s3::cachedir::new_id().unwrap(),
+        members: vec![doc],
+    };
+    fs::write(root.join("records").join(batch.id.as_str()), batch.encode()).unwrap();
+
+    let rig = Rig::start(bucket, proxy, cache, |b| b).await;
+    assert!(!marker.exists());
+    assert!(matches!(records(&rig).as_slice(), [entry] if entry.key == "keep"));
+    let conflicts = root.join("conflicts");
+    let saved = fs::read_dir(conflicts)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .find(|path| fs::read(path).unwrap() == damaged)
+        .unwrap();
+    assert_eq!(fs::read(saved.with_extension("data")).unwrap(), b"new");
+    let rig = rig.restart_with(|b| b.held_uploads(false)).await;
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(rig.proxy.count(is_delete), 0);
+    assert_eq!(remote(&rig, "doc").await.unwrap(), b"old");
+    assert_eq!(remote(&rig, "keep").await.unwrap(), b"pending");
+    assert_eq!(left(&rig, "conflicts"), 2);
+    assert_eq!(left(&rig, "records"), 0);
+}
+
+#[tokio::test]
+async fn a_truncated_delete_marker_moves_to_conflicts() {
+    recover_damaged_marker(|doc| {
+        let mut bytes = doc.encode().into_bytes();
+        bytes.pop();
+        bytes
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_malformed_delete_marker_moves_to_conflicts() {
+    recover_damaged_marker(|_| b"invalid record\n".to_vec()).await;
+}
+
+#[tokio::test]
+async fn a_delete_marker_with_another_id_moves_to_conflicts() {
+    recover_damaged_marker(|mut doc| {
+        doc.id = crate::s3::cachedir::new_id().unwrap();
+        doc.encode().into_bytes()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_delete_marker_with_the_wrong_key_moves_to_conflicts() {
+    recover_damaged_marker(|mut doc| {
+        doc.key = "other".into();
+        doc.encode().into_bytes()
+    })
+    .await;
 }
 
 async fn replay_shared_delete(existing: bool) {

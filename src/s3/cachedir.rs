@@ -9,7 +9,7 @@
 //! data/<id>     the local data of an entry
 //! records/<id>  the record of an entry or tombstone
 //! conflicts/    records and data files that could not be used
-//! tmp/          files on their way to the other directories
+//! tmp/          staged writes and committed unlinks (<id>.deleted)
 //! ```
 //!
 //! An id is 128 random bits as 32 hexadecimal digits.
@@ -232,19 +232,22 @@ impl CacheDir {
             hooks: Hooks::default(),
         };
 
+        let temporary = list_names(&root.join("tmp")).map_err(cache_error)?;
         match fs::read(root.join("identity")) {
             Ok(found) if found == identity.as_bytes() => {}
             Ok(_) => return Err(mismatch()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                for name in ["records", "data"] {
-                    if !list_names(&root.join(name))
+                if temporary.iter().any(|name| deleted_id(name).is_some())
+                    || !list_names(&root.join("records"))
                         .map_err(cache_error)?
                         .is_empty()
-                    {
-                        return Err(S3Error::InvalidArgument(
-                            "the cache directory has files and no identity",
-                        ));
-                    }
+                    || !list_names(&root.join("data"))
+                        .map_err(cache_error)?
+                        .is_empty()
+                {
+                    return Err(S3Error::InvalidArgument(
+                        "the cache directory has files and no identity",
+                    ));
                 }
                 dir.write_file("identity", root.join("identity"), identity)
                     .map_err(cache_error)?;
@@ -252,7 +255,7 @@ impl CacheDir {
             Err(e) => return Err(cache_error(e)),
         }
 
-        for name in list_names(&root.join("tmp")).map_err(cache_error)? {
+        for name in temporary {
             if deleted_id(&name).is_some() {
                 continue;
             }
@@ -746,7 +749,7 @@ impl CacheDir {
         }
 
         self.finish_replacements(&mut found, prefix, fold, &mut live, &mut recovered)?;
-        let markers = self.recover_deletes(&mut found, prefix)?;
+        let markers = self.recover_deletes(&mut found, prefix, &mut live)?;
         let (batches, found): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|(_, _, record)| matches!(record, Record::Batch(_)));
@@ -906,8 +909,23 @@ impl CacheDir {
         &self,
         found: &mut Vec<(OsString, RecordId, Record)>,
         prefix: &str,
+        live: &mut HashSet<RecordId>,
     ) -> io::Result<HashSet<RecordId>> {
         let mut markers = HashSet::new();
+        let mut damaged = HashSet::new();
+        // A full disk can leave an older batch in place across restarts.
+        // The conflict name retains the member id even if its bytes are lost.
+        if found.iter().any(|(_, _, r)| matches!(r, Record::Batch(_))) {
+            for file in fs::read_dir(self.root.join("conflicts"))? {
+                let name = file?.file_name();
+                if let Some((saved, marker)) = name.to_str().and_then(|s| s.split_once('.'))
+                    && RecordId::parse(saved).is_some()
+                    && let Some(id) = deleted_id(OsStr::new(marker))
+                {
+                    damaged.insert(id);
+                }
+            }
+        }
         let mut claimed = HashSet::new();
         for (_, _, record) in found.iter() {
             if let Record::Tombstone(tomb) = record {
@@ -918,56 +936,118 @@ impl CacheDir {
             let Some(id) = deleted_id(&name) else {
                 continue;
             };
-            if found
+            let own = found
                 .iter()
-                .any(|(_, other, record)| *other == id && matches!(record, Record::Tombstone(_)))
-            {
+                .find(|(_, other, _)| *other == id)
+                .map(|(_, _, record)| record);
+            let mut tomb = match self.read_delete(&id, prefix, own) {
+                Ok(tomb) => tomb,
+                Err(reason) => {
+                    match self.quarantine_delete(&id, own) {
+                        Ok(saved) => {
+                            error!(%id, %reason, %saved, "a pending deletion was moved to conflicts")
+                        }
+                        Err(error) => {
+                            error!(%id, %reason, %error, "could not move a pending deletion to conflicts");
+                            live.insert(id.clone());
+                        }
+                    }
+                    damaged.insert(id);
+                    continue;
+                }
+            };
+            if matches!(own, Some(Record::Tombstone(_))) {
                 self.clear_deleted(&id)?;
                 continue;
             }
-            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid pending deletion");
-            let bytes = read_capped(&self.deleted_path(&id))?;
-            let mut entry = match Record::decode(&bytes).map_err(|_| invalid())? {
-                Record::Entry(entry) if entry.id == id => *entry,
-                Record::Batch(batch) => batch
-                    .members
-                    .into_iter()
-                    .find(|m| m.id == id)
-                    .ok_or_else(invalid)?,
-                _ => return Err(invalid()),
-            };
-            if let Some((_, _, Record::Entry(own))) =
-                found.iter().find(|(_, other, _)| *other == id)
-                && own.generation >= entry.generation
-            {
-                entry = (**own).clone();
-            }
-            if entry.is_dir || entry.key != join_key(prefix, &entry.path) {
-                return Err(invalid());
-            }
-            let mut keys = entry.gone;
-            if (entry.remote || entry.base.is_some_and(|base| base.key == entry.key))
-                && !keys.contains(&entry.key)
-            {
-                keys.push(entry.key);
-            }
-            if !keys.iter().all(|key| key.starts_with(&dir_prefix(prefix))) {
-                return Err(invalid());
-            }
-            entry.apart.retain(|key| !claimed.contains(key));
-            keys.retain(|key| claimed.insert(key.clone()));
-            let tomb = TombstoneRecord {
-                id: id.clone(),
-                keys,
-                apart: entry.apart,
-            };
+            tomb.apart.retain(|key| !claimed.contains(key));
+            tomb.keys.retain(|key| claimed.insert(key.clone()));
             ignore_missing(fs::remove_file(self.data_path(&id)))?;
             // Only write the tombstone after the live entries have claimed their keys.
             markers.insert(id.clone());
             found.retain(|(_, other, _)| *other != id);
             found.push((OsString::from(id.as_str()), id, Record::Tombstone(tomb)));
         }
+        if !damaged.is_empty() {
+            found.retain_mut(|(_, id, record)| match record {
+                Record::Entry(_) => !damaged.contains(id),
+                Record::Batch(batch) => {
+                    batch.members.retain(|member| !damaged.contains(&member.id));
+                    true
+                }
+                Record::Tombstone(_) => true,
+            });
+        }
         Ok(markers)
+    }
+
+    fn read_delete(
+        &self,
+        id: &RecordId,
+        prefix: &str,
+        own: Option<&Record>,
+    ) -> io::Result<TombstoneRecord> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid pending deletion");
+        let bytes = read_capped(&self.deleted_path(id))?;
+        let mut entry = match Record::decode(&bytes).map_err(io::Error::other)? {
+            Record::Entry(entry) if entry.id == *id => *entry,
+            Record::Batch(batch) => batch
+                .members
+                .into_iter()
+                .find(|m| m.id == *id)
+                .ok_or_else(invalid)?,
+            _ => return Err(invalid()),
+        };
+        let inside = dir_prefix(prefix);
+        let valid = |entry: &EntryRecord| {
+            !entry.is_dir
+                && entry.key == join_key(prefix, &entry.path)
+                && entry.gone.iter().all(|key| key.starts_with(&inside))
+        };
+        if !valid(&entry) || matches!(own, Some(Record::Batch(_))) {
+            return Err(invalid());
+        }
+        if let Some(Record::Entry(own)) = own
+            && own.generation >= entry.generation
+        {
+            if !valid(own) {
+                return Err(invalid());
+            }
+            entry = (**own).clone();
+        }
+        let mut keys = entry.gone;
+        if (entry.remote || entry.base.is_some_and(|base| base.key == entry.key))
+            && !keys.contains(&entry.key)
+        {
+            keys.push(entry.key);
+        }
+        Ok(TombstoneRecord {
+            id: id.clone(),
+            keys,
+            apart: entry.apart,
+        })
+    }
+
+    fn quarantine_delete(&self, id: &RecordId, own: Option<&Record>) -> io::Result<String> {
+        let saved = format!("{}.{id}", new_id()?);
+        let conflicts = self.root.join("conflicts");
+        self.move_data(id, &conflicts.join(format!("{saved}.data")))?;
+        sync_dir(&conflicts)?;
+        if matches!(own, Some(Record::Entry(_))) {
+            fs::rename(
+                self.record_path(id),
+                conflicts.join(format!("{saved}.record")),
+            )?;
+            sync_dir(&conflicts)?;
+            self.sync_records()?;
+        }
+        fs::rename(
+            self.deleted_path(id),
+            conflicts.join(format!("{saved}.deleted")),
+        )?;
+        sync_dir(&conflicts)?;
+        sync_dir(&self.root.join("tmp"))?;
+        Ok(saved)
     }
 
     /// Resolve moves before checking for duplicate names. A missing target
@@ -2438,6 +2518,67 @@ mod tests {
         assert_eq!(recovered.tombstones.len(), 2);
         assert!(recovered.tombstones.contains(&target));
         assert!(recovered.tombstones.contains(&delete));
+    }
+
+    #[test]
+    fn a_damaged_delete_marker_does_not_replace_a_committed_tombstone() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let saved = tombstone(&dir, &["pre/fix/old"]);
+        fs::write(dir.deleted_path(&saved.id), b"broken").unwrap();
+        for _ in 0..2 {
+            let recovered = dir.recover("pre/fix", false).unwrap();
+            assert_eq!(recovered.tombstones, std::slice::from_ref(&saved));
+            assert!(!dir.deleted_path(&saved.id).exists());
+            assert_eq!(conflicts(temp.path()).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_damaged_delete_marker_blocks_an_older_batch_across_restarts() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let old = entry("doc", None);
+        store(&dir, &old, None);
+        let older = batch(&dir, vec![entry("keep", None), moved(&old, "stale")]);
+        fs::write(dir.deleted_path(&old.id), b"broken").unwrap();
+        dir.hooks.disk_full.store(true, Ordering::SeqCst);
+        dir.hooks.record_writes.store(usize::MAX, Ordering::SeqCst);
+        let recovered = dir.recover("pre/fix", false).unwrap();
+        assert_eq!(keys_of(&recovered), ["pre/fix/keep"]);
+        assert!(recovered.tombstones.is_empty());
+        assert!(dir.record_path(&older).exists());
+        assert!(!dir.deleted_path(&old.id).exists());
+        assert_eq!(conflicts(temp.path()).len(), 2);
+        drop(dir);
+
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let again = dir.recover("pre/fix", false).unwrap();
+        assert_eq!(keys_of(&again), ["pre/fix/keep"]);
+        assert!(again.tombstones.is_empty());
+        assert!(!dir.deleted_path(&old.id).exists());
+        assert!(!dir.record_path(&older).exists());
+        assert!(!dir.record_path(&old.id).exists());
+        assert!(conflicts(temp.path()).iter().any(|name| {
+            fs::read(temp.path().join("conflicts").join(name)).unwrap() == b"broken"
+        }));
+    }
+
+    #[test]
+    fn an_unreadable_delete_marker_keeps_its_data_until_both_can_move() {
+        let temp = scratch_dir();
+        let dir = CacheDir::open(temp.path(), &who()).unwrap();
+        let id = new_id().unwrap();
+        fs::create_dir(dir.deleted_path(&id)).unwrap();
+        fs::write(dir.data_path(&id), b"data").unwrap();
+        dir.hooks.data_moves.store(1, Ordering::SeqCst);
+        assert!(dir.recover("pre/fix", false).unwrap().tombstones.is_empty());
+        assert!(dir.deleted_path(&id).is_dir());
+        assert_eq!(fs::read(dir.data_path(&id)).unwrap(), b"data");
+        assert!(dir.recover("pre/fix", false).unwrap().tombstones.is_empty());
+        assert!(!dir.deleted_path(&id).exists());
+        assert!(!dir.data_path(&id).exists());
+        assert_eq!(conflicts(temp.path()).len(), 2);
     }
 
     fn recover_idle(own_record: bool) {
