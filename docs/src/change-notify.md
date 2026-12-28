@@ -21,4 +21,8 @@ On Linux, `LocalFsBackend` watches via inotify:
 - If a folder exceeds that limit, or hits `fs.inotify.max_user_watches` or `fs.inotify.max_user_instances`, it only receives changes made through the server and a warning is logged once.
 - Call `.watch_host_changes(false)` on the backend to disable host watching.
 
+For up to 5 seconds after an SMB create, delete, or rename, the server drops one matching inotify report in the watched directory.
+
+The server also drops content and attribute reports while an SMB handle has write access to the entry's data or attributes. It drops those reports for the same name for up to 5 seconds after reporting a change or closing a handle that wrote data or changed extended attributes. A host program's write during that time can go unreported.
+
 On other platforms, only changes made through the server are reported.

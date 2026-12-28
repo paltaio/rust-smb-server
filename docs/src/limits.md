@@ -10,12 +10,15 @@ All limits and timeouts are configured on `SmbServer::builder()`.
 | `max_sessions_per_connection` | 64 | `STATUS_INSUFFICIENT_RESOURCES` |
 | `max_trees_per_session` | 128 | `STATUS_INSUFFICIENT_RESOURCES` |
 | `max_opens_per_connection` | 16384 | `STATUS_INSUFFICIENT_RESOURCES` |
+| `max_directory_cursor_bytes` | 64 MiB per connection | `STATUS_INSUFFICIENT_RESOURCES` on `QUERY_DIRECTORY` |
 | `max_locks_per_open` | 1024 | `STATUS_INSUFFICIENT_RESOURCES` |
 | `max_disconnected_opens` | 4096 | See [durable handles](durable-handles.md) |
 
 `max_read_size` and `max_write_size` set the largest allowed `READ` and `WRITE` sizes. The default is 1 MiB, with a range of 64 KiB to 8 MiB.
 
 `ConfigHandle::set_max_opens_per_connection` updates the open-handle limit at runtime.
+
+`max_directory_cursor_bytes` limits the memory a connection keeps for directory listings. When only one listing is active, its entries may exceed the limit. The server releases entries as it returns each page, but saved search patterns count toward the limit even after a listing ends.
 
 ## Timeouts
 

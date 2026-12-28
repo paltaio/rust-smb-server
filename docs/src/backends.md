@@ -70,6 +70,19 @@ let share = Share::new("s3", s3.clone()).user("alice", Access::ReadWrite);
 | `read_chunk(bytes)` | 8 MiB | Size of ranged object reads, 64 KiB to 32 MiB |
 | `max_dir_rename_objects(n)` | 10000 | Maximum objects a renamed directory may contain. See [limitations](limitations.md#renames-and-deletes) |
 
+An object can hold at most 50,000 GiB (10,000 parts of 5 GiB each). A write or truncate that would exceed this size fails with `SmbError::DiskFull` (`STATUS_DISK_FULL`).
+
+### SHA-256 on aarch64
+
+On aarch64 Linux and macOS, enable `sha2/asm` in the application to use the CPU's SHA-256 instructions when available. This speeds up S3 payload hashing and HMAC-SHA-256 signing for SMB 2.0.2 and 2.1.
+
+```toml
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+```
+
+`smb-server` leaves `sha2/asm` off by default. The pure Rust SHA-256 implementation needs no C compiler or assembler for cross-compilation or Windows builds.
+
 ### Cache directory
 
 Stores every change that has not reached the bucket yet: file data, times, attributes, renames, and deletes. It must live on durable local storage; losing the directory loses those changes. On Windows, it must be on a local NTFS or ReFS volume; `build()` rejects paths on an SMB share or mapped network drive.
@@ -81,11 +94,29 @@ Stores every change that has not reached the bucket yet: file data, times, attri
 - Building a backend on a cache directory with pending changes restores those files, times, renames, and deletes and uploads them without waiting for `upload_delay`. It also retries previously failed uploads and aborts leftover multipart uploads.
 - Data that cannot be read back is moved to the `conflicts` subdirectory inside the cache directory, with an error logged.
 
+Before downgrading to `smb-server` 0.12.2, stop writes and wait for `sync()` to succeed. Pending changes in the cache directory can contain recovery fields that 0.12.2 cannot read.
+
+### Retries
+
+For each store request a client waits on, the backend makes at most five attempts. All attempts share the client request's `request_timeout` (30 seconds by default). Background uploads and copies have no such deadline or attempt limit.
+
+- The backend retries transport errors, idle timeouts, and HTTP 408, 429, 500, 502, 503, and 504.
+- It also retries `SlowDown`, `InternalError`, `ServiceUnavailable`, and `OperationAborted` with any status, and `RequestTimeout` with HTTP 400. Only background requests retry HTTP 403 with `RequestTimeTooSkewed`.
+- Other HTTP errors are permanent, including 507 and 52x without a retryable error code, but the backend retries 524 with `SlowDown`.
+
+For `CopyObject` and `UploadPartCopy`, the backend retries after 60 seconds without a response or between response chunks. A copy can take longer than 60 seconds if the store keeps sending data. If every attempt stalls, `sync()` can wait indefinitely.
+
 ### Uploads and shutdown
 
 A file is uploaded `upload_delay` after its last modification, whether open or closed. Opening a file without overwriting it, or closing it, does not count as a modification.
 
-`sync()` waits until every change made before the call reaches the bucket. It waits through transient errors and a full cache disk, but returns early with an error if a change fails permanently (other changes may still be in flight). `failures()` lists paths that failed permanently along with their errors. Listed paths are not retried until the next `build()` on the cache directory. Files moved to `conflicts` and deletes rejected by the store do not appear in `failures()`; they only cause `sync()` to fail.
+`sync()` waits for all changes made before the call to reach the bucket, even if uploads encounter [transient errors](#retries) or the cache disk fills up. If a change fails permanently or a recovered file needs more space than the cache has, `sync()` returns an error while other changes may still be in flight.
+
+`failures()` lists the path and error for each permanent upload failure. The backend retries those uploads only on the next `build()` with the same cache directory.
+
+The list also includes recovered files waiting for disk space and deletes whose records could not be saved. The backend keeps retrying both while it runs.
+
+Files moved to `conflicts` and objects the store refuses to delete after a file is removed cause `sync()` to fail without appearing in `failures()`.
 
 Dropping the last clone of the backend stops background uploads. Call `sync()` after `serve()` returns, even if `serve()` failed:
 

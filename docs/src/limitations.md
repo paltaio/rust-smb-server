@@ -14,10 +14,26 @@ Not supported:
 - Transports other than direct TCP (NetBIOS sessions, QUIC, RDMA)
 - SMB extended attributes with `LocalFsBackend` on macOS (macOS xattrs are exposed as named streams instead)
 - Security descriptors, quotas
-- Reparse points
+- Serving reparse points to SMB clients
 - Previous Versions snapshots
 - Time Machine
 - Discovery over NetBIOS
+
+## Request handling
+
+The server dispatches SMB2 requests one at a time on each connection. A slow backend call delays later requests on that connection. Blocking byte-range locks, lease break waits, and `CHANGE_NOTIFY` can return `STATUS_PENDING`. The server then accepts later requests, including `CANCEL`, while the operation waits.
+
+File and directory renames take an exclusive lock on the share. A rename waits for opens, deletes, and watch registrations that hold the shared lock. Once a rename queues, new opens and other operations that need the lock wait behind it, even in unrelated directories on the same share. On Windows, the server releases the lock between [rename attempts](backends.md#localfsbackend), allowing those operations to run.
+
+## Signing on aarch64
+
+On aarch64, SHA-256 runs in software unless [`sha2/asm` is enabled](backends.md#sha-256-on-aarch64).
+
+## LocalFsBackend on Windows
+
+`LocalFsBackend` allows listing, renaming, and deleting non-name-surrogate reparse points. Opening one for data access fails with `SmbError::SpecialFile` (`STATUS_IO_REPARSE_TAG_NOT_HANDLED`).
+
+Transparent rehydration of Windows Server Data Deduplication files and Windows Cloud Files placeholders is unsupported. Interaction with live deduplication and cloud filters is untested.
 
 ## S3 backend
 
@@ -27,7 +43,7 @@ See [backends](backends.md#s3backend) for how `S3Backend` works and for the sett
 
 - Run only one server per bucket prefix. Concurrent writers to the same keys are last-writer-wins. Only a file partially modified by the server whose object was concurrently changed or deleted is moved to the `conflicts` subdirectory of the cache directory; the bucket keeps the other version.
 - A crash, or stopping without `sync()`, can lose file data written since it was last recorded in the cache directory. An unrecorded new file is lost; an unrecorded modification reverts to what is in the bucket. See [cache directory](backends.md#cache-directory) for when data is recorded.
-- The maximum file size is bounded by the free space on the cache disk. Writes that do not fit fail with `STATUS_DISK_FULL`.
+- Both free space on the cache disk and the [S3 object size limit](backends.md#s3backend) restrict file size. Writes that do not fit fail with `STATUS_DISK_FULL`.
 - Modifying part of a large file downloads the rest of the file and re-uploads the entire object.
 - Server-side copy reads and writes data through the server.
 - On Windows hosts, directory entries in the cache directory are not fsynced.
@@ -54,7 +70,7 @@ See [backends](backends.md#s3backend) for how `S3Backend` works and for the sett
 - Renames that form a cycle (such as swapping two names through a third) download and re-upload one file per cycle; that file must fit in the free space on the cache disk.
 - When a file takes the name of a directory (or vice versa), the new object is uploaded after the old name's object is deleted. If that delete can only happen after the new object is written (for example, swapping a file and a directory, or moving a directory's only file onto the directory's name), the new object is written without waiting. Object stores that represent directories as real folders reject this, leaving the entry in `failures()` until the next backend is built.
 - Copying an object for a rename or timestamp update applies the bucket's default ACL rather than preserving the original ACL.
-- Copy requests do not attach an ETag condition to the source; if another writer replaces the source concurrently, the copy uses the replacement.
+- Copies to a different key and multipart copies do not check the source ETag. A concurrent replacement can change what gets copied.
 - If the store rejects copying an object onto itself, timestamp and attribute changes on files larger than `part_size` are not persisted, and the server logs a warning.
 
 ### Names and listings
@@ -70,7 +86,7 @@ See [backends](backends.md#s3backend) for how `S3Backend` works and for the sett
 
 ### Reads and the store
 
-- Store requests for a single client request stop at `request_timeout`; slow responses fail with `STATUS_UNEXPECTED_IO_ERROR`.
+- Store requests for a single client request stop at `request_timeout`. Slow responses fail with `STATUS_UNEXPECTED_IO_ERROR`. Background copies can [retry indefinitely](backends.md#retries) if the store sends no data for 60 seconds on each attempt.
 - Changes made outside the server do not trigger change notifications and can take up to `metadata_ttl` to become visible.
 - If an object is replaced outside the server, an open handle keeps reading cached chunks of the old version (up to 4 chunks per version, 128 MiB total) until it requests an uncached chunk, which fetches the new version.
 - For versioned buckets, see [lifecycle rules](backends.md#lifecycle-rules).
@@ -96,6 +112,7 @@ See [encrypted storage](encrypted-storage.md) for how `EncryptedBackend` works a
 - A write that leaves a gap of blocks after a partial last block first pads that block with zeros. A crash between padding and writing can leave the file extended by the padding alone.
 - A write that fails at or past the previous end of the stored file truncates the file back to that end (or to the end of the padded last block once written), keeping existing data blocks readable. If that truncation also fails, a trailing fragment remains. The next write or truncate strips fragments up to 28 bytes; longer fragments are read as a partial last block and fail authentication.
 - A write that fails while overwriting existing blocks can tear them (for example, on a full disk where overwriting requires allocating new space).
+- To shrink a file to a position inside a block, the backend truncates the stored file at the start of that block and writes back the bytes to keep. If the write fails, the file can end at the block boundary and lose those bytes.
 - Reading a damaged block fails with `STATUS_UNEXPECTED_IO_ERROR`. See [damaged blocks](encrypted-storage.md#damaged-blocks).
 
 ### Names
