@@ -1812,8 +1812,7 @@ impl FileTable {
         let mut counts = HashMap::new();
         for node in files.nodes.values() {
             let mut state = node.state();
-            let same_file = state.key == source
-                || (directory && matches!(state.key, FileKey::Path(_) | FileKey::Live(_)));
+            let same_file = state.key == source;
             let watch = directory && state.is_directory;
             let mut moved_open = false;
             for entry in &mut state.opens {

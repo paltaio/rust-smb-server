@@ -616,6 +616,64 @@ async fn rename_keeps_the_open_path_of_a_case_twin() {
 }
 
 #[tokio::test]
+async fn directory_rename_keeps_the_open_path_of_a_case_twin() {
+    let mut rig = Rig::writable_with(held).await;
+    if folds_case(&rig).await {
+        return;
+    }
+    assert!(!rig.backend.capabilities().case_sensitive);
+    put(rig.store(), "DIR/child", "upper").await;
+    put(rig.store(), "dir/child", "lower").await;
+    let spec = Spec::DIR.access(READ | DELETE);
+    let upper = rig.smb.create("DIR", spec).await.unwrap();
+    let lower = rig.smb.create("dir", spec).await.unwrap();
+    assert_eq!(rig.smb.rename(upper.id, "OTHER").await, 0);
+    let share = rig.smb.state.find_share("home").await.unwrap();
+    assert!(share.files.path_is_open(&path("dir"), true));
+    assert_eq!(rig.smb.rename(lower.id, "lower").await, 0);
+    rig.smb.close_all().await;
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert_eq!(remote(&rig, "OTHER/child").await.unwrap(), b"upper");
+    assert_eq!(remote(&rig, "lower/child").await.unwrap(), b"lower");
+}
+
+#[tokio::test]
+async fn directory_rename_keeps_a_displaced_handles_path_and_delete_mark() {
+    let mut rig = Rig::writable_with(held).await;
+    let mut other = Smb::new(rig.backend.clone()).await;
+    let spec = Spec::DIR.access(READ | DELETE);
+    let stale = rig
+        .smb
+        .create("dir", create_dir().access(READ | DELETE))
+        .await
+        .unwrap();
+    assert_eq!(rig.smb.set_delete(stale.id).await, 0);
+    let source = other.create("dir", spec).await.unwrap();
+    assert_eq!(other.rename(source.id, "saved-dir").await, 0);
+    other.close(source.id).await;
+    let replacement = other.create("dir", create_dir()).await.unwrap();
+    other.close(replacement.id).await;
+    let current = rig.smb.create("dir", spec).await.unwrap();
+    assert_eq!(rig.smb.rename(current.id, "new-dir").await, 0);
+    let share = rig.smb.state.find_share("home").await.unwrap();
+    let marked = |name| {
+        share
+            .files
+            .delete_pending_at(&crate::files::LinkPath::from(&path(name)))
+    };
+    assert!(!marked("new-dir"));
+    assert!(marked("dir"));
+    assert!(share.files.path_is_open(&path("dir"), true));
+    rig.smb.open_dir("new-dir").await.unwrap();
+    rig.smb.close_all().await;
+    rig.backend.hold_uploads(false);
+    sync(&rig.backend).await.unwrap();
+    assert!(remote(&rig, "new-dir/").await.is_some());
+    assert!(remote(&rig, "saved-dir/").await.is_some());
+}
+
+#[tokio::test]
 async fn rename_keeps_the_open_path_and_delete_mark_of_a_displaced_file() {
     let mut rig = Rig::writable_with(held).await;
     let mut other = Smb::new(rig.backend.clone()).await;
