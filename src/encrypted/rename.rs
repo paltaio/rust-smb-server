@@ -255,7 +255,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     /// `to_dir` in the inner backend, which replaces a file there if `replace`.
     /// Then the nodes follow, and the cached names of the two directories:
     /// `from` is gone from the first, `to` is in the second. A directory also
-    /// drops the cached names at and below its old path.
+    /// drops the cached names at and below both paths.
     async fn rename_stored(
         &self,
         from_dir: &SmbPath,
@@ -267,21 +267,24 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     ) -> SmbResult<RenameOutcome> {
         let from_at = from_dir.join(&from.stored)?;
         let to_at = to_dir.join(&to.stored)?;
-        let below = from.directory.then_some(&from_at);
+        let below: &[_] = if from.directory {
+            &[&from_at, &to_at]
+        } else {
+            &[]
+        };
         let mut changing = DropChange::arm(self, &[from_dir, to_dir], below);
         let renamed = self
             .shared
             .inner
             .rename_open_entry(&from_at, &to_at, replace, expected_source_index)
             .await;
-        changing.disarm();
         let outcome = renamed.inspect_err(|error| {
             let stale_open = expected_source_index != 0 && matches!(error, SmbError::NotFound);
-            if is_missing(error) && !stale_open {
-                self.invalidate(&path_key(from_dir, NameMatch::Exact));
-                self.invalidate(&path_key(to_dir, NameMatch::Exact));
+            if !from.directory && (!is_missing(error) || stale_open) {
+                changing.disarm();
             }
         })?;
+        changing.disarm();
         self.shared
             .nodes
             .renamed(&from_at, &to_at, self.shared.name_match(), outcome);
@@ -297,6 +300,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         }
         if from.directory {
             self.forget_below(&from_at);
+            self.forget_below(&to_at);
         }
         Ok(outcome)
     }
@@ -320,7 +324,7 @@ mod tests {
 
     use super::super::handle::EncryptedHandle;
     use super::super::testing::{
-        Hidden, assert_err, drop_at, fail_open_of, has, injected, layer, long_name,
+        Hidden, assert_err, drop_at, fail_open_of, has, injected, layer, long_name, move_stored,
         names as listed_names, names_over, names_with, open, open_dir, open_dir_as, open_file,
         read_all, seed_dir, seed_file, settle, shares_node, spawn_open, stored_at, stored_bytes,
         stored_form, stored_name,
@@ -362,6 +366,89 @@ mod tests {
         assert!(shares_node(&handle, &again));
         assert_eq!(again.stat().await.unwrap().name, "Report.TXT");
         assert_eq!(read_all(&again).await, b"hello");
+    }
+
+    #[tokio::test]
+    async fn rename_discards_the_cached_destination_listing() {
+        let (files, layer) = layer().await;
+        seed_file(&files, r"Docs\Old", b"");
+        seed_file(&files, r"Next\New", b"");
+        let old = open_dir(&layer, "Docs").await;
+        assert_eq!(listed_names(&old.list_dir(None).await.unwrap()), ["Old"]);
+        move_stored(&files, "Docs", "Away").await;
+
+        layer
+            .rename(&path("Next"), &path("Docs"), false)
+            .await
+            .unwrap();
+        let new = open_dir(&layer, "Docs").await;
+        assert_eq!(
+            listed_names(&new.list_dir(Some("new")).await.unwrap()),
+            ["New"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rename_rejects_a_destination_listing_already_in_flight() {
+        let files = MemFsBackend::new();
+        let gated = Gated::new(files.clone());
+        let layer = names_over(gated.clone()).await;
+        seed_file(&files, r"Docs\Old", b"");
+        seed_file(&files, r"Next\New", b"");
+        let key = stored_at("Docs");
+        let gate = gated.arm_after_at(Op::ListDir, &key);
+        let listing = tokio::spawn({
+            let layer = layer.clone();
+            let at = path(&key);
+            async move { layer.names_of(&at, Hold::Nothing).await }
+        });
+        gate.reached().await;
+        move_stored(&files, "Docs", "Away").await;
+        layer
+            .rename(&path("Next"), &path("Docs"), false)
+            .await
+            .unwrap();
+        gate.release();
+
+        let old = listing.await.unwrap().unwrap().unwrap();
+        assert!(has(&old, "Old"));
+        assert!(layer.shared.names.fresh(&key).is_none());
+    }
+
+    async fn cache_rename_paths(files: &MemFsBackend, layer: &EncryptedBackend<impl ShareBackend>) {
+        for dir in ["Docs", "Next"] {
+            seed_dir(files, dir);
+            open_dir(layer, dir).await.list_dir(None).await.unwrap();
+            assert!(layer.shared.names.fresh(&stored_at(dir)).is_some());
+        }
+        move_stored(files, "Docs", "Away").await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_directory_rename_forgets_both_subtrees() {
+        let files = MemFsBackend::new();
+        let gated = Gated::new(files.clone());
+        let layer = names_over(gated.clone()).await;
+        cache_rename_paths(&files, &layer).await;
+        let gate = gated.arm_after_at(Op::Rename, &stored_at("Next"));
+        drop_at(&gate, layer.rename(&path("Next"), &path("Docs"), false)).await;
+        assert!(layer.shared.names.keys().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_directory_rename_forgets_both_subtrees() {
+        let files = MemFsBackend::new();
+        let faulty = Faulty::new(files.clone());
+        let layer = names_over(faulty.clone()).await;
+        cache_rename_paths(&files, &layer).await;
+        faulty.fail_rename(1, injected());
+        assert!(matches!(
+            layer.rename(&path("Next"), &path("Docs"), false).await,
+            Err(SmbError::Io(_))
+        ));
+        for dir in ["Docs", "Next"] {
+            assert!(layer.shared.names.fresh(&stored_at(dir)).is_none());
+        }
     }
 
     #[tokio::test]

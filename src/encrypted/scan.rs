@@ -158,18 +158,16 @@ pub(super) struct Names {
 pub(super) struct DropChange<'a, B: ShareBackend> {
     layer: &'a EncryptedBackend<B>,
     keys: Vec<String>,
-    below: Option<SmbPath>,
+    below: &'a [&'a SmbPath],
     armed: bool,
 }
 
 impl<'a, B: ShareBackend> DropChange<'a, B> {
-    /// A guard for the stored directories `dirs`, and for the directories at
-    /// and below `below`, the old path of a directory that is renamed or
-    /// removed.
+    /// Guards the parent listings and the subtrees affected by the change.
     pub(super) fn arm(
         layer: &'a EncryptedBackend<B>,
         dirs: &[&SmbPath],
-        below: Option<&SmbPath>,
+        below: &'a [&'a SmbPath],
     ) -> Self {
         Self {
             layer,
@@ -177,7 +175,7 @@ impl<'a, B: ShareBackend> DropChange<'a, B> {
                 .iter()
                 .map(|dir| path_key(dir, NameMatch::Exact))
                 .collect(),
-            below: below.cloned(),
+            below,
             armed: true,
         }
     }
@@ -196,7 +194,7 @@ impl<B: ShareBackend> Drop for DropChange<'_, B> {
         for key in &self.keys {
             self.layer.invalidate(key);
         }
-        if let Some(dir) = &self.below {
+        for dir in self.below {
             self.layer.forget_below(dir);
         }
     }

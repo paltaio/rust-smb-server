@@ -199,6 +199,13 @@ pub(super) fn stored_at(plain: &str) -> String {
         .join("\\")
 }
 
+pub(super) async fn move_stored(files: &MemFsBackend, from: &str, to: &str) {
+    files
+        .rename(&path(&stored_at(from)), &path(&stored_at(to)), false)
+        .await
+        .unwrap();
+}
+
 /// Adds the file or directory `plain`, and the directories above it, to the
 /// store of `files` under encrypted names. The long names among them get
 /// their side objects. A file holds `contents`; `None` makes a directory.

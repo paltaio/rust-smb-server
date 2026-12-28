@@ -524,7 +524,7 @@ mod tests {
     #[tokio::test]
     async fn a_root_with_entries_that_the_inner_listing_hides_is_not_empty() {
         let layer = clear_over(MemFsBackend::new()).await;
-        let node = layer.shared.nodes.attach(&Found {
+        let (node, _) = layer.shared.nodes.attach(&Found {
             path: &SmbPath::root(),
             file_index: 0,
             directory: true,

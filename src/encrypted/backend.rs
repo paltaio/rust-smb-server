@@ -254,10 +254,12 @@ impl<B: ShareBackend> ShareBackend for EncryptedBackend<B> {
                 let _held = lock.acquire(false).await;
                 let mut stored = self.stored_name(name)?;
                 if self.shared.settings.case_insensitive {
-                    match self.find_entry(&dir.stored, name, &stored).await {
-                        Ok(entry) => stored = entry.stored,
-                        Err(SmbError::NotFound) => {}
-                        Err(e) => return Err(e),
+                    let names = self
+                        .names_of(&dir.stored, Hold::Lock)
+                        .await?
+                        .ok_or(SmbError::PathNotFound)?;
+                    if let Some(entry) = names.entry(name, &stored) {
+                        stored = entry.stored;
                     }
                 }
                 let at = dir.stored.join(&stored)?;
@@ -469,6 +471,22 @@ mod tests {
             assert!(!stored.is_symlink());
             assert!(saved.is_file());
         }
+    }
+
+    #[tokio::test]
+    async fn can_delete_keeps_a_warm_listing_on_a_miss() {
+        use super::super::testing::{names_over, open};
+        use crate::tests::faulty::Faulty;
+
+        let inner = Faulty::new(MemFsBackend::new());
+        let layer = names_over(inner.clone()).await;
+        open(&layer, "Existing", OpenIntent::Create).await;
+        let before = layer.shared.names.fresh("").unwrap();
+        let listings = inner.list_calls().len();
+
+        layer.can_delete(&path("New")).await.unwrap();
+        assert_eq!(inner.list_calls().len(), listings);
+        assert!(Arc::ptr_eq(&before, &layer.shared.names.fresh("").unwrap()));
     }
 
     #[cfg(all(unix, feature = "localfs"))]

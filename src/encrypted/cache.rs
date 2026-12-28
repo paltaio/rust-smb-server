@@ -313,9 +313,11 @@ mod tests {
 
         install(cache, "big", many_names(15));
         install(cache, "smaller", many_names(12));
-        assert_eq!(cache.keys(), ["big"]);
+        assert_eq!(cache.keys(), ["next", "big"]);
+        assert_eq!(cache.weight(), 16);
         install(cache, "bigger", many_names(20));
-        assert_eq!(cache.keys(), ["bigger"]);
+        assert_eq!(cache.keys(), ["next", "bigger"]);
+        assert_eq!(cache.weight(), 21);
     }
 
     #[test]

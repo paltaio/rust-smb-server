@@ -135,6 +135,15 @@ impl<V: Clone> Lru<V> {
             .as_ref()
             .and_then(|s| s.by_weight.last().copied());
         let exempt_weight = exempt.map_or(0, |(weight, _)| weight);
+        // Evict snapshots that cannot fit on their own before evicting smaller ones.
+        while let Some((weight, used)) = self
+            .snapshots
+            .as_ref()
+            .and_then(|s| s.by_weight.iter().rev().nth(1).copied())
+            && weight > self.limit
+        {
+            self.remove_tick(used);
+        }
         while self.weight - exempt_weight > self.limit && self.order.len() > 1 {
             let used = self
                 .order
@@ -221,6 +230,20 @@ mod tests {
         assert_eq!(cache.get("a"), Some(9));
         assert_eq!((cache.len(), cache.weight()), (2, 5));
         assert_eq!(cache.keys(), ["b", "a"]);
+    }
+
+    #[test]
+    fn oversized_snapshots_leave_room_for_small_directories() {
+        let remaining = [11, 13].map(|weight| {
+            let mut cache = Lru::snapshots(10, Duration::from_secs(30), |time: &Instant| *time);
+            let now = Instant::now();
+            cache.insert("a".into(), now, 6);
+            cache.insert("b".into(), now, 4);
+            cache.insert("first".into(), now, 12);
+            cache.insert("second".into(), now, weight);
+            cache.keys()
+        });
+        assert_eq!(remaining, [["a", "b", "first"], ["a", "b", "second"]]);
     }
 
     #[test]

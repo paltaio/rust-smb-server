@@ -338,9 +338,10 @@ mod tests {
     use super::super::node::{Found, Origin};
     use super::super::testing::{
         Hiding, PRIVATE_WORD, Script, change, drop_at, fail_open_of, injected, key_schedule, layer,
-        names, names_over, names_settings, names_with, open, open_dir, open_dir_as, open_file,
-        other_key_schedule, parked, read_all, renamed, sealed_invalid_names, seed_dir, seed_file,
-        seed_hidden_names, seed_orphan, stored_at, stored_bytes, stored_form, stored_name, summary,
+        move_stored, names, names_over, names_settings, names_with, open, open_dir, open_dir_as,
+        open_file, other_key_schedule, parked, read_all, renamed, sealed_invalid_names, seed_dir,
+        seed_file, seed_hidden_names, seed_orphan, stored_at, stored_bytes, stored_form,
+        stored_name, summary,
     };
     use super::*;
     use crate::backend::{Handle, OpenAction, OpenIntent};
@@ -924,7 +925,6 @@ mod tests {
         let listing = list_in_task(&old);
         gate.reached().await;
 
-        // The outside move and the rename into Docs leave its change count untouched.
         files
             .rename(&path(&key), &path(&stored_at("Away")), false)
             .await
@@ -943,6 +943,81 @@ mod tests {
         assert_eq!(listed(&new, Some("new.txt")).await, ["New.txt"]);
         let kept = layer.shared.names.fresh(&key).unwrap();
         assert!(Arc::ptr_eq(&kept, &replacement));
+    }
+
+    #[cfg(all(unix, feature = "localfs"))]
+    #[tokio::test]
+    async fn opening_an_externally_recreated_directory_rejects_old_listings() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = names_over(crate::LocalFsBackend::new(root.path()).unwrap()).await;
+        let key = stored_at("Docs");
+        let dir = root.path().join(&key);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(stored_name("Old")), b"").unwrap();
+        let old = open_dir(&layer, "Docs").await;
+        std::fs::rename(&dir, root.path().join(stored_name("Away"))).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(stored_name("New")), b"").unwrap();
+
+        let new = open_dir(&layer, "Docs").await;
+        assert_eq!(listed(&new, None).await, ["New"]);
+        assert_eq!(listed(&old, None).await, ["Old"]);
+        assert_eq!(listed(&new, Some("new")).await, ["New"]);
+        assert!(old.node().is_detached());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_a_replaced_directory_refreshes_case_insensitive_lookups() {
+        let files = MemFsBackend::new();
+        let inner = FileIds::new(files.clone());
+        let layer = names_over(inner.clone()).await;
+        seed_file(&files, r"Docs\Old", b"");
+        let old = open_dir(&layer, "Docs").await;
+        assert_eq!(listed(&old, None).await, ["Old"]);
+        let key = stored_at("Docs");
+        assert!(layer.shared.names.fresh(&key).is_some());
+        inner
+            .rename(&path(&key), &path(&stored_at("Away")), false)
+            .await
+            .unwrap();
+        seed_file(&files, r"Docs\New", b"");
+
+        let new = open_dir(&layer, "Docs").await;
+        assert!(old.node().is_detached());
+        assert_eq!(listed(&new, Some("new")).await, ["New"]);
+        assert!(listed(&new, Some("old")).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recreating_a_parent_detaches_open_subdirectories() {
+        let (files, layer) = layer().await;
+        let sub = r"Docs\Sub";
+        seed_dir(&files, sub);
+        let old = open_dir(&layer, sub).await;
+        move_stored(&files, "Docs", "Away").await;
+        open_dir_as(&layer, "Docs", OpenIntent::Create).await;
+
+        assert!(listed(&old, None).await.is_empty());
+        assert!(layer.shared.names.fresh(&stored_at(sub)).is_none());
+        assert!(old.node().is_detached());
+    }
+
+    #[tokio::test]
+    async fn renaming_over_a_parent_detaches_open_subdirectories() {
+        let (files, layer) = layer().await;
+        let sub = r"Docs\Sub";
+        seed_dir(&files, sub);
+        seed_dir(&files, "Next");
+        let old = open_dir(&layer, sub).await;
+        move_stored(&files, "Docs", "Away").await;
+        layer
+            .rename(&path("Next"), &path("Docs"), false)
+            .await
+            .unwrap();
+
+        assert!(listed(&old, None).await.is_empty());
+        assert!(layer.shared.names.fresh(&stored_at(sub)).is_none());
+        assert!(old.node().is_detached());
     }
 
     #[tokio::test]
@@ -1099,7 +1174,7 @@ mod tests {
     #[tokio::test]
     async fn a_directory_with_entries_that_the_inner_listing_hides_is_not_empty() {
         let layer = names_over(MemFsBackend::new()).await;
-        let node = layer.shared.nodes.attach(&Found {
+        let (node, _) = layer.shared.nodes.attach(&Found {
             path: &SmbPath::root(),
             file_index: 0,
             directory: true,

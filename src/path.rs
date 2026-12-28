@@ -146,7 +146,7 @@ pub(crate) fn rebase(
     Some(to.with_suffix(&path.components[from.components.len()..]))
 }
 
-fn starts_with(path: &SmbPath, prefix: &SmbPath, case_sensitive: bool) -> bool {
+pub(crate) fn starts_with(path: &SmbPath, prefix: &SmbPath, case_sensitive: bool) -> bool {
     path.components.len() >= prefix.components.len()
         && path
             .components

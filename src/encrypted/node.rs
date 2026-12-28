@@ -2,6 +2,7 @@
 //! open. Every handle holds the node of its file, and every handle of one
 //! file holds the same node.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,14 +14,14 @@ use super::block::FileCipher;
 use super::header::Header;
 use super::locks::lock;
 use crate::backend::RenameOutcome;
-use crate::path::{SmbPath, rebase, same_path};
+use crate::path::{SmbPath, rebase, same_path, starts_with};
 
 /// What identifies a file in the table: the inner backend's file id when it
 /// reports one, else the path.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum NodeKey {
     Index(u64),
-    Path(String),
+    Path(u64),
 }
 
 /// How the inner backend compares names.
@@ -126,70 +127,217 @@ pub(super) struct Found<'a> {
     pub(super) names: NameMatch,
 }
 
-/// The nodes of the open files, by key. An entry does not keep its node
-/// alive.
+/// A path has one branch per component. The children are exactly the
+/// prefixes with open nodes below this path. Flat storage keeps both lookup
+/// and cleanup iterative even for a deep tree.
+#[derive(Default)]
+struct Branch {
+    parent: Option<(u64, Arc<str>)>,
+    children: HashMap<Arc<str>, u64>,
+    directory: Option<u64>,
+    here: usize,
+}
+
+struct Entry {
+    node: Weak<Node>,
+    branch: u64,
+    directory: bool,
+}
+
+#[derive(Default)]
+struct Entries {
+    nodes: HashMap<NodeKey, Entry>,
+    branches: HashMap<u64, Branch>,
+    next: u64,
+}
+
+impl Entries {
+    // Fold ASCII components in place. Other names use the same Unicode
+    // conversion as path_key.
+    fn component<'a>(name: &'a str, names: NameMatch, buf: &'a mut [u8]) -> Cow<'a, str> {
+        if names.is_exact() {
+            Cow::Borrowed(name)
+        } else if name.len() <= buf.len() && name.is_ascii() {
+            let bytes = &mut buf[..name.len()];
+            bytes.copy_from_slice(name.as_bytes());
+            bytes.make_ascii_lowercase();
+            Cow::Borrowed(str::from_utf8(bytes).expect("ASCII component"))
+        } else {
+            Cow::Owned(name.to_lowercase())
+        }
+    }
+
+    fn find(&self, path: &SmbPath, names: NameMatch) -> Option<u64> {
+        let mut id = 0;
+        let mut ascii = [0; 255];
+        for component in path.components() {
+            let name = Self::component(component, names, &mut ascii);
+            id = *self.branches.get(&id)?.children.get(name.as_ref())?;
+        }
+        self.branches.contains_key(&id).then_some(id)
+    }
+
+    fn insert(&mut self, node: &Arc<Node>, path: &SmbPath) {
+        let mut id = 0;
+        self.branches.entry(id).or_default();
+        let mut ascii = [0; 255];
+        for component in path.components() {
+            let name = Self::component(component, node.names, &mut ascii);
+            if let Some(&child) = self.branches[&id].children.get(name.as_ref()) {
+                id = child;
+                continue;
+            }
+            self.next += 1;
+            let child = self.next;
+            let name = Arc::<str>::from(name);
+            self.branches
+                .get_mut(&id)
+                .expect("parent branch")
+                .children
+                .insert(Arc::clone(&name), child);
+            self.branches.insert(
+                child,
+                Branch {
+                    parent: Some((id, name)),
+                    ..Branch::default()
+                },
+            );
+            id = child;
+        }
+        let branch = self.branches.get_mut(&id).expect("open path");
+        branch.here += 1;
+        if node.is_directory() {
+            branch.directory = Some(node.file_index);
+        }
+        self.nodes.insert(
+            NodeKey::new(node.file_index, id),
+            Entry {
+                node: Arc::downgrade(node),
+                branch: id,
+                directory: node.is_directory(),
+            },
+        );
+    }
+
+    fn remove(&mut self, key: NodeKey) -> Weak<Node> {
+        let entry = self.nodes.remove(&key).expect("listed node");
+        let id = entry.branch;
+        let branch = self.branches.get_mut(&id).expect("listed path");
+        branch.here -= 1;
+        if entry.directory {
+            branch.directory = None;
+        }
+        self.prune(id);
+        entry.node
+    }
+
+    fn prune(&mut self, mut id: u64) {
+        while self.branches[&id].here == 0 && self.branches[&id].children.is_empty() {
+            let branch = self.branches.remove(&id).expect("empty branch");
+            let Some((parent, name)) = branch.parent else {
+                break;
+            };
+            self.branches
+                .get_mut(&parent)
+                .expect("parent branch")
+                .children
+                .remove(&name);
+            id = parent;
+        }
+    }
+
+    fn replaces_tree(&self, id: u64, found: &Found<'_>) -> bool {
+        let branch = &self.branches[&id];
+        let replaces = found.origin == Origin::Created || !found.directory;
+        branch
+            .directory
+            .is_some_and(|old| replaces || old != found.file_index)
+            || (replaces && !branch.children.is_empty())
+    }
+
+    fn detach_tree(&mut self, id: u64) {
+        let victims: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(&key, entry)| {
+                ((entry.branch == id && entry.directory) || self.below(entry.branch, id))
+                    .then_some(key)
+            })
+            .collect();
+        for key in victims {
+            if let Some(node) = self.remove(key).upgrade() {
+                node.detached.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn below(&self, mut id: u64, ancestor: u64) -> bool {
+        while let Some((parent, _)) = &self.branches[&id].parent {
+            if *parent == ancestor {
+                return true;
+            }
+            id = *parent;
+        }
+        false
+    }
+}
+
+/// An entry does not keep its node alive.
+#[derive(Default)]
 pub(super) struct NodeTable {
-    entries: Mutex<HashMap<NodeKey, Weak<Node>>>,
+    entries: Mutex<Entries>,
 }
 
 impl NodeTable {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entries: Mutex::new(HashMap::new()),
-        })
+        Arc::default()
     }
 
-    /// The node of the file `found` describes: the one at its key, or a new
-    /// one. A create takes the key over from a node that is already there. So
-    /// does a directory where a file was, or a file where a directory was.
-    pub(super) fn attach(self: &Arc<Self>, found: &Found<'_>) -> Arc<Node> {
-        // A directory recreated after an outside move can have a new file
-        // id. Replacing the entry at that id misses the old directory.
-        if found.directory && found.origin == Origin::Created && found.file_index != 0 {
-            for node in self.live() {
-                if node.is_directory()
-                    && same_path(&node.path(), found.path, found.names.is_exact())
-                {
-                    node.detach();
-                }
-            }
-        }
-        let key = NodeKey::new(found.file_index, found.path, found.names);
-        let (node, replaced) = {
-            let mut entries = lock(&self.entries);
-            let live = entries.get(&key).and_then(Weak::upgrade);
-            match live {
-                Some(node)
-                    if found.origin == Origin::Opened && node.is_directory() == found.directory =>
-                {
-                    (node, None)
-                }
-                replaced => {
-                    let node = Arc::new(Node::new(self, found));
-                    if let Some(old) = &replaced {
-                        old.detached.store(true, Ordering::Release);
-                    }
-                    entries.insert(key, Arc::downgrade(&node));
-                    (node, replaced)
-                }
-            }
+    /// Returns the open node and whether this open replaced a directory tree.
+    pub(super) fn attach(self: &Arc<Self>, found: &Found<'_>) -> (Arc<Node>, bool) {
+        let mut entries = lock(&self.entries);
+        let id = entries.find(found.path, found.names);
+        let replaced = if let Some(id) = id
+            && entries.replaces_tree(id, found)
+        {
+            entries.detach_tree(id);
+            true
+        } else {
+            false
         };
-        // Dropping the last reference takes the table lock again.
-        drop(replaced);
-        node
+        let key = if found.file_index == 0 {
+            id.map(NodeKey::Path)
+        } else {
+            Some(NodeKey::Index(found.file_index))
+        };
+        if let Some(key) = key
+            && let Some(entry) = entries.nodes.get(&key)
+        {
+            if let Some(node) = entry.node.upgrade() {
+                if found.origin == Origin::Opened && node.is_directory() == found.directory {
+                    return (node, replaced);
+                }
+                node.detached.store(true, Ordering::Release);
+            }
+            entries.remove(key);
+        }
+        let node = Arc::new(Node::new(self, found));
+        entries.insert(&node, found.path);
+        (node, replaced)
     }
 
     /// Detaches the nodes of the file at `path` after it is unlinked.
     pub(super) fn unlinked(&self, path: &SmbPath, names: NameMatch) {
         for node in self.live() {
-            if same_path(&node.path(), path, names.is_exact()) {
-                node.detach();
+            let at = node.path();
+            if same_path(&at, path, names.is_exact()) {
+                node.detach(&at);
             }
         }
     }
 
-    /// Moves the nodes at or below `from` to `to` after a rename, and detaches
-    /// the nodes of the file it replaced.
+    /// The tree lock excludes opens and unlinks during a rename. Remove all
+    /// source and destination entries before indexing the new paths.
     pub(super) fn renamed(
         &self,
         from: &SmbPath,
@@ -203,53 +351,52 @@ impl NodeTable {
         for node in self.live() {
             let at = node.path();
             if let Some(new_path) = rebase(&at, from, to, exact) {
-                if node.file_index != 0 {
-                    node.set_path(new_path);
-                } else if outcome == RenameOutcome::KeptDestination {
-                    node.detach();
+                if node.file_index == 0 && outcome == RenameOutcome::KeptDestination {
+                    node.detach(&at);
                 } else {
-                    let old_key = node.key();
-                    node.set_path(new_path);
-                    moves.push((old_key, node.key(), node));
+                    node.unlist(&at);
+                    moves.push((node, new_path));
                 }
-            } else if replaced && same_path(&at, to, exact) {
-                node.detach();
+            } else if replaced && starts_with(&at, to, exact) {
+                node.detach(&at);
             }
         }
-        let mut entries = lock(&self.entries);
-        for (old_key, _, node) in &moves {
-            if entries
-                .get(old_key)
-                .is_some_and(|entry| ptr::eq(entry.as_ptr(), Arc::as_ptr(node)))
-            {
-                entries.remove(old_key);
-            }
-        }
-        for (_, new_key, node) in &moves {
-            entries.insert(new_key.clone(), Arc::downgrade(node));
+        for (node, path) in moves {
+            lock(&self.entries).insert(&node, &path);
+            node.set_path(path);
         }
     }
 
-    /// The nodes in the table.
     fn live(&self) -> Vec<Arc<Node>> {
-        lock(&self.entries)
-            .values()
-            .filter_map(Weak::upgrade)
-            .collect()
+        let mut entries = lock(&self.entries);
+        let mut live = Vec::with_capacity(entries.nodes.len());
+        let mut expired = Vec::new();
+        for (&key, entry) in &entries.nodes {
+            if let Some(node) = entry.node.upgrade() {
+                live.push(node);
+            } else {
+                expired.push(key);
+            }
+        }
+        // A last handle can be waiting to unlist a rename destination.
+        for key in expired {
+            entries.remove(key);
+        }
+        live
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        lock(&self.entries).len()
+        lock(&self.entries).nodes.len()
     }
 }
 
 impl NodeKey {
-    fn new(file_index: u64, path: &SmbPath, names: NameMatch) -> Self {
+    fn new(file_index: u64, branch: u64) -> Self {
         if file_index != 0 {
             Self::Index(file_index)
         } else {
-            Self::Path(path_key(path, names))
+            Self::Path(branch)
         }
     }
 }
@@ -303,26 +450,30 @@ impl Node {
         *lock(&self.path) = path;
     }
 
-    fn key(&self) -> NodeKey {
-        NodeKey::new(self.file_index, &lock(&self.path), self.names)
-    }
-
     /// Takes the node out of the table, for a file that was unlinked or
     /// replaced. Handles that hold it keep working on it.
-    fn detach(&self) {
+    fn detach(&self, at: &SmbPath) {
         self.detached.store(true, Ordering::Release);
-        self.unlist();
+        self.unlist(at);
     }
 
     /// Removes the entry of this node, if the entry is still this node's.
-    fn unlist(&self) {
-        let key = self.key();
+    fn unlist(&self, at: &SmbPath) {
         let mut entries = lock(&self.table.entries);
+        let key = if self.file_index == 0 {
+            let Some(id) = entries.find(at, self.names) else {
+                return;
+            };
+            NodeKey::Path(id)
+        } else {
+            NodeKey::Index(self.file_index)
+        };
         if entries
+            .nodes
             .get(&key)
-            .is_some_and(|entry| ptr::eq(entry.as_ptr(), self))
+            .is_some_and(|entry| ptr::eq(entry.node.as_ptr(), self))
         {
-            entries.remove(&key);
+            entries.remove(key);
         }
     }
 
@@ -344,7 +495,11 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        self.unlist();
+        // Replacement can release the last reference under the table lock.
+        if !self.is_detached() {
+            let path = std::mem::take(&mut *lock(&self.path));
+            self.unlist(&path);
+        }
     }
 }
 
@@ -365,7 +520,7 @@ mod tests {
     }
 
     fn open(table: &Arc<NodeTable>, name: &str, file_index: u64) -> Arc<Node> {
-        table.attach(&found(&path(name), file_index))
+        table.attach(&found(&path(name), file_index)).0
     }
 
     #[test]
@@ -392,10 +547,12 @@ mod tests {
         let table = NodeTable::new();
         let exact = |name: &str| {
             let at = path(name);
-            table.attach(&Found {
-                names: NameMatch::Exact,
-                ..found(&at, 0)
-            })
+            table
+                .attach(&Found {
+                    names: NameMatch::Exact,
+                    ..found(&at, 0)
+                })
+                .0
         };
         assert!(!Arc::ptr_eq(&exact("a"), &exact("A")));
     }
@@ -415,14 +572,14 @@ mod tests {
     async fn a_new_node_starts_with_its_header_unknown_and_a_created_one_without() {
         let table = NodeTable::new();
         let at = path("f");
-        let opened = table.attach(&found(&at, 0));
+        let (opened, _) = table.attach(&found(&at, 0));
         assert_eq!(opened.header().await, Some(HeaderKind::Unknown));
-        let created = table.attach(&Found {
+        let (created, _) = table.attach(&Found {
             origin: Origin::Created,
             ..found(&at, 0)
         });
         assert_eq!(created.header().await, Some(HeaderKind::Absent));
-        let dir = table.attach(&Found {
+        let (dir, _) = table.attach(&Found {
             directory: true,
             ..found(&path("d"), 0)
         });
@@ -436,7 +593,7 @@ mod tests {
             let table = NodeTable::new();
             let old = open(&table, "f", file_index);
             let at = path("f");
-            let new = table.attach(&Found {
+            let (new, _) = table.attach(&Found {
                 origin: Origin::Created,
                 ..found(&at, file_index)
             });
@@ -448,11 +605,107 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_file_in_place_of_a_directory_detaches_its_tree() {
+        let table = NodeTable::new();
+        let (dir, _) = table.attach(&Found {
+            directory: true,
+            ..found(&path("Docs"), 1)
+        });
+        let child = open(&table, r"Docs\Sub\file", 2);
+        let sibling = open(&table, r"Docs2\file", 3);
+        let file = open(&table, "docs", 4);
+        assert!(dir.is_detached() && child.is_detached());
+        assert!(!sibling.is_detached() && !file.is_detached());
+    }
+
+    #[test]
+    fn opening_a_file_without_an_id_detaches_the_directory_and_its_children() {
+        let table = NodeTable::new();
+        let (dir, _) = table.attach(&Found {
+            directory: true,
+            ..found(&path("Docs"), 0)
+        });
+        let child = open(&table, r"Docs\Sub\file", 0);
+        let file = open(&table, "docs", 0);
+        assert!(dir.is_detached());
+        assert!(child.is_detached());
+        assert!(!file.is_detached());
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn replacing_a_renamed_parent_detaches_children_after_the_parent_closes() {
+        let table = NodeTable::new();
+        let (dir, _) = table.attach(&Found {
+            directory: true,
+            ..found(&path("Docs"), 7)
+        });
+        let child = open(&table, r"Docs\Sub\file", 0);
+        let other = open(&table, r"Docs\Sub\other", 8);
+        table.renamed(&path("docs"), &path("Next"), NameMatch::Folded, Moved);
+        drop(dir);
+        drop(other);
+        let original = open(&table, "Docs", 0);
+        assert!(!child.is_detached());
+        let file = open(&table, "NEXT", 0);
+        assert!(child.is_detached());
+        assert_eq!(table.len(), 2);
+        drop((original, file, child));
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn the_path_index_tracks_renames_replacements_and_last_closes() {
+        for names in [NameMatch::Exact, NameMatch::Folded] {
+            let table = NodeTable::new();
+            let attach = |name: &str, index, directory| {
+                table.attach(&Found {
+                    names,
+                    directory,
+                    ..found(&path(name), index)
+                })
+            };
+            let (dir, _) = attach("Docs", 1, true);
+            let (child, _) = attach(r"Docs\Sub\file", 0, false);
+            let (again, _) = attach(r"Docs\Sub\file", 0, false);
+            let (target, _) = attach("Next", 2, true);
+            assert!(Arc::ptr_eq(&child, &again));
+            {
+                let entries = lock(&table.entries);
+                assert_eq!(entries.branches.len(), 5);
+                assert_eq!(
+                    entries.find(&path("docs"), names).is_none(),
+                    names.is_exact()
+                );
+            }
+
+            table.renamed(&path("Docs"), &path("Next"), names, Moved);
+            assert!(target.is_detached());
+            drop((target, again));
+            {
+                let entries = lock(&table.entries);
+                assert_eq!(entries.branches.len(), 4);
+                assert!(entries.find(&path("Docs"), names).is_none());
+                let id = entries.find(&path("Next"), names).unwrap();
+                assert_eq!(entries.branches[&id].directory, Some(1));
+                assert_eq!(entries.branches[&id].children.len(), 1);
+            }
+            let (new, replaced) = attach("Next", 3, true);
+            assert!(replaced && dir.is_detached() && child.is_detached());
+            drop((dir, child));
+            assert_eq!(lock(&table.entries).branches.len(), 2);
+            drop(new);
+            assert!(lock(&table.entries).branches.is_empty());
+            assert_eq!(table.len(), 0);
+        }
+    }
+
+    #[test]
     fn a_directory_where_a_file_was_gets_a_node_of_its_own() {
         let table = NodeTable::new();
         let file = open(&table, "x", 0);
         let at = path("x");
-        let dir = table.attach(&Found {
+        let (dir, _) = table.attach(&Found {
             directory: true,
             ..found(&at, 0)
         });
@@ -477,7 +730,7 @@ mod tests {
         let table = NodeTable::new();
         let old = open(&table, "f", 0);
         let at = path("f");
-        let new = table.attach(&Found {
+        let (new, _) = table.attach(&Found {
             origin: Origin::Created,
             ..found(&at, 0)
         });
@@ -511,7 +764,15 @@ mod tests {
     #[test]
     fn a_rename_moves_the_nodes_at_and_below_the_source() {
         let table = NodeTable::new();
-        let dir = open(&table, "d", 0);
+        let directory = |name| {
+            let (node, replaced) = table.attach(&Found {
+                directory: true,
+                ..found(&path(name), 0)
+            });
+            assert!(!replaced);
+            node
+        };
+        let dir = directory("d");
         let below = open(&table, "d\\x\\f", 0);
         let indexed = open(&table, "d\\g", 4);
         let outside = open(&table, "e\\f", 0);
@@ -520,7 +781,7 @@ mod tests {
         assert_eq!(below.path(), path("n\\x\\f"));
         assert_eq!(indexed.path(), path("n\\g"));
         assert_eq!(outside.path(), path("e\\f"));
-        assert!(Arc::ptr_eq(&open(&table, "n", 0), &dir));
+        assert!(Arc::ptr_eq(&directory("n"), &dir));
         assert!(Arc::ptr_eq(&open(&table, "N\\X\\F", 0), &below));
         assert!(Arc::ptr_eq(&open(&table, "anything", 4), &indexed));
         assert!(Arc::ptr_eq(&open(&table, "e\\f", 0), &outside));
@@ -589,10 +850,12 @@ mod tests {
         let table = NodeTable::new();
         let exact = |name: &str| {
             let at = path(name);
-            table.attach(&Found {
-                names: NameMatch::Exact,
-                ..found(&at, 0)
-            })
+            table
+                .attach(&Found {
+                    names: NameMatch::Exact,
+                    ..found(&at, 0)
+                })
+                .0
         };
         let lower = exact("a");
         let upper = exact("A");

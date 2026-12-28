@@ -298,10 +298,23 @@ mod tests {
             result => result.unwrap(),
         };
         let trace = String::from_utf8(output.stderr).unwrap();
+        if !output.status.success()
+            && !trace.contains("BEGIN warm read")
+            && trace.lines().any(|line| {
+                line.starts_with("strace:")
+                    && line.to_ascii_lowercase().contains("ptrace")
+                    && (line.contains("Operation not permitted")
+                        || line.contains("Permission denied"))
+            })
+        {
+            eprintln!("Skipping syscall check because ptrace is denied");
+            return;
+        }
         assert!(output.status.success(), "{trace}");
         let (_, trace) = trace.split_once("BEGIN warm read\n").unwrap();
         let (calls, _) = trace.split_once("END warm read\n").unwrap();
         assert!(calls.is_empty(), "{calls}");
+        eprintln!("strace found no xattr calls during the warm read");
     }
 
     #[cfg(feature = "localfs")]

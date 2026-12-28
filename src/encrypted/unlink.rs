@@ -60,9 +60,9 @@ impl<B: ShareBackend> EncryptedBackend<B> {
     /// Deletes `name` from the directory `dir`, holding the lock of `dir`.
     ///
     /// Case-insensitive lookups use the directory's cached names and refresh
-    /// them on a miss. A path unlink retries a missing entry once
-    /// after a fresh listing. For an open, `NotFound` can mean the name now
-    /// belongs to another file, so its cached entry stays.
+    /// them on a miss. Without a file ID, retry a missing entry once after
+    /// a fresh listing. With an ID, `NotFound` can mean the name belongs
+    /// to another file, so its cached entry stays.
     ///
     /// Once the inner backend has unlinked the entry, the cached names and the
     /// nodes follow. A directory also drops the cached names below it. The
@@ -88,7 +88,7 @@ impl<B: ShareBackend> EncryptedBackend<B> {
                 .map_or_else(|| canonical.clone(), |entry| entry.stored.clone());
             let at = dir.stored.join(&stored)?;
             let below = entry.as_ref().filter(|entry| entry.directory).map(|_| &at);
-            let mut changing = DropChange::arm(self, &[&dir.stored], below);
+            let mut changing = DropChange::arm(self, &[&dir.stored], below.as_slice());
             let unlinked = self.unlink_stored(&at, unlink).await;
             changing.disarm();
             match unlinked {
@@ -105,7 +105,13 @@ impl<B: ShareBackend> EncryptedBackend<B> {
                     }
                     return Ok(());
                 }
-                Err(SmbError::NotFound) if listed && matches!(unlink, Unlink::Path) => {
+                Err(SmbError::NotFound)
+                    if listed
+                        && matches!(
+                            unlink,
+                            Unlink::Path | Unlink::Open(0) | Unlink::Entry(0, _)
+                        ) =>
+                {
                     self.invalidate(lock.key());
                     if contradicted {
                         return Err(SmbError::Sharing);
@@ -165,9 +171,10 @@ mod tests {
     use std::time::Duration;
 
     use super::super::testing::{
-        Hidden, Strict, assert_err, drop_at, injected, layer, long_name, names_over, names_with,
-        open, open_dir, open_dir_as, open_file, refused, refused_dir, seed_dir, seed_file,
-        seed_orphan, settle, spawn_open, stored_at, stored_bytes, stored_form, stored_name,
+        Hidden, Strict, assert_err, drop_at, injected, layer, long_name, move_stored, names_over,
+        names_with, open, open_dir, open_dir_as, open_file, refused, refused_dir, seed_dir,
+        seed_file, seed_orphan, settle, spawn_open, stored_at, stored_bytes, stored_form,
+        stored_name,
     };
     use super::*;
     use crate::backend::{Handle, OpenAction, OpenIntent};
@@ -378,6 +385,30 @@ mod tests {
         assert_eq!(faulty.list_calls().len() - before, 1, "built again once");
         let names = layer.shared.names.fresh("").expect("the new names stay");
         assert_eq!(names.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn unlink_open_without_an_id_forgets_an_externally_removed_file() {
+        let (files, layer) = layer().await;
+        open(&layer, "Foo", OpenIntent::Create).await;
+        files.remove(&stored_at("Foo"));
+
+        assert_err(layer.unlink_open(&path("foo"), 0).await, SmbError::NotFound);
+        assert_eq!(layer.shared.names.fresh("").unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn unlink_open_entry_without_an_id_retries_a_respelled_file() {
+        let (files, layer) = layer().await;
+        open(&layer, "Foo", OpenIntent::Create).await;
+        move_stored(&files, "Foo", "foo").await;
+
+        layer
+            .unlink_open_entry(&path("FOO"), 0, false)
+            .await
+            .unwrap();
+        assert_eq!(files.contents(&stored_at("foo")), None);
+        assert_eq!(layer.shared.names.fresh("").unwrap().len(), 0);
     }
 
     #[tokio::test]

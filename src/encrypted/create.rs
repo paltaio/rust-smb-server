@@ -13,33 +13,10 @@ use super::locks::DirLock;
 use super::names::StoredName;
 use super::node::{NameMatch, path_key};
 use super::resolve::Dir;
+use super::scan::DropChange;
 use crate::backend::{OpenAction, OpenOptions, ShareBackend};
 use crate::error::SmbResult;
 use crate::path::SmbPath;
-
-/// Drops the cached names of the directory `key` when it goes out of scope
-/// armed. A create holds one from before the inner create until the cached
-/// names have the entry, so a create that fails or is dropped meanwhile never
-/// leaves the names saying the entry is absent.
-struct DropNames<'a, B: ShareBackend> {
-    layer: &'a EncryptedBackend<B>,
-    key: &'a str,
-    armed: bool,
-}
-
-impl<B: ShareBackend> DropNames<'_, B> {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl<B: ShareBackend> Drop for DropNames<'_, B> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.layer.invalidate(self.key);
-        }
-    }
-}
 
 impl<B: ShareBackend> EncryptedBackend<B> {
     /// Opens or creates the entry `name` in the stored directory `dir`.
@@ -104,30 +81,29 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         self.write_long_name(&dir.stored, name, stored).await?;
         let names = self.shared.name_match();
         let listed = self.shared.settings.case_insensitive;
-        let mut stale = DropNames {
-            layer: self,
-            key: lock.key(),
-            armed: listed,
-        };
+        let below = opts.directory.then_some(&at);
+        let mut stale = listed.then(|| DropChange::arm(self, &[&dir.stored], below.as_slice()));
         let (handle, action) = if listed {
             self.open_new(&at, opts, names, metadata_only).await?
         } else {
             self.open_at(&at, opts, names, metadata_only).await?
         };
+        if listed && handle.node.is_directory() {
+            self.forget_below(&at);
+        }
         if action == OpenAction::Created {
             let entry = Entry {
                 plain: name.to_string(),
                 stored: stored.entry.clone(),
                 directory: handle.node.is_directory(),
             };
-            if listed && entry.directory {
-                self.invalidate(&path_key(&at, NameMatch::Exact));
-            }
             self.shared.names.patch(lock, None, Some(entry));
         } else if listed {
             self.invalidate(lock.key());
         }
-        stale.disarm();
+        if let Some(change) = &mut stale {
+            change.disarm();
+        }
         Ok((handle.with_plaintext(plain), action))
     }
 
@@ -155,10 +131,10 @@ mod tests {
     use super::super::node::HeaderKind;
     use super::super::scan::Hold;
     use super::super::testing::{
-        Hidden, drop_at, fail_open_of, injected, layer, long_name, names_over, names_with, open,
-        open_dir, open_dir_as, open_file, read_all, refused, refused_dir, seed_dir, seed_file,
-        settle, shares_node, spawn_open, stored_at, stored_bytes, stored_form, stored_len,
-        stored_name, writes_since,
+        Hidden, drop_at, fail_open_of, injected, layer, long_name, move_stored, names_over,
+        names_with, open, open_dir, open_dir_as, open_file, read_all, refused, refused_dir,
+        seed_dir, seed_file, settle, shares_node, spawn_open, stored_at, stored_bytes, stored_form,
+        stored_len, stored_name, writes_since,
     };
     use super::*;
     use crate::backend::{Handle, OpenIntent};
@@ -168,13 +144,64 @@ mod tests {
     use crate::tests::file_ids::FileIds;
     use crate::tests::gated::{Gated, Op};
     use crate::tests::memfs::MemFsBackend;
-    use crate::tests::util::{opts, path};
+    use crate::tests::util::{dir_opts, opts, path};
 
     const CREATING: [OpenIntent; 3] = [
         OpenIntent::Create,
         OpenIntent::OpenOrCreate,
         OpenIntent::OverwriteOrCreate,
     ];
+
+    #[tokio::test]
+    async fn recreating_a_directory_forgets_cached_subdirectories() {
+        let (files, layer) = layer().await;
+        let sub = r"Docs\Sub";
+        seed_file(&files, r"Docs\Sub\Old", b"");
+        open_dir(&layer, sub).await.list_dir(None).await.unwrap();
+        assert!(layer.shared.names.fresh(&stored_at(sub)).is_some());
+
+        move_stored(&files, "Docs", "Away").await;
+        open_dir_as(&layer, "Docs", OpenIntent::Create).await;
+        assert!(layer.shared.names.fresh(&stored_at(sub)).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_directory_create_forgets_cached_subdirectories() {
+        let files = MemFsBackend::new();
+        let gated = Gated::new(files.clone());
+        let layer = names_over(gated.clone()).await;
+        let sub = r"Docs\Sub";
+        seed_file(&files, r"Docs\Sub\Old", b"");
+        open_dir(&layer, sub).await.list_dir(None).await.unwrap();
+        assert!(layer.shared.names.fresh(&stored_at(sub)).is_some());
+        move_stored(&files, "Docs", "Away").await;
+
+        let gate = gated.arm_after_at(Op::Open, &stored_at("Docs"));
+        drop_at(
+            &gate,
+            layer.open_handle(&path("Docs"), dir_opts(OpenIntent::Create)),
+        )
+        .await;
+        assert!(layer.shared.names.fresh("").is_none());
+        assert!(layer.shared.names.fresh(&stored_at(sub)).is_none());
+        open_dir(&layer, "Docs").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_or_create_forgets_subdirectories_of_an_unlisted_directory() {
+        let (files, layer) = layer().await;
+        let sub = r"Docs\Sub";
+        seed_file(&files, r"Docs\Sub\Old", b"");
+        open_dir(&layer, sub).await.list_dir(None).await.unwrap();
+        move_stored(&files, "Docs", "Away").await;
+        open_dir(&layer, "").await.list_dir(None).await.unwrap();
+        assert!(layer.shared.names.fresh(&stored_at(sub)).is_some());
+        seed_dir(&files, "Docs");
+
+        let (_, action) = open_dir_as(&layer, "Docs", OpenIntent::OpenOrCreate).await;
+        assert_eq!(action, OpenAction::Opened);
+        assert!(layer.shared.names.fresh(&stored_at(sub)).is_none());
+    }
 
     #[tokio::test]
     async fn create_fails_for_an_entry_of_any_case_file_or_directory() {

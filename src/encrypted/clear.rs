@@ -211,13 +211,17 @@ impl<B: ShareBackend> EncryptedBackend<B> {
         origin: Origin,
         names: NameMatch,
     ) -> Arc<Node> {
-        self.shared.nodes.attach(&Found {
+        let (node, replaced) = self.shared.nodes.attach(&Found {
             path,
             file_index: info.file_index,
             directory: info.is_directory,
             origin,
             names,
-        })
+        });
+        if replaced && self.shared.settings.case_insensitive {
+            self.forget_below(path);
+        }
+        node
     }
 
     /// Deletes the file or empty directory at `path`. The call holds the tree
