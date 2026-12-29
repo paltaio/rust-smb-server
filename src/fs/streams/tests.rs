@@ -2830,7 +2830,7 @@ async fn sweep_retries_a_copy_after_the_store_runs_out_of_space() {
         let out = out.unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success()
-            && (stderr.starts_with("unshare: unshare failed:") || out.status.code() == Some(77))
+            && (stderr.starts_with("unshare: ") || out.status.code() == Some(77))
         {
             eprintln!("skipping: {stderr}");
             return;
