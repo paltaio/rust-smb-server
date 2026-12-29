@@ -182,7 +182,7 @@ fn walk(root: &std::path::Path, names: &[String]) {
 }
 
 /// Set in the child process [`alone_in_child`] starts.
-#[cfg(unix)]
+#[cfg(any(all(unix, feature = "s3"), all(target_os = "linux", feature = "localfs")))]
 const CHILD: &str = "SMB_SERVER_TEST_CHILD";
 
 /// Whether to run the body of the test `name` of the module `module` (its
@@ -190,7 +190,7 @@ const CHILD: &str = "SMB_SERVER_TEST_CHILD";
 /// process of the test binary, asserts that it passed there and returns false;
 /// in that child, returns true. A child can lower its descriptor limit without
 /// starving the tests that run beside it.
-#[cfg(unix)]
+#[cfg(any(all(unix, feature = "s3"), all(target_os = "linux", feature = "localfs")))]
 pub(crate) fn alone_in_child(module: &str, name: &str) -> bool {
     let module = module.split_once("::").unwrap().1;
     let test = format!("{module}::{name}");
@@ -213,7 +213,7 @@ pub(crate) fn alone_in_child(module: &str, name: &str) -> bool {
 
 /// How many descriptors below 4096 this process has open. It probes each
 /// number, so it needs no descriptor of its own.
-#[cfg(unix)]
+#[cfg(any(all(unix, feature = "s3"), all(target_os = "linux", feature = "localfs")))]
 pub(crate) fn open_descriptors() -> usize {
     (0..4096)
         // SAFETY: F_GETFD reads the flags of a descriptor and fails for one that
@@ -225,7 +225,7 @@ pub(crate) fn open_descriptors() -> usize {
 /// Opens files until the process has no descriptor left, and returns them.
 /// Dropping them frees the descriptors again. The soft limit has to be low
 /// already.
-#[cfg(unix)]
+#[cfg(any(all(unix, feature = "s3"), all(target_os = "linux", feature = "localfs")))]
 pub(crate) fn exhaust_descriptors() -> Vec<std::fs::File> {
     let mut taken = Vec::new();
     while let Ok(file) = std::fs::File::open("/dev/null") {
@@ -236,7 +236,7 @@ pub(crate) fn exhaust_descriptors() -> Vec<std::fs::File> {
 
 /// Lowers the soft descriptor limit of this process to `headroom` above the
 /// descriptors it has open.
-#[cfg(unix)]
+#[cfg(any(all(unix, feature = "s3"), all(target_os = "linux", feature = "localfs")))]
 pub(crate) fn limit_descriptors(headroom: usize) {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -251,7 +251,7 @@ pub(crate) fn limit_descriptors(headroom: usize) {
 }
 
 /// Runs a test alone with every descriptor taken. Drop the files to release them.
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", feature = "localfs"))]
 pub(crate) fn with_exhausted_descriptors(
     module: &str,
     name: &str,
