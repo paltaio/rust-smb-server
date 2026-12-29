@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warm_read_uses_file_size_without_xattrs_or_full_stat() {
+    async fn warm_read_uses_file_size_without_full_stat() {
         let plain = nonzero_pattern(B + 7);
         let (_, gated, layer) = gated_file(&stored(&plain)).await;
         let handle = open_file(&layer, "f").await;
@@ -314,7 +314,6 @@ mod tests {
         let (_, trace) = trace.split_once("BEGIN warm read\n").unwrap();
         let (calls, _) = trace.split_once("END warm read\n").unwrap();
         assert!(calls.is_empty(), "{calls}");
-        eprintln!("strace found no xattr calls during the warm read");
     }
 
     #[cfg(feature = "localfs")]

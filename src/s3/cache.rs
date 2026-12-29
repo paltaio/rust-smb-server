@@ -1169,11 +1169,8 @@ mod tests {
             .flat_map(|i| dirs.map(|dir| format!("{dir}/file{i:04}")))
             .collect();
         let before = cache.listings.next_tick;
-        let start = std::time::Instant::now();
         cache.deleted_files(&keys);
-        let deletes = start.elapsed();
         let updates = cache.listings.next_tick - before;
-        eprintln!("4000 misses {misses:?}, 1000 deletes {deletes:?}, {updates} parent updates");
         for dir in dirs {
             let listing = cache.listing(dir, now).unwrap();
             for i in 0..250 {

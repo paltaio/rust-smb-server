@@ -6317,7 +6317,6 @@ pub(super) mod tests {
                 let section = query_trace(&trace, label);
                 let calls = section.lines().count();
                 let scans = section.matches("getdents64(").count();
-                eprintln!("{label}: {calls} calls, {scans} getdents64");
                 if label == "recovered hit" {
                     assert!(section.contains(".smb-streams"), "{section}");
                 }

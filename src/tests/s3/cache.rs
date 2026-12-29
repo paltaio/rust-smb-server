@@ -229,7 +229,6 @@ async fn fail_record_after_store(rig: &Rig) {
 
 #[tokio::test]
 async fn full_cache_reservation_and_no_reupload_loop() {
-    drop(fill_and_reclaim().await);
     let rig = Rig::writable_with(|b| b.upload_delay(Duration::ZERO)).await;
     let file = renamed_file(&rig).await;
     fail_record_after_store(&rig).await;

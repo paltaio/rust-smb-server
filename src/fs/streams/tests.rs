@@ -2840,7 +2840,6 @@ async fn sweep_retries_a_copy_after_the_store_runs_out_of_space() {
             out.status.success() && stdout.contains("1 passed"),
             "{stdout}{stderr}"
         );
-        eprintln!("{stderr}");
         return;
     };
     let store = PathBuf::from(store);
@@ -2887,7 +2886,6 @@ async fn sweep_retries_a_copy_after_the_store_runs_out_of_space() {
             && warning.contains(&io::Error::from(Errno::NOSPC).to_string()),
         "{warning}"
     );
-    eprintln!("{warning}");
     let entries: Vec<_> = std::fs::read_dir(&store)
         .unwrap()
         .map(|e| e.unwrap().path())

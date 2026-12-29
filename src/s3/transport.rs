@@ -387,20 +387,19 @@ mod tests {
         .unwrap();
         served.unwrap();
         times.sort_unstable();
-        let median = (times[PUTS / 2 - 1] + times[PUTS / 2]) / 2;
         let max = times[PUTS - 1];
         let socket = http_connector(GaiResolver::new()).call(uri).await.unwrap();
         let nodelay = socket.inner().nodelay().unwrap();
-        eprintln!("TCP_NODELAY={nodelay}, median={median:?}, max={max:?}");
         assert!(nodelay);
         #[cfg(debug_assertions)]
         {
             // Allow scheduling jitter but catch a single delayed ACK stall.
-            assert!(median < Duration::from_millis(5));
-            assert!(max < Duration::from_millis(25));
+            let median = (times[PUTS / 2 - 1] + times[PUTS / 2]) / 2;
+            assert!(median < Duration::from_millis(5), "median={median:?}");
+            assert!(max < Duration::from_millis(25), "max={max:?}");
         }
         #[cfg(not(debug_assertions))]
-        assert!(max < Duration::from_millis(5));
+        assert!(max < Duration::from_millis(5), "max={max:?}");
     }
 
     #[cfg(target_os = "linux")]
@@ -431,7 +430,6 @@ mod tests {
         })
         .await
         .unwrap();
-        eprintln!("2 addresses in {:?}, 8 addresses in {:?}", two.0, eight.0);
         for (count, (elapsed, result)) in [(2, two), (8, eight)] {
             assert_eq!(result.unwrap().0.status(), 204);
             let expected = TCP_CONNECT_TIMEOUT - TCP_CONNECT_TIMEOUT / count;

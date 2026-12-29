@@ -1176,7 +1176,7 @@ impl Store {
         pause_sweep();
         let _all = Exclusive::take(Arc::clone(&locks));
         if let Err(e) = refs.detach(root, &store.dir) {
-            warn!(error = %e, "could not open stream store to detach copies");
+            warn!(error = %e, "could not detach copied streams");
         }
         let mut removed = 0;
         for entry in store.dir.entries()? {

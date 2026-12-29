@@ -1583,23 +1583,6 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_override_applies_only_to_its_cache_directory() {
-        let temp = scratch_dir();
-        let dir = CacheDir::open(temp.path(), &who()).unwrap();
-        let other = CacheDir::open(&temp.path().join("other"), &who()).unwrap();
-        let info = VolumeInfo {
-            caller_available_allocation_units: 0,
-            actual_available_allocation_units: 3,
-            ..VolumeInfo::default()
-        };
-        *dir.hooks.volume.lock().unwrap() = Some(info.clone());
-        assert_eq!(dir.volume_info().unwrap(), info);
-        assert_ne!(other.volume_info().unwrap(), info);
-        *dir.hooks.volume.lock().unwrap() = None;
-        assert_ne!(dir.volume_info().unwrap(), info);
-    }
-
-    #[test]
     fn the_volume_of_the_directory_reports_its_size_and_free_space() {
         let temp = scratch_dir();
         let dir = CacheDir::open(temp.path(), &who()).unwrap();

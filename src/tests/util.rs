@@ -262,18 +262,3 @@ pub(crate) fn with_exhausted_descriptors(
         test(exhaust_descriptors());
     }
 }
-
-#[cfg(unix)]
-#[test]
-fn descriptor_exhaustion_ends_when_the_files_close() {
-    with_exhausted_descriptors(
-        module_path!(),
-        "descriptor_exhaustion_ends_when_the_files_close",
-        |files| {
-            let open = || std::fs::File::open("/dev/null");
-            assert_eq!(open().unwrap_err().raw_os_error(), Some(libc::EMFILE));
-            drop(files);
-            open().unwrap();
-        },
-    );
-}

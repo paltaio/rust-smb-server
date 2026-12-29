@@ -117,7 +117,7 @@ impl OpenNames {
         self.next
     }
 
-    /// Move only this backend's handles. Each share has its own file table.
+    /// Move only handles opened through `store`; overlapping shares share the table.
     pub(super) fn rename(
         &mut self,
         from: &StreamName,

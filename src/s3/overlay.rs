@@ -3366,13 +3366,7 @@ mod tests {
                 expected.push(name);
             }
             assert_eq!(overlay.install(entries, Vec::new()), 10002);
-            let start = Instant::now();
             let mut below = overlay.below("p");
-            let elapsed = start.elapsed();
-            eprintln!(
-                "fold={fold}, {} visits, {} dedup checks, {elapsed:?}",
-                below.visited, below.dedup_checks
-            );
             assert!(below.direct.is_empty());
             below.implied.sort();
             assert_eq!(below.implied, expected);

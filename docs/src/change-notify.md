@@ -23,6 +23,6 @@ On Linux, `LocalFsBackend` watches via inotify:
 
 For up to 5 seconds after an SMB create, delete, or rename, the server drops one matching inotify report in the watched directory.
 
-The server also drops content and attribute reports while an SMB handle has write access to the entry's data or attributes. It drops those reports for the same name for up to 5 seconds after reporting a change or closing a handle that wrote data or changed extended attributes. A host program's write during that time can go unreported.
+The server also drops content and attribute reports while an SMB handle has write access to the entry's data, attributes, or extended attributes. It drops those reports for the same name for up to 5 seconds after reporting a change or closing a handle that wrote data or changed extended attributes, and drops one modification report for up to 5 seconds after closing an unwritten handle opened with write access. A host program's write during that time can go unreported.
 
 On other platforms, only changes made through the server are reported.

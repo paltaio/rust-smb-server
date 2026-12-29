@@ -89,7 +89,6 @@ async fn concurrent_cold_browse_coalesces_requests() {
         }
     }
     let (lists, heads) = (listings(&rig.proxy), heads(&rig.proxy));
-    eprintln!("{PEERS} peers, {FILES} files, {lists} LIST, {heads} HEAD");
     assert!(lists <= 2 && heads <= FILES, "{lists} LIST, {heads} HEAD");
 }
 

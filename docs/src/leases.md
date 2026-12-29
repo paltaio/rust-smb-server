@@ -13,7 +13,7 @@ A lease breaks when another open that does not hold the lease opens, writes, loc
 | Operation | While the break is pending |
 |---|---|
 | Open, rename | Waits until the client writes back or closes, up to 35 s |
-| Single blocking lock | Waits for the write-lease break to end by acknowledgment, close, or timeout |
+| Single blocking lock | Waits for the write-lease break to end by acknowledgment, close, or timeout (up to 35 s, then returns `STATUS_LOCK_NOT_GRANTED`) |
 | Lock with `FAIL_IMMEDIATELY` | Returns `STATUS_LOCK_NOT_GRANTED` during a write-lease break |
 | Multiple lock elements, each with `FAIL_IMMEDIATELY` | Returns `STATUS_LOCK_NOT_GRANTED` during a write-lease break |
 

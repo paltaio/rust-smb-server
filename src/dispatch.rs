@@ -1630,7 +1630,6 @@ mod tests {
         let (hdr, body) = Smb2Header::parse(frame).unwrap();
         assert_eq!(hdr.channel_sequence_status, ntstatus::STATUS_SUCCESS);
         assert_eq!(ReadResponse::parse(body).unwrap().data, data);
-        eprintln!("allocations >= 1 MiB: READ {read_allocs}, WRITE {write_allocs}");
         assert!(read_allocs <= 2, "backend read and response buffer");
         assert_eq!(write_allocs, 0, "WRITE borrows the request data");
     }

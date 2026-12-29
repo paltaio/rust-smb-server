@@ -33,7 +33,6 @@ async fn folder_move_avoids_per_file_lists() {
             .unwrap();
         sync(&rig.backend).await.unwrap();
         let count = lists() - before;
-        eprintln!("{source} -> dst used {count} LIST requests");
         assert!(count <= 10, "{source} -> dst used {count} LIST requests");
         let mut expected = vec!["dst/".to_owned()];
         expected.extend(names.iter().map(|name| format!("dst/{name}")));
