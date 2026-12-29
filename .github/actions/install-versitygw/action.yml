@@ -38,7 +38,13 @@ runs:
         fi
         [ "${sum%% *}" = "$sha256" ] || { echo "sha256 mismatch for $file"; exit 1; }
         case "$file" in
-          *.zip) unzip -q "$file" ;;
+          *.zip)
+            if command -v unzip >/dev/null; then
+              unzip -q "$file"
+            else
+              powershell.exe -NoProfile -Command "Expand-Archive -Force -LiteralPath '$file' -DestinationPath '.'"
+            fi
+            ;;
           *) tar -xzf "$file" ;;
         esac
         name="${file%.tar.gz}"
